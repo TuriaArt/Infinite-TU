@@ -1,29 +1,37 @@
-# Open Fronts
+# OPEN_FRONTS — work queue (top-down)
 
-Work queue for the fork. Work top-down. Check off (mark DONE with a date) when closed.
+## Owner-run housekeeping (no agent needed)
+1. Bring 003756e0f (terminal copy/paste) to main: cherry-pick locally — `git fetch origin`,
+   `git cherry-pick 003756e0f`, `git push`, then rebuild and confirm right-click paste in a
+   main build. This front closes automatically once the arena branch merges to main.
 
-- [ ] **Merge arena work to main.** The terminal clipboard fix (003756e0f) and the
-  driver.sh CI patch live only in the arena branches (arena/44103d12-infinite-tu,
-  arena/05c3862c-infinite-tu), not main. Local Windows builds from main do not have them.
-  Preferred: `git fetch origin && git cherry-pick 003756e0f` for the terminal fix; the big
-  2026-11-29 merge (ML code, ~72k lines) rides to main separately.
+## Agent work (fresh chat; merge origin/main into your branch first)
+2. Terminal right-click bug: plain right-click opens the dock menu (Положение закрепления /
+   Закрыть терминал) on every field click; expected Windows-Terminal behavior is copy over a
+   selection / paste on empty space, with the dock menu only on Shift+right-click. Small and
+   field-verified — good first task.
+3. Move the dock menu to the terminal panel header/tab; the field right-click must never open
+   it. Second step of the same redesign, after front 2.
+4. Undocked panels are clipped by the app window and cannot cross monitor boundaries. Survey
+   the platform layer first (real OS windows vs in-app overlay), estimate before code.
+   Acceptance test: the owner's three-monitor setup.
+5. Terminal/agent panel decoupling: the Terminal cannot open without the agent panel, the agent
+   panel cannot be hidden, resizing the terminal resizes the agent panel. Goal: the Terminal is
+   a standalone panel. Survey the shared layout code before touching anything.
 
-- [ ] **Terminal BUG: plain right-click opens the dock menu.** Commit 003756e0f promises:
-  plain right-click over a selection copies, on empty space pastes, dock menu only on
-  Shift+right-click. Owner-verified behavior: the dock menu ("Положение закрепления" /
-  "Закрыть терминал") opens on EVERY plain right-click in the field. Fix
-  src/app/panels/TerminalPanel.cpp so field right-click behaves like Windows Terminal.
-  Good first task for a new agent session.
+## Needs an owner decision (propose options, do not implement unilaterally)
+6. i18n blocks the Design ratchet: 319 missing lines per language, 5 languages (about 1600
+   translations); upstream main carries 415 missing; the base fdb7838 had 0; the check has no
+   baseline. Options: (a) a full translation pass; (b) relax or baseline the gate.
+   PROPOSAL: fix the baseline at the merge commit so new strings are tracked as a delta, then
+   translate incrementally. Owner confirms.
+7. VIEW2DTEST (Linux gcc + clang, 1 failed check, 63 passed, 1 xfail GENSAMPLETEST): identify
+   the failing check by patching driver.sh to print the [FAIL] lines from
+   /tmp/infinite_test_VIEW2DTEST.log into the CI job log. PROPOSAL: do it as one small change;
+   candidates to watch are View2DParityTests.cpp and the mask overlay 45f3cd9e3.
 
-- [ ] **Terminal: move the dock menu to the panel header/tab.** Second step after the bug
-  fix: "Положение закрепления"/"Закрыть терминал" should live on the panel/tab header, and
-  plain right-click in the field must never open it.
-
-- [ ] **Panels: floating (undocked) panels are clipped by the app window.** They cannot
-  cross monitor boundaries. Owner has three monitors. Needs a survey of the platform layer
-  (real OS windows vs in-app overlay) BEFORE code; estimate first.
-
-- [ ] **Terminal/agent panel decoupling.** Terminal cannot open without the agent panel,
-  the agent panel cannot be hidden, and the terminal resize actually resizes the agent
-  panel. Goal: Terminal is a standalone panel (own open/close, own resize). Inventory how
-  the two panels share layout code before touching anything.
+## Small tails (non-blocking)
+- The Backslash shortcut is in LOCAL_KEYS only, so it is invisible in Help and Settings ->
+  Keys; needs a kShortcuts row (HelpWindows.cpp).
+- The agent-saved PNG error text uses file.string(); a Unicode path on Windows may be mangled
+  in the error message (rare case, deliberately skipped on 29.11).
