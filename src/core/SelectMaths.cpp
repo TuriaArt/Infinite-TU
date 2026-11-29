@@ -866,8 +866,8 @@ namespace SelectMaths
          return (uint32_t)c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16 | (uint32_t)c[3] << 24;
       };
       // The selected colours, each once, binned on a 64^3 RGB grid (4 levels a cell) by a counting sort.
-      constexpr int kN = 64, kCell = 256 / kN;
-      auto bin = [kCell, kN](uint32_t c) {
+      static constexpr int kN = 64, kCell = 256 / kN;
+      auto bin = [](uint32_t c) {
          return (int)((c & 0xFF) / kCell) + kN * ((int)((c >> 8 & 0xFF) / kCell) + kN * (int)((c >> 16 & 0xFF) / kCell));
       };
       std::vector<uint32_t> seeds;
