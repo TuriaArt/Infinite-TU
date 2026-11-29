@@ -185,6 +185,7 @@ LOCAL_KEYS = {
     "Minus": "zoom-out within the canvas zoom handler, paired with the scroll gesture",
     "KeypadDecimal": "the keypad twin of F (frame) in the 3D View, and the decimal point while typing an amount",
     "KeypadDivide": "the keypad twin of / (local view) in the 3D View",
+    "Backslash": "2D View mask view overlay toggle (the active layer's pixel mask as a red overlay), upstream 45f3cd9e3",
 }
 
 SUPER_ALLOW = [
