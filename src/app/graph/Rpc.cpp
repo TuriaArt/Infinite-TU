@@ -272,7 +272,6 @@ namespace app
          GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
             return false;
-         const int index = gn->index;
          std::vector<std::pair<std::string, std::string>> raw;
          Patch::SaveParams(gn->node.get(), raw);
          json out = json::object();
@@ -645,7 +644,6 @@ namespace app
          GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
             return false;
-         const int index = gn->index;
          ed::EditorContext* prevEditor = ed::GetCurrentEditor();
          ed::SetCurrentEditor(gEditor);
          if (method == "set_node_position")
