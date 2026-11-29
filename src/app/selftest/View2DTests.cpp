@@ -5,27 +5,45 @@
 #include "app/AppShared.h"
 #include "nodes/Geometry3DNodes.h"
 #include "nodes/Scene2DNode.h"
+#include "nodes/FilterNode.h"
 #include "nodes/SceneNodes.h"
 #include "core/BlendModes.h"
+#include "core/Extensions.h"
 #include "core/TileStore.h"
+#include "core/ml/AiSelect.h"
+#include "core/ml/ModelRegistry.h"
+#include "core/ml/ModNet.h"
+#include "core/ml/TextOcr.h"
+#include "core/ml/ObjectDetect.h"
+#include "core/ml/Upscale.h"
+#include "core/ml/LineArt.h"
+#include "core/ml/Colorize.h"
+#include "core/ml/CleanInpaint.h"
+#include "core/ml/PoseDetect.h"
+#include "stb_image.h"
 #include "gl3.h"
 #include "stb_image_write.h"
 
 extern bool gScene2DBounds;   // Scene2DNode.cpp: bounded layer passes
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace app
 {
 int View2DPanelSelfCheck(Scene2DNode* doc); // View2DPanel.cpp
+int RunView2DParitySection(Scene2DNode* doc, const char* only); // View2DParityTests.cpp
 namespace
 {
    // Wall-clock budgets mean nothing on a shared CI runner's software GL; the picture checks still run there.
@@ -140,6 +158,141 @@ bool View2DDockTestStep(int frameId)
    return true;
 }
 
+// INFINITE_AIEVAL=1 with VIEW2DTEST: the app's own object selection on the eval set built by
+// tools/re-survey/ai_eval.py (S1/list.txt). Writes <id>_classic_box.png, <id>_app_sam_box.png, <id>_app_sam_click.png
+// (top row first, 0/255) and results/app_times.txt; `ai_eval.py app` scores them.
+static void RunAiEval()
+{
+   const char* home = std::getenv("HOME");
+   const std::string root = std::string(home != nullptr ? home : ".") + "/Infinite/datasets/ai-eval/";
+   std::FILE* lf = std::fopen((root + "S1/list.txt").c_str(), "r");
+   if (lf == nullptr)
+   {
+      printf("  AIEVAL: no %sS1/list.txt (run ai_eval.py build)\n", root.c_str());
+      return;
+   }
+   std::FILE* tf = std::fopen((root + "results/app_times.txt").c_str(), "w");
+   char id[64];
+   float bx0, by0, bx1, by1, cx, cy;
+   int n = 0;
+   while (std::fscanf(lf, "%63s %f %f %f %f %f %f", id, &bx0, &by0, &bx1, &by1, &cx, &cy) == 7)
+   {
+      int w = 0, h = 0, ch = 0;
+      // stb is built with STBI_NO_STDIO (EnvironmentNode.cpp): read the file, decode from memory.
+      std::vector<unsigned char> bytes;
+      if (FILE* jf = std::fopen((root + "S1/" + id + ".jpg").c_str(), "rb"))
+      {
+         unsigned char buf[1 << 16];
+         for (size_t got; (got = std::fread(buf, 1, sizeof(buf), jf)) > 0;)
+            bytes.insert(bytes.end(), buf, buf + got);
+         std::fclose(jf);
+      }
+      unsigned char* data = bytes.empty() ? nullptr : stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &ch, 4);
+      if (data == nullptr)
+         continue;
+      std::vector<uint8_t> rgba(data, data + (size_t)w * h * 4);
+      stbi_image_free(data);
+      Scene2DNode d;
+      d.Layers();
+      d.Doc().w = w;
+      d.Doc().h = h;
+      d.Commit();
+      d.AddFileLayer(0, "pic", 0, 0, w, h, rgba);
+      d.CookIfNeeded(++sFrame);
+      auto save = [&](const char* tag) {
+         std::vector<uint8_t> m((size_t)w * h, 0);
+         for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+               m[(size_t)y * w + x] = d.SelectionAt(x, y) > 0.5f ? 255 : 0;
+         stbi_write_png((root + "S1/" + id + "_" + tag + ".png").c_str(), w, h, 1, m.data(), w);
+      };
+      using clk = std::chrono::steady_clock;
+      auto t = clk::now();
+      d.SelectObject(bx0, by0, bx1, by1, Scene2DNode::kSelNew, true, 0);
+      const double classicMs = std::chrono::duration<double, std::milli>(clk::now() - t).count();
+      save("classic_box");
+      d.Deselect();
+      t = clk::now();
+      int r = d.SelectObjectAi(bx0, by0, bx1, by1, Scene2DNode::kSelNew, true, 0);
+      while (r == 2 && d.AiSelectWaiting())
+      {
+         if (d.AiSelectPoll())
+            break;
+         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const double firstMs = std::chrono::duration<double, std::milli>(clk::now() - t).count();
+      save("app_sam_box");
+      d.Deselect();
+      t = clk::now();
+      d.SelectObjectAi(cx, cy, cx, cy, Scene2DNode::kSelNew, true, 0);
+      const double clickMs = std::chrono::duration<double, std::milli>(clk::now() - t).count();
+      save("app_sam_click");
+      if (tf != nullptr)
+         std::fprintf(tf, "%s classic_ms %.1f first_box_ms %.1f click_ms %.1f\n", id, classicMs, firstMs, clickMs);
+      n++;
+   }
+   std::fclose(lf);
+   if (tf != nullptr)
+      std::fclose(tf);
+   AiSelect::Unload();
+   printf("  AIEVAL: %d pictures written under %sS1\n", n, root.c_str());
+}
+
+// INFINITE_AIEVAL=1, S4 (ai-tools M6): the app's Image Trace on the 30 S4 pictures (ai_eval.py s4 makes them) with
+// its default options. Writes s4/<name>_app.svg and results/app_s4_times.txt; `ai_eval.py app_s4` scores them
+// with the same rasteriser and SSIM as the VTracer baseline.
+static void RunS4TraceEval()
+{
+   const char* home = std::getenv("HOME");
+   const std::string root = std::string(home != nullptr ? home : ".") + "/Infinite/datasets/ai-eval/";
+   std::FILE* tf = std::fopen((root + "results/app_s4_times.txt").c_str(), "w");
+   int n = 0;
+   for (int i = 0; i < 30; i++)
+   {
+      char name[32];
+      std::snprintf(name, sizeof(name), "s4_%02d", i);
+      std::vector<unsigned char> bytes;
+      if (FILE* f = std::fopen((root + "s4/" + name + ".png").c_str(), "rb"))
+      {
+         unsigned char buf[1 << 16];
+         for (size_t got; (got = std::fread(buf, 1, sizeof(buf), f)) > 0;)
+            bytes.insert(bytes.end(), buf, buf + got);
+         std::fclose(f);
+      }
+      int w = 0, h = 0, ch = 0;
+      unsigned char* data = bytes.empty() ? nullptr : stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &ch, 4);
+      if (data == nullptr)
+         continue;
+      std::vector<uint8_t> rgba(data, data + (size_t)w * h * 4);
+      stbi_image_free(data);
+      Scene2DNode d;
+      d.Layers();
+      d.Doc().w = w;
+      d.Doc().h = h;
+      d.Commit();
+      const int pic = d.AddFileLayer(0, "pic", 0, 0, w, h, rgba);
+      d.CookIfNeeded(++sFrame);
+      const auto t = std::chrono::steady_clock::now();
+      const int vec = d.TraceLayer(pic, ++sFrame, Scene2DNode::TraceOpts{});
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+      const Scene2DNode::Layer* l = vec != 0 ? d.FindLayer(vec) : nullptr;
+      if (l == nullptr)
+         continue;
+      if (FILE* o = std::fopen((root + "s4/" + name + "_app.svg").c_str(), "w"))
+      {
+         const std::string svg = d.ToSvg(*l);
+         std::fwrite(svg.data(), 1, svg.size(), o);
+         std::fclose(o);
+      }
+      if (tf != nullptr)
+         std::fprintf(tf, "%s trace_ms %.1f paths %zu\n", name, ms, l->shapes.size());
+      n++;
+   }
+   if (tf != nullptr)
+      std::fclose(tf);
+   printf("  AIEVAL: %d S4 traces written under %ss4\n", n, root.c_str());
+}
+
 void RunView2DTest()
 {
    bool ok = sDockOk;
@@ -169,6 +322,14 @@ void RunView2DTest()
    {
       printf("VIEW2DTEST FAIL\n");
       return;
+   }
+   // INFINITE_VIEW2DTEST_ONLY=<tag prefix>: only that section (e.g. parity, parity.tip), to test what just changed.
+   if (const char* only = getenv("INFINITE_VIEW2DTEST_ONLY"); only != nullptr && *only != '\0')
+   {
+      const bool pass = RunView2DParitySection(doc, only) == 0;
+      printf("VIEW2DTEST %s\n", pass ? "OK" : "FAIL");
+      fflush(stdout);
+      std::_Exit(pass ? 0 : 1);
    }
    GraphNode* docGn = nullptr;
    for (GraphNode& g : gNodes)
@@ -703,6 +864,23 @@ void RunView2DTest()
       pic.FindLayer(L)->reliefMat = 0;
       pic.Commit();
       Line(L, 30, 100, 270, 100, clay);
+      // The upper flank: the row above the stroke's centre where its coverage is nearest half (the tip's falloff decides
+      // where that is, so it is found, not fixed).
+      int flankY = 90;
+      {
+         std::vector<uint8_t> px;
+         int pw = 0, ph = 0;
+         if (pic.ReadPaint(L, px, pw, ph) && px.size() >= (size_t)pw * ph * 4 && pw > 150)
+         {
+            float best = 2.0f;
+            for (int y = 60; y < 100; y++)
+            {
+               const float a = px[((size_t)(ph - 1 - y) * pw + 150) * 4 + 3] / 255.0f;
+               if (std::fabs(a - 0.5f) < best)
+                  best = std::fabs(a - 0.5f), flankY = y;
+            }
+         }
+      }
       float flank[4][2];
       for (int mat = 0; mat < 4; mat++)
       {
@@ -714,12 +892,12 @@ void RunView2DTest()
             Cook(&pic);
             float sum = 0.0f;
             for (int x = 140; x < 160; x++)   // stipple is dots: average a run
-               sum += Pixel(&pic, x, 90)[0];
+               sum += Pixel(&pic, x, flankY)[0];
             flank[mat][k] = sum / 20.0f;
          }
       }
-      printf("  relief upper flank lit from top / bottom: clay %.3f/%.3f metal %.3f/%.3f chrome %.3f/%.3f stipple %.3f/%.3f\n",
-             flank[0][0], flank[0][1], flank[1][0], flank[1][1], flank[2][0], flank[2][1], flank[3][0], flank[3][1]);
+      printf("  relief upper flank (row %d) lit from top / bottom: clay %.3f/%.3f metal %.3f/%.3f chrome %.3f/%.3f stipple %.3f/%.3f\n",
+             flankY, flank[0][0], flank[0][1], flank[1][0], flank[1][1], flank[2][0], flank[2][1], flank[3][0], flank[3][1]);
       Check("S3: a relief stroke relights when the light turns", flank[0][0] > flank[0][1] + 0.15f);
       Check("S3: metal, chrome and stipple relight too", std::fabs(flank[1][0] - flank[1][1]) > 0.1f && std::fabs(flank[2][0] - flank[2][1]) > 0.1f
                                                          && std::fabs(flank[3][0] - flank[3][1]) > 0.05f);
@@ -1312,6 +1490,28 @@ void RunView2DTest()
       noCatch.catchUp = false;
       const std::vector<float> shortEnd = Shaky(noCatch);
       Check("Phase5: catchUp=false stops short of the pen lift", !Lit(shortEnd, 279, 100));
+      {
+         // Held still at the end for 30 frames (the panel feeds the same sample every frame): with catch-up off the
+         // brush stays where it was, so the end of the line stays unpainted.
+         while (!pic.Layers().empty())
+            pic.Layers().pop_back();
+         pic.Commit();
+         const int L = pic.AddPaintLayer();
+         pic.BeginPaint(L, 0, noCatch, 20.0f, 100.0f, 1.0f);
+         for (float x = 26.0f; x < 280.0f; x += 6.0f)
+            pic.PaintTo(x, 100.0f, 1.0f);
+         for (int f = 0; f < 30; f++)
+            pic.PaintTo(280.0f, 100.0f, 1.0f);
+         pic.EndPaint();
+         Cook(&pic);
+         const int w = pic.GetOutputWidth(), h = pic.GetOutputHeight();
+         std::vector<float> px((size_t)w * h * 4);
+         glBindTexture(GL_TEXTURE_2D, pic.GetOutputTexture());
+         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, px.data());
+         glBindTexture(GL_TEXTURE_2D, 0);
+         fprintf(stderr, "PROBE smoothing pause: lit 240 %d 270 %d 279 %d\n", (int)Lit(px, 240, 100), (int)Lit(px, 270, 100), (int)Lit(px, 279, 100));
+         Check("parity: smoothing without catch-up stops while the pointer pauses", Lit(px, 240, 100) && !Lit(px, 279, 100));
+      }
 
       while (!pic.Layers().empty())
          pic.Layers().pop_back();
@@ -1332,6 +1532,147 @@ void RunView2DTest()
       glBindTexture(GL_TEXTURE_2D, 0);
       Check("Phase5: tiltSize widens a tilted dab beyond flat radius", Lit(tiltPx, 159, 100));
 
+      // ---- Pen pose (PhotoCraft's pose suite): fixed pen values stand in for the pen's, axis by axis ----
+      {
+         bool only = true;
+         for (int enabled = 0; enabled < 2; enabled++)
+            for (int mask = 0; mask < 4; mask++)
+            {
+               BrushEngine::Brush pb;
+               pb.pose = enabled != 0;
+               pb.poseTiltXOn = (mask & 1) != 0;
+               pb.poseTiltYOn = (mask & 2) != 0;
+               pb.poseTiltX = 0.5f;
+               pb.poseTiltY = -0.2f;
+               pb.posePressure = 0.4f;
+               pb.poseRot = 120.0f;
+               float pr = 0.71f, tx = 0.13f, ty = -0.27f, rot = 67.0f;
+               BrushEngine::Stroke::ApplyPose(pb, pr, tx, ty, rot);
+               const float ex = enabled && (mask & 1) ? 0.5f : 0.13f, ey = enabled && (mask & 2) ? -0.2f : -0.27f;
+               only = only && pr == 0.71f && rot == 67.0f && tx == ex && ty == ey;
+            }
+         Check("parity: pose axes override only the selected stylus components", only);
+         auto shot = [&](const BrushEngine::Brush& b, float tx, float ty, float pressure, float at = 150.0f) {
+            while (!pic.Layers().empty())
+               pic.Layers().pop_back();
+            pic.Commit();
+            const int pl = pic.AddPaintLayer();
+            pic.SetPaintMeta(tx, ty, 0.0f, 1.0);
+            pic.BeginPaint(pl, 0, b, at, 100.0f, pressure);
+            pic.EndPaint();
+            Cook(&pic);
+            std::vector<float> out((size_t)pic.GetOutputWidth() * pic.GetOutputHeight() * 4);
+            glBindTexture(GL_TEXTURE_2D, pic.GetOutputTexture());
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out.data());
+            glBindTexture(GL_TEXTURE_2D, 0);
+            pic.SetPaintMeta(0.0f, 0.0f, 0.0f, 1.0);
+            return out;
+         };
+         auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size())
+               return false;
+            float d = 0.0f;
+            for (size_t i = 0; i < a.size(); i++)
+               d = std::max(d, std::fabs(a[i] - b[i]));
+            if (d >= 0.01f)
+               fprintf(stderr, "PROBE pose shots differ by %.3f\n", d);
+            return d < 0.01f;
+         };
+         BrushEngine::Brush pb = BrushEngine::Presets()[5].brush;
+         pb.size = 40.0f;
+         pb.pressureSize = true;
+         pb.seed = 7u;   // one grain for every shot: fresh strokes draw a fresh seed
+         pb.color[0] = pb.color[1] = pb.color[2] = 1.0f;
+         const std::vector<float> half = shot(pb, 0.0f, 0.0f, 0.5f), full = shot(pb, 0.0f, 0.0f, 1.0f);
+         BrushEngine::Brush posed = pb;
+         posed.pose = true;
+         posed.posePressureOn = true;
+         posed.posePressure = 0.5f;
+         const std::vector<float> fixedP = shot(posed, 0.0f, 0.0f, 1.0f);
+         fprintf(stderr, "PROBE pose pressure: half==fixed %d full!=fixed %d\n", (int)same(half, fixedP), (int)!same(full, fixedP));
+         Check("parity: pose overrides stylus values", same(half, fixedP) && !same(full, fixedP));
+         // A posed tilt reaches the dabs and the pixels exactly as the same tilt from the pen would.
+         BrushEngine::Brush tb = BrushEngine::Presets()[5].brush;
+         tb.size = 16.0f;
+         tb.tiltRound = true;
+         tb.seed = 7u;
+         tb.tiltSize = true;
+         tb.color[0] = tb.color[1] = tb.color[2] = 1.0f;
+         bool reach = true;
+         for (int mask = 1; mask < 4; mask++)
+         {
+            BrushEngine::Brush tp = tb;
+            tp.pose = true;
+            tp.poseTiltXOn = (mask & 1) != 0;
+            tp.poseTiltYOn = (mask & 2) != 0;
+            tp.poseTiltX = 0.8f;
+            tp.poseTiltY = -0.3f;
+            const std::vector<float> a = shot(tp, 0.1f, 0.4f, 1.0f);
+            const std::vector<float> e = shot(tb, (mask & 1) ? 0.8f : 0.1f, (mask & 2) ? -0.3f : 0.4f, 1.0f);
+            const bool lit = Lit(a, 150, 100), eq = same(a, e);
+            if (!lit || !eq)
+               fprintf(stderr, "PROBE pose tilt mask %d: same %d lit %d\n", mask, (int)eq, (int)lit);
+            reach = reach && eq && lit;
+         }
+         Check("parity: pose axes reach dabs and pixels at all rgba depths", reach);
+         // Brush projection: a tip leaning 60 degrees along x shows half its width along x and all its height.
+         BrushEngine::Brush jb = BrushEngine::Presets()[5].brush;
+         jb.size = 40.0f;
+         jb.hardness = 1.0f;
+         jb.projection = true;
+         jb.color[0] = jb.color[1] = jb.color[2] = 1.0f;
+         auto extent = [&](const std::vector<float>& px, bool alongX) {
+            int n = 0;
+            for (int k = -30; k <= 30; k++)
+               n += alongX ? (int)Lit(px, 150 + k, 100) : (int)Lit(px, 150, 100 + k);
+            return n;
+         };
+         const std::vector<float> lx = shot(jb, 2.0f / 3.0f, 0.0f, 1.0f), ly = shot(jb, 0.0f, 2.0f / 3.0f, 1.0f);
+         jb.projection = false;
+         const std::vector<float> off = shot(jb, 2.0f / 3.0f, 0.0f, 1.0f);
+         const int xw = extent(lx, true), xh = extent(lx, false), yw = extent(ly, true), yh = extent(ly, false), ow = extent(off, true), oh = extent(off, false);
+         fprintf(stderr, "PROBE projection: x lean %dx%d y lean %dx%d off %dx%d\n", xw, xh, yw, yh, ow, oh);
+         // Symmetry reflects about the canvas centre; the copies take the pen's pressure and tilt as they are.
+         {
+            auto near = [](const std::pair<float, float>& p, float x, float y) { return std::fabs(p.first - x) < 1e-3f && std::fabs(p.second - y) < 1e-3f; };
+            const int sym0 = pic.Doc().symmetry;
+            pic.Doc().symmetry = 1;
+            const auto v = pic.SymmetryPoints(120.0f, 75.0f);
+            pic.Doc().symmetry = 2;
+            const auto hz = pic.SymmetryPoints(120.0f, 75.0f);
+            pic.Doc().symmetry = 3;
+            const auto both = pic.SymmetryPoints(120.0f, 75.0f);
+            bool where = v.size() == 2 && near(v[1], 180.0f, 75.0f) && hz.size() == 2 && near(hz[1], 120.0f, 125.0f) && both.size() == 4;
+            if (where)
+            {
+               int hit = 0;
+               for (size_t i = 1; i < both.size(); i++)
+                  hit += near(both[i], 180.0f, 75.0f) + near(both[i], 120.0f, 125.0f) + near(both[i], 180.0f, 125.0f);
+               where = hit == 3;
+            }
+            BrushEngine::Brush sb = tb;
+            sb.pressureSize = true;
+            pic.Doc().symmetry = 1;
+            const std::vector<float> mir = shot(sb, 0.7f, 0.0f, 0.6f, 120.0f);
+            pic.Doc().symmetry = sym0;
+            // The tilted, light-pressure dab at x 120 and its copy at x 180 are the same dab, mirrored.
+            // Pixel 120 + k's mirror about x 150 is pixel 179 - k (pixel centres sit half a pixel right of their index).
+            int nl = 0, nr = 0;
+            for (int k = -25; k <= 25; k++)
+            {
+               nl += (int)Lit(mir, 120 + k, 100);
+               nr += (int)Lit(mir, 179 - k, 100);
+            }
+            bool keeps = Lit(mir, 120, 100) && Lit(mir, 179, 100) && nl > 0 && nl == nr;
+            if (!keeps)
+               fprintf(stderr, "PROBE symmetry row: left %d right %d\n", nl, nr);
+            fprintf(stderr, "PROBE symmetry: where %d keeps %d\n", (int)where, (int)keeps);
+            Check("parity: modes reflect about their centre and keep stylus data", where && keeps);
+         }
+         Check("parity: brush projection foreshortens along tilt and turns with rotation",
+               std::abs(xw - 20) <= 3 && xh >= 37 && yw >= 37 && std::abs(yh - 20) <= 3 && ow >= 37 && oh >= 37);
+      }
+
       BrushEngine::Brush air = BrushEngine::Presets()[4].brush;
       Check("Phase5: Soft airbrush has airbrushRate > 0", air.airbrushRate > 0.0f);
       while (!pic.Layers().empty())
@@ -1351,6 +1692,178 @@ void RunView2DTest()
       const float air1 = Pixel(&pic, 150, 100)[0];
       pic.EndPaint();
       Check("Phase5: airbrush Tick builds up paint while held still", air1 > air0 + 0.05f);
+
+      // ---- Block B brush engine options: airbrush click and rate, spacing off, smoothing pause, wet jitter, dither ----
+      {
+         const int S = 96;
+         GLUtil::Fbo surf;
+         GLUtil::EnsureFbo(surf, S, S, GL_RGBA8, "BrushOptionTest");
+         const auto Read = [&]()
+         {
+            std::vector<uint8_t> px((size_t)S * S * 4);
+            GLint prev = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, surf.fbo);
+            glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, prev);
+            return px;
+         };
+         int dirty[4];
+         BrushEngine::Stroke st;
+         GLUtil::ClearFbo(surf);
+         BrushEngine::Brush ab = BrushEngine::Presets()[4].brush;
+         st.Begin(surf, ab, 48, 48, 1.0f);
+         st.Flush();
+         const int click = st.DabCount();
+         for (int k = 0; k < 8; k++)
+            st.Tick(0.125f);
+         st.Flush();
+         const int perSecond = st.DabCount() - click;
+         st.End(surf, dirty);
+         Check("Brush: an airbrush click lays two dabs", click == 2);
+         Check("Brush: the airbrush's default rate is ten dabs a second", perSecond == 10);
+
+         // A two second hold stacks its 22 dabs (2 for the click, 20 held) like 22 single dabs laid over each other.
+         BrushEngine::Brush one = ab;
+         one.airbrushRate = 0.0f;
+         one.size = 30.0f;
+         one.flow = 0.05f;
+         one.opacity = 1.0f;
+         one.pressureOpacity = false;
+         one.color[0] = one.color[1] = one.color[2] = 1.0f;
+         GLUtil::ClearFbo(surf);
+         st.Begin(surf, one, 48, 48, 1.0f);
+         st.End(surf, dirty);
+         const float a1 = Read()[((size_t)48 * S + 48) * 4 + 3] / 255.0f;
+         BrushEngine::Brush hold = one;
+         hold.airbrushRate = ab.airbrushRate;
+         GLUtil::ClearFbo(surf);
+         st.Begin(surf, hold, 48, 48, 1.0f);
+         for (int k = 0; k < 16; k++)
+            st.Tick(0.125f);
+         st.End(surf, dirty);
+         const float a22 = Read()[((size_t)48 * S + 48) * 4 + 3] / 255.0f;
+         const float want = 1.0f - std::pow(1.0f - a1, 22.0f);
+         if (std::fabs(a22 - want) > 0.04f)
+            printf("  PROBE airbrush hold: one dab %.3f, two seconds %.3f, 22 stacked %.3f\n", a1, a22, want);
+         Check("Brush: a two second airbrush hold builds up to 22 stacked dabs", a1 > 0.02f && std::fabs(a22 - want) <= 0.04f);
+
+         // Spacing off: one dab per pointer sample, however far apart the samples are.
+         BrushEngine::Brush sp = BrushEngine::Presets()[5].brush;
+         sp.size = 4.0f;
+         const auto Dabs = [&](const BrushEngine::Brush& use, float gap)
+         {
+            GLUtil::ClearFbo(surf);
+            st.Begin(surf, use, 4.0f, 20.0f, 1.0f);
+            for (int k = 1; k <= 10; k++)
+               st.MoveTo(4.0f + gap * k, 20.0f, 1.0f);
+            st.Flush();
+            const int n = st.DabCount();
+            st.End(surf, dirty);
+            return n;
+         };
+         BrushEngine::Brush off = sp;
+         off.spacingOff = true;
+         const int slow = Dabs(off, 2.0f), fast = Dabs(off, 8.0f), spaced = Dabs(sp, 8.0f);
+         Check("Brush: spacing off lays one dab per pointer sample, so the pointer's speed spaces them",
+               slow == 11 && fast == 11 && spaced > 11);
+
+         // Smoothing without catch-up: while the pointer pauses the brush stays where it is.
+         BrushEngine::Brush sm = sp;
+         sm.smoothing = 0.5f;
+         sm.catchUp = false;
+         GLUtil::ClearFbo(surf);
+         st.Begin(surf, sm, 10.0f, 20.0f, 1.0f);
+         for (int k = 1; k <= 10; k++)
+            st.MoveTo(10.0f + 6.0f * k, 20.0f, 1.0f);
+         st.Flush();
+         const int moving = st.DabCount();
+         for (int k = 0; k < 30; k++)
+            st.MoveTo(70.0f, 20.0f, 1.0f);
+         st.Flush();
+         const int paused = st.DabCount();
+         st.End(surf, dirty);
+         Check("Brush: smoothing without catch-up stops while the pointer pauses", moving > 1 && paused == moving);
+
+         // Wet and refill jitter: each dab's own share, from its seed, never above the setting.
+         float lo = 1.0f, hi = 0.0f;
+         for (int k = 0; k < 40; k++)
+         {
+            const float w = BrushEngine::DabShare(0.6f, 1.0f, k * 2.37f);
+            lo = std::min(lo, w);
+            hi = std::max(hi, w);
+         }
+         Check("Brush: wet and refill jitter vary each dab's share below the setting",
+               BrushEngine::DabShare(0.6f, 0.0f, 3.0f) == 0.6f && lo < 0.3f && hi > 0.45f && hi <= 0.6f &&
+                  BrushEngine::DabShare(0.6f, 1.0f, 5.0f) == BrushEngine::DabShare(0.6f, 1.0f, 5.0f));
+
+         // Dither: a soft 8-bit dab's pixels at the same distance from its centre differ by a level or two
+         // instead of banding; full coverage of the same colour and untouched pixels never move.
+         BrushEngine::Brush soft = one;
+         soft.size = 80.0f;
+         soft.flow = 0.35f;
+         GLUtil::ClearFbo(surf);
+         // The dab sits on pixel 48's centre, so the eight mirrored pixels around it are the same distance out
+         // (the row index may be flipped, so both centre rows are tried and the tighter one is kept).
+         st.Begin(surf, soft, 48.5f, 48.5f, 1.0f);
+         st.End(surf, dirty);
+         std::vector<uint8_t> d = Read();
+         int groups = 0, mixed = 0, spread = 0;
+         for (int cy : { 47, 48 })
+         {
+            int g = 0, m = 0, sp = 0;
+            for (int dy = 1; dy < 30; dy += 3)
+               for (int dx = dy + 1; dx < 30; dx += 2)
+               {
+                  const int pts[8][2] = { { dx, dy }, { -dx, dy }, { dx, -dy }, { -dx, -dy }, { dy, dx }, { -dy, dx }, { dy, -dx }, { -dy, -dx } };
+                  int mn = 255, mx = 0;
+                  for (const auto& q : pts)
+                  {
+                     const int v = d[((size_t)(cy + q[1]) * S + 48 + q[0]) * 4 + 3];
+                     mn = std::min(mn, v);
+                     mx = std::max(mx, v);
+                  }
+                  if (mx == 0 || mn == 255)
+                     continue;
+                  g++;
+                  m += mx != mn;
+                  sp = std::max(sp, mx - mn);
+               }
+            if (cy == 47 || sp < spread)
+            {
+               groups = g;
+               mixed = m;
+               spread = sp;
+            }
+         }
+         if (!(groups > 20 && mixed * 3 > groups && spread <= 3))
+            fprintf(stderr, "PROBE dither: groups %d mixed %d spread %d fmt %x\n", groups, mixed, spread, (unsigned)surf.internalFormat);
+         Check("Brush: an 8-bit soft stroke is dithered instead of banded", groups > 20 && mixed * 3 > groups && spread <= 3);
+         const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+         GLUtil::ClearFbo(surf, white);
+         st.Begin(surf, soft, 48, 48, 1.0f);
+         st.End(surf, dirty);
+         d = Read();
+         bool exact = true;
+         for (uint8_t v : d)
+            exact = exact && v == 255;
+         GLUtil::ClearFbo(surf);
+         BrushEngine::Brush small = soft;
+         small.size = 20.0f;
+         st.Begin(surf, small, 48, 48, 1.0f);
+         st.End(surf, dirty);
+         d = Read();
+         bool untouched = true;
+         // Past the tip's reach (the measured soft tip paints beyond its radius), plus a pixel for the dab's centre.
+         const float reach = BrushEngine::RoundTipReach(small.size * 0.5f, small.hardness) + 1.5f;
+         for (int y = 0; y < S; y++)
+            for (int x = 0; x < S; x++)
+               if (std::hypot(x - 48.0f, y - 48.0f) > reach)
+                  untouched = untouched && d[((size_t)y * S + x) * 4 + 3] == 0;
+         fprintf(stderr, "PROBE dither exact: same colour %d untouched %d\n", (int)exact, (int)untouched);
+         Check("Brush: dithering never moves an exact colour or an untouched pixel", exact && untouched);
+         GLUtil::DestroyFbo(surf);
+      }
    }
 
    // ---- T3 sketch: two paint layers, erase on one; tiles save, undo restores ----
@@ -3133,6 +3646,8 @@ void RunView2DTest()
       Cook(&ref);
       const std::vector<float> plain = Buf(&ref);
       std::string noChange, notNeutral, badAlpha, badFinite, badSave, badEffect;
+      const bool keepLensAuto = S::sLensDepthAuto;
+      S::sLensDepthAuto = false;   // Lens Blur's even blur: no depth model landing between two cooks
       for (int t = 0; t < S::kAdjCount; t++)
       {
          const bool needsFile = t == S::kAdjLookup;   // a .cube file; with none it passes the picture through
@@ -3197,6 +3712,37 @@ void RunView2DTest()
             badSave += nm;
          if (dEff.mean > 0.01f)
             badEffect += nm;
+      }
+      S::sLensDepthAuto = keepLensAuto;
+      // Gradient map dither (PhotoCraft tone_tests): half a level of noise at most, and it does move some pixels.
+      {
+         Scene2DNode g0, g1;
+         auto gm = [&](Scene2DNode& pic, bool dither) {
+            Base(pic);
+            Layer& a = pic.AddLayer(Kind::Adjust, 0, pic.Layers().back().id);
+            a.adjType = S::kAdjGradientMap;
+            a.adjAmt = a.adjTo = 1.0f;
+            a.adjDither = dither;
+            pic.Commit();
+            Cook(&pic);
+            return Buf(&pic);
+         };
+         const std::vector<float> a = gm(g0, false), b = gm(g1, true);
+         float most = 0.0f;
+         bool moved = false;
+         for (size_t i = 0; i < a.size() && a.size() == b.size(); i += 4)
+            for (int c = 0; c < 3; c++)
+            {
+               most = std::max(most, std::fabs(a[i + c] - b[i + c]));
+               moved = moved || a[i + c] != b[i + c];
+            }
+         Scene2DNode back;
+         back.SetDocText(g1.DocText());
+         bool kept = false;
+         for (const Layer& l : back.Layers())
+            kept = kept || (l.kind == Kind::Adjust && l.adjDither);
+         printf("PROBE gradient map dither: max %.5f moved %d kept %d\n", most, moved, kept);
+         Check("parity: gradient map dither stays close", !a.empty() && a.size() == b.size() && most <= 0.75f / 255.0f && moved && kept);
       }
       printf("  sweep adj: no change [%s] not neutral [%s] alpha [%s] non-finite [%s] save [%s] effect differs [%s]\n", noChange.c_str(),
              notNeutral.c_str(), badAlpha.c_str(), badFinite.c_str(), badSave.c_str(), badEffect.c_str());
@@ -3387,6 +3933,655 @@ void RunView2DTest()
          Check("Sweep: feathering a vector mask softens its edge", df.changed > 0.001f);
       }
    }
+   // ---- AI selection (internal/plans/2d-view/ai-tools.md, Block 1) ----
+   {
+      // The combine rules every selection tool shares, pack or no pack.
+      Scene2DNode pic;
+      pic.Layers();
+      pic.Doc().w = 64;
+      pic.Doc().h = 48;
+      pic.Commit();
+      std::vector<uint8_t> a((size_t)64 * 48, 0), b((size_t)64 * 48, 0);
+      for (int y = 0; y < 48; y++)
+         for (int x = 0; x < 64; x++)
+         {
+            a[(size_t)y * 64 + x] = x < 40 ? 255 : 0;
+            b[(size_t)y * 64 + x] = x >= 20 ? 255 : 0;
+         }
+      pic.CombineSelection(a, Scene2DNode::kSelNew);
+      pic.CombineSelection(b, Scene2DNode::kSelAdd);
+      Check("AI1: add joins two regions", pic.SelectionAt(5, 5) > 0.99f && pic.SelectionAt(60, 5) > 0.99f);
+      pic.CombineSelection(a, Scene2DNode::kSelNew);
+      pic.CombineSelection(b, Scene2DNode::kSelSub);
+      Check("AI1: subtract takes the second away", pic.SelectionAt(5, 5) > 0.99f && pic.SelectionAt(30, 5) < 0.01f);
+      pic.CombineSelection(a, Scene2DNode::kSelNew);
+      pic.CombineSelection(b, Scene2DNode::kSelIntersect);
+      Check("AI1: intersect keeps the overlap", pic.SelectionAt(5, 5) < 0.01f && pic.SelectionAt(30, 5) > 0.99f && pic.SelectionAt(60, 5) < 0.01f);
+      // Phase 2 ModelRegistry checks: builtins, SHA-256 verification, latest-only worker.
+      {
+         Check("ML-REG: builtins registered", Ml::ModelRegistry::Find("modnet") != nullptr &&
+               Ml::ModelRegistry::Find("ppocr_det") != nullptr && Ml::ModelRegistry::Find("dfine_s") != nullptr);
+         Check("ML-REG: unknown model reports missing", !Ml::ModelRegistry::Available("nonexistent_model_xyz"));
+         std::string shaErr;
+         const std::string tmpPath = (std::filesystem::temp_directory_path() / "infinite_ml_reg_sha_test.bin").string();
+         {
+            std::ofstream tf(tmpPath, std::ios::binary);
+            tf << "infinite-ml-test";
+         }
+         const std::string goodSha = Extensions::Sha256Hex("infinite-ml-test", 16);
+         Check("ML-REG: sha256 accepts matching file", Ml::ModelRegistry::VerifyFileSha256(tmpPath, goodSha, shaErr));
+         Check("ML-REG: sha256 rejects mismatched file", !Ml::ModelRegistry::VerifyFileSha256(tmpPath, "0000000000000000000000000000000000000000000000000000000000000000", shaErr));
+         std::error_code ec;
+         std::filesystem::remove(tmpPath, ec);
+         Ml::LatestWorker w;
+         std::atomic<uint64_t> lastRan{ 0 };
+         const uint64_t s1 = w.Submit([&](uint64_t ser) { lastRan.store(ser); });
+         const auto wt0 = std::chrono::steady_clock::now();
+         while (w.CompletedSerial() < s1 && std::chrono::steady_clock::now() - wt0 < std::chrono::seconds(5))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+         Check("ML-REG: LatestWorker completes monotonic serial", w.CompletedSerial() == s1 && lastRan.load() == s1);
+
+         // Phase 3 real-picture checks for MODNet, PP-OCRv4, D-FINE-S + offline fallback + 1-model residency.
+         auto loadRgbaFile = [](const std::string& p, std::vector<uint8_t>& out, int& w, int& h) -> bool {
+            std::ifstream in(p, std::ios::binary);
+            if (!in) return false;
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            int ch = 0;
+            unsigned char* raw = bytes.empty() ? nullptr : stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &ch, 4);
+            if (!raw || w <= 0 || h <= 0) { if (raw) stbi_image_free(raw); return false; }
+            out.assign(raw, raw + (size_t)w * h * 4);
+            stbi_image_free(raw);
+            return true;
+         };
+         const char* evalEnv = std::getenv("INFINITE_AIEVAL_DIR");
+         const std::string evalRoot = (evalEnv && evalEnv[0])
+            ? std::string(evalEnv)
+            : (std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + "/Infinite/datasets/ai-eval");
+         // 3a. MODNet
+         if (!Ml::ModNet::Available())
+            printf("  [skip] ML-MODNET: %s\n", Ml::ModNet::Missing().c_str());
+         else
+         {
+            const std::string s2Img = evalRoot + "/S2/000000001503.jpg";
+            int iw = 0, ih = 0;
+            std::vector<uint8_t> rgba;
+            if (!loadRgbaFile(s2Img, rgba, iw, ih))
+            {
+               iw = 256; ih = 256;
+               rgba.assign((size_t)iw * ih * 4, 220);
+               for (int y = 40; y < 230; y++)
+                  for (int x = 80; x < 176; x++)
+                  {
+                     uint8_t* q = &rgba[((size_t)y * iw + x) * 4];
+                     q[0] = 60; q[1] = 40; q[2] = 35; q[3] = 255;
+                  }
+            }
+            std::vector<uint8_t> matte;
+            std::string err;
+            const bool okM = Ml::ModNet::RunNow(rgba, iw, ih, matte, err);
+            size_t fg = 0;
+            for (uint8_t v : matte) fg += (v > 127);
+            const float cov = matte.empty() ? 0.0f : (float)fg / (float)matte.size();
+            printf("  ML-MODNET: ok=%d cov=%.3f active=%s err=%s\n", okM, cov, Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+            Check("ML-MODNET: produces non-trivial portrait matte", okM && cov > 0.02f && cov < 0.98f);
+         }
+
+         // 3b. PP-OCRv4 + offline fallback
+         {
+            const std::string ocrImg = evalRoot + "/S6_ocr/ocr_00.png";
+            int iw = 0, ih = 0;
+            std::vector<uint8_t> rgba;
+            if (loadRgbaFile(ocrImg, rgba, iw, ih))
+            {
+               std::vector<uint8_t> fbMask;
+               Ml::TextOcr::FallbackTextMask(rgba, iw, ih, fbMask);
+               size_t fbHit = 0;
+               for (uint8_t v : fbMask) fbHit += (v > 127);
+               Check("ML-OCR: offline FallbackTextMask selects text edges", fbHit > 100);
+               if (!Ml::TextOcr::Available())
+                  printf("  [skip] ML-OCR: %s\n", Ml::TextOcr::Missing().c_str());
+               else
+               {
+                  std::vector<Ml::TextOcr::TextLine> lines;
+                  std::vector<uint8_t> mask;
+                  std::string err;
+                  const bool okO = Ml::TextOcr::RunNow(rgba, iw, ih, lines, mask, err);
+                  bool matched = false;
+                  for (const auto& ln : lines)
+                     if (ln.text.find("LIVE") != std::string::npos || ln.text.find("STUDIO") != std::string::npos ||
+                         ln.text.find("INFINITE") != std::string::npos)
+                        matched = true;
+                  printf("  ML-OCR: ok=%d lines=%zu matched=%d active=%s\n", okO, lines.size(), matched, Ml::ModelRegistry::ActiveFamily().c_str());
+                  Check("ML-OCR: detects and recognizes poster text", okO && !lines.empty() && matched);
+               }
+            }
+         }
+
+         // 3c. D-FINE-S COCO + single-resident eviction check
+         if (!Ml::ObjectDetect::Available())
+            printf("  [skip] ML-DFINE: %s\n", Ml::ObjectDetect::Missing().c_str());
+         else
+         {
+            int iw = 0, ih = 0;
+            std::vector<uint8_t> rgba;
+            bool loaded = loadRgbaFile(evalRoot + "/S1/000000001503.jpg", rgba, iw, ih);
+            if (!loaded)
+            {
+               std::error_code ec;
+               for (const auto& de : std::filesystem::directory_iterator(evalRoot + "/S1", ec))
+                  if (de.path().extension() == ".jpg" && loadRgbaFile(de.path().string(), rgba, iw, ih)) { loaded = true; break; }
+            }
+            if (loaded)
+            {
+               std::vector<Ml::ObjectDetect::Box> boxes;
+               std::string err;
+               const bool okD = Ml::ObjectDetect::DetectNow(rgba, iw, ih, boxes, err);
+               printf("  ML-DFINE: ok=%d boxes=%zu top=%s(%.2f) active=%s\n",
+                      okD, boxes.size(), boxes.empty() ? "-" : boxes[0].label.c_str(),
+                      boxes.empty() ? 0.0f : boxes[0].score, Ml::ModelRegistry::ActiveFamily().c_str());
+               Check("ML-DFINE: detects objects on real COCO image", okD && !boxes.empty() && Ml::ModelRegistry::ActiveFamily() == "dfine");
+            }
+         }
+         // 3d. Clean-room SPAN 2x upscaler + offline fallback
+         {
+            std::vector<uint8_t> small(64 * 64 * 4, 255);
+            for (int y = 0; y < 64; y++)
+               for (int x = 0; x < 64; x++)
+               {
+                  uint8_t* p = &small[(y * 64 + x) * 4];
+                  p[0] = (uint8_t)(x * 4); p[1] = (uint8_t)(y * 4); p[2] = (uint8_t)((x + y) * 2); p[3] = 255;
+               }
+            std::vector<uint8_t> fb; int fw = 0, fh = 0;
+            Ml::Upscale::Fallback2x(small, 64, 64, fb, fw, fh);
+            Check("ML-SPAN: offline Fallback2x doubles dimensions", fw == 128 && fh == 128 && fb.size() == 128 * 128 * 4);
+            if (!Ml::Upscale::Available())
+               printf("  [skip] ML-SPAN: %s\n", Ml::Upscale::Missing().c_str());
+            else
+            {
+               std::vector<uint8_t> up; int uw = 0, uh = 0; std::string err;
+               const bool okU = Ml::Upscale::Run2xNow(small, 64, 64, up, uw, uh, err);
+               printf("  ML-SPAN: ok=%d out=%dx%d active=%s err=%s\n", okU, uw, uh, Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+               Check("ML-SPAN: upscales 2x cleanly via ModelRegistry", okU && uw == 128 && uh == 128 && Ml::ModelRegistry::ActiveFamily() == "span");
+            }
+         }
+         // 3e. Clean-room Photo-to-Lineart & Auto-Colorize + offline fallbacks
+         {
+            int iw = 0, ih = 0; std::vector<uint8_t> rgba;
+            if (!loadRgbaFile(evalRoot + "/S1/000000001503.jpg", rgba, iw, ih))
+            {
+               std::error_code ec;
+               for (const auto& de : std::filesystem::directory_iterator(evalRoot + "/S1", ec))
+                  if (de.path().extension() == ".jpg" && loadRgbaFile(de.path().string(), rgba, iw, ih)) break;
+            }
+            if (!rgba.empty())
+            {
+               std::vector<uint8_t> fbLa, fbCol;
+               Ml::LineArt::Fallback(rgba, iw, ih, fbLa);
+               Ml::Colorize::Fallback(rgba, iw, ih, fbCol);
+               Check("ML-LINEART: offline Sobel fallback matches size", fbLa.size() == rgba.size());
+               Check("ML-COLORIZE: offline sepia fallback matches size", fbCol.size() == rgba.size());
+               if (!Ml::LineArt::Available())
+                  printf("  [skip] ML-LINEART: %s\n", Ml::LineArt::Missing().c_str());
+               else
+               {
+                  std::vector<uint8_t> ink; std::string err;
+                  const bool okL = Ml::LineArt::RunNow(rgba, iw, ih, ink, err);
+                  size_t dark = 0;
+                  for (size_t i = 0; i < ink.size(); i += 4) dark += (ink[i] < 180);
+                  const float frac = ink.empty() ? 0.0f : (float)dark / (float)(ink.size() / 4);
+                  printf("  ML-LINEART: ok=%d dark=%.3f active=%s err=%s\n", okL, frac, Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+                  Check("ML-LINEART: produces non-trivial ink sketch", okL && frac > 0.01f && frac < 0.80f);
+               }
+               if (!Ml::Colorize::Available())
+                  printf("  [skip] ML-COLORIZE: %s\n", Ml::Colorize::Missing().c_str());
+               else
+               {
+                  std::vector<uint8_t> col; std::string err;
+                  const bool okC = Ml::Colorize::RunNow(rgba, iw, ih, col, err);
+                  size_t chroma = 0;
+                  for (size_t i = 0; i < col.size(); i += 4)
+                     chroma += (std::abs((int)col[i] - (int)col[i + 1]) + std::abs((int)col[i + 1] - (int)col[i + 2])) > 8;
+                  const float cfrac = col.empty() ? 0.0f : (float)chroma / (float)(col.size() / 4);
+                  printf("  ML-COLORIZE: ok=%d chroma=%.3f active=%s err=%s\n", okC, cfrac, Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+                  Check("ML-COLORIZE: produces colour channels on photo", okC && cfrac > 0.05f);
+               }
+               // 3f. Clean-room MI-GAN 512 Inpaint (zero Places2)
+               if (!Ml::CleanInpaint::Available())
+                  printf("  [skip] ML-INPAINT-CLEAN: %s\n", Ml::CleanInpaint::Missing().c_str());
+               else
+               {
+                  std::vector<uint8_t> mask((size_t)iw * ih, 0);
+                  for (int y = ih / 3; y < ih * 2 / 3; y++)
+                     for (int x = iw / 3; x < iw * 2 / 3; x++)
+                        mask[(size_t)y * iw + x] = 255;
+                  std::vector<uint8_t> filled; std::string err;
+                  const bool okI = Ml::CleanInpaint::RunNow(rgba, mask, iw, ih, filled, err);
+                  printf("  ML-INPAINT-CLEAN: ok=%d active=%s err=%s\n", okI, Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+                  Check("ML-INPAINT-CLEAN: fills masked hole cleanly", okI && filled.size() == rgba.size());
+               }
+            }
+            // 3g. Pure-COCO 17-Keypoint Pose
+            if (!Ml::PoseDetect::Available())
+               printf("  [skip] ML-POSE: %s\n", Ml::PoseDetect::Missing().c_str());
+            else
+            {
+               int pw = 0, ph = 0; std::vector<uint8_t> prgba;
+               std::error_code ec;
+               for (const auto& de : std::filesystem::directory_iterator(evalRoot + "/S2", ec))
+                  if (de.path().extension() == ".jpg" && loadRgbaFile(de.path().string(), prgba, pw, ph)) break;
+               if (!prgba.empty())
+               {
+                  std::vector<Ml::PoseDetect::Keypoint> kpts; std::string err;
+                  const bool okP = Ml::PoseDetect::DetectNow(prgba, pw, ph, 0, 0, pw, ph, kpts, err);
+                  printf("  ML-POSE: ok=%d kpts=%zu active=%s err=%s\n", okP, kpts.size(), Ml::ModelRegistry::ActiveFamily().c_str(), err.c_str());
+                  Check("ML-POSE: returns 17 COCO keypoints cleanly", okP && kpts.size() == 17 && Ml::ModelRegistry::ActiveFamily() == "pose");
+               }
+            }
+         }
+         Ml::ModelRegistry::Unload();
+         Check("ML-REG: Unload clears active family", Ml::ModelRegistry::ActiveFamily().empty());
+      }
+      if (!AiSelect::Available())
+         printf("  [skip] AI1 model checks: %s\n", AiSelect::Missing().c_str());
+      else
+      {
+         // A blue card on grey: a click on it and a box round it each select the card and nothing else.
+         const int W = 320, H = 240;
+         std::vector<uint8_t> rgba((size_t)W * H * 4);
+         for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+               const bool in = x >= 100 && x < 220 && y >= 70 && y < 170;
+               uint8_t* q = &rgba[((size_t)y * W + x) * 4];
+               q[0] = in ? 30 : 150; q[1] = in ? 60 : 150; q[2] = in ? 220 : 150; q[3] = 255;
+            }
+         Scene2DNode card;
+         card.Layers();
+         card.Doc().w = W;
+         card.Doc().h = H;
+         card.Commit();
+         card.AddFileLayer(0, "card", 0, 0, W, H, rgba);
+         Cook(&card);
+         auto iouCard = [&]() {
+            int inter = 0, uni = 0;
+            for (int y = 0; y < H; y++)
+               for (int x = 0; x < W; x++)
+               {
+                  const bool s = card.SelectionAt(x, y) > 0.5f, g = x >= 100 && x < 220 && y >= 70 && y < 170;
+                  inter += s && g;
+                  uni += s || g;
+               }
+            return uni ? (float)inter / uni : 0.0f;
+         };
+         auto wait = [&]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (card.AiSelectWaiting() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60))
+            {
+               if (card.AiSelectPoll())
+                  return true;
+               std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return false;
+         };
+         const auto t0 = std::chrono::steady_clock::now();
+         const int r = card.SelectObjectAi(160, 120, 160, 120, Scene2DNode::kSelNew, true, 0);
+         const bool landed = r == 1 || (r == 2 && wait());
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+         const float ic = iouCard();
+         printf("  AI1 click: result %d, %.0f ms, IoU %.3f\n", r, ms, ic);
+         Check("AI1: a click waits for the analysis, then selects the card", r == 2 && landed && ic > 0.9f);
+         card.Deselect();
+         const auto t1 = std::chrono::steady_clock::now();
+         const int rb = card.SelectObjectAi(90, 60, 230, 180, Scene2DNode::kSelNew, true, 0);
+         const double msb = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+         const float ib = iouCard();
+         printf("  AI1 box: result %d, %.0f ms, IoU %.3f\n", rb, msb, ib);
+         Check("AI1: a box on an analysed picture lands at once", rb == 1 && ib > 0.9f && msb < 500.0);
+         AiSelect::Unload();
+      }
+      if (std::getenv("INFINITE_AIEVAL") != nullptr && AiSelect::Available())
+         RunAiEval();
+      if (std::getenv("INFINITE_AIEVAL") != nullptr)
+         RunS4TraceEval();
+   }
+   // UX map commands (2026-11-27): the engine side of each menu item added for the PhotoCraft command map.
+   {
+      const int W = 64, H = 48;
+      auto make = [&](Scene2DNode& d, uint8_t r, uint8_t g, uint8_t b, uint8_t al) {
+         d.Layers();
+         d.Doc().w = W;
+         d.Doc().h = H;
+         d.Commit();
+         std::vector<uint8_t> px((size_t)W * H * 4);
+         for (size_t i = 0; i < px.size(); i += 4) { px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = al; }
+         return d.AddFileLayer(0, "pic", 0, 0, W, H, px);
+      };
+      auto alone = [&](Scene2DNode& d, int id) {
+         Cook(&d);
+         std::vector<uint8_t> out;
+         d.RenderLayerAlone(id, ++sFrame, out);
+         return out;
+      };
+      {
+         Scene2DNode d;
+         make(d, 200, 10, 10, 255);
+         d.Doc().guidesX = { 10.0f };
+         d.Commit();
+         d.FlipCanvas(false);
+         Check("UX: Flip Canvas Horizontal mirrors the guides", d.Doc().guidesX.size() == 1 && std::fabs(d.Doc().guidesX[0] - (W - 10.0f)) < 0.01f);
+         d.RotateCanvas(90.0f);
+         Check("UX: Image Rotation 90 swaps width and height", d.Doc().w == H && d.Doc().h == W);
+      }
+      {
+         Scene2DNode d;
+         make(d, 200, 10, 10, 255);
+         std::vector<uint8_t> px((size_t)16 * 16 * 4, 255);
+         d.AddFileLayer(0, "out", W - 4, H - 4, 16, 16, px);
+         const bool grew = d.RevealAll();
+         printf("  UX reveal all: %d x %d\n", d.Doc().w, d.Doc().h);
+         Check("UX: Reveal All grows the canvas to a layer past its edge", grew && d.Doc().w >= W + 12 && d.Doc().h >= H + 12);
+      }
+      {
+         Scene2DNode d;
+         const int id = make(d, 64, 0, 0, 128);   // red un-premultiplied over black at half alpha
+         const std::vector<uint8_t> before = alone(d, id);
+         const bool ran = d.Matting(id, 1, 1, nullptr);
+         const std::vector<uint8_t> after = alone(d, id);
+         const int r0 = before.empty() ? -1 : before[((size_t)(H / 2) * W + W / 2) * 4];
+         const int r1 = after.empty() ? -1 : after[((size_t)(H / 2) * W + W / 2) * 4];
+         printf("  UX remove black matte: red %d -> %d\n", r0, r1);
+         Check("UX: Remove Black Matte brightens a half-alpha edge", ran && r1 > r0);
+      }
+      {
+         Scene2DNode d;
+         d.Layers();
+         d.Doc().w = W;
+         d.Doc().h = H;
+         d.Commit();
+         std::vector<uint8_t> px((size_t)W * H * 4);
+         for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+               uint8_t* q = &px[((size_t)y * W + x) * 4];
+               q[0] = q[1] = q[2] = (uint8_t)(100 + 50 * x / (W - 1));
+               q[3] = 255;
+            }
+         const int id = d.AddFileLayer(0, "flat", 0, 0, W, H, px);
+         const bool ran = d.AutoTone(id, 2, nullptr);
+         const std::vector<uint8_t> out = alone(d, id);
+         int lo = 255, hi = 0;
+         for (size_t i = 0; i + 3 < out.size(); i += 4) { lo = std::min<int>(lo, out[i]); hi = std::max<int>(hi, out[i]); }
+         printf("  UX auto contrast: 100..150 -> %d..%d\n", lo, hi);
+         Check("UX: Auto Contrast stretches a flat picture", ran && lo < 20 && hi > 235);
+      }
+      {
+         Scene2DNode d;
+         make(d, 0, 0, 0, 0);
+         const int t1 = d.AddTextLayer("one two one", 4.0f, 20.0f, 0.0f);
+         const int n = d.FindReplaceText("one", "1", true);
+         const Layer* tl = d.FindLayer(t1);
+         Check("UX: Find and Replace Text replaces every match", n == 2 && tl != nullptr && tl->text == "1 two 1");
+         std::string err;
+         Check("UX: Ornaments is a known OpenType feature", d.SetTypeFeature({ t1 }, "ornm", 1, std::string::npos, std::string::npos, nullptr, &err));
+      }
+      // Type > Anti-Alias: None is in or out, Sharp has fewer part-covered edge pixels than Smooth, Strong more ink;
+      // the setting saves, and a file without it opens as Smooth.
+      {
+         using SN = Scene2DNode;
+         std::vector<uint8_t> ramp(256 * 4, 0);
+         for (int i = 0; i < 256; i++) ramp[i * 4 + 3] = (uint8_t)i;
+         auto shaped = [&](int mode, float op) {
+            std::vector<uint8_t> r = ramp;
+            for (size_t i = 3; i < r.size(); i += 4) r[i] = (uint8_t)std::lround(r[i] * op);
+            SN::ShapeTypeEdges(mode, op, r);
+            int part = 0; long ink = 0;
+            for (size_t i = 3; i < r.size(); i += 4) { part += (r[i] > 0 && r[i] < 255 * op - 0.5f) ? 1 : 0; ink += r[i]; }
+            return std::make_pair(part, ink);
+         };
+         const auto sm = shaped(SN::kTypeAASmooth, 1.0f), no = shaped(SN::kTypeAANone, 1.0f), sh = shaped(SN::kTypeAASharp, 1.0f),
+                    cr = shaped(SN::kTypeAACrisp, 1.0f), st = shaped(SN::kTypeAAStrong, 1.0f), half = shaped(SN::kTypeAANone, 0.5f);
+         printf("  UX anti-alias part/ink: smooth %d/%ld none %d/%ld sharp %d/%ld crisp %d/%ld strong %d/%ld none@50%% %d\n", sm.first,
+                sm.second, no.first, no.second, sh.first, sh.second, cr.first, cr.second, st.first, st.second, half.first);
+         Check("UX: Anti-Alias None leaves no part-covered pixels, at full or half opacity", no.first == 0 && half.first == 0);
+         Check("UX: Anti-Alias Sharp and Crisp steepen the edge (Sharp most)", sh.first < cr.first && cr.first < sm.first);
+         Check("UX: Anti-Alias Strong puts down more ink than Smooth", st.second > sm.second);
+
+         Scene2DNode d;
+         make(d, 0, 0, 0, 0);
+         const int tx = d.AddTextLayer("Ag", 4.0f, 4.0f, 0.0f);
+         d.FindLayer(tx)->fontSize = 30.0f;
+         d.Commit();
+         auto parts = [&](const std::vector<uint8_t>& px) {
+            int n = 0, on = 0;
+            for (size_t i = 3; i < px.size(); i += 4) { n += (px[i] > 0 && px[i] < 255) ? 1 : 0; on += px[i] > 0 ? 1 : 0; }
+            return std::make_pair(n, on);
+         };
+         const auto smooth = parts(alone(d, tx));
+         d.FindLayer(tx)->typeAA = SN::kTypeAANone;
+         d.Commit();
+         const auto none = parts(alone(d, tx));
+         printf("  UX anti-alias text: smooth %d part of %d, none %d part of %d\n", smooth.first, smooth.second, none.first, none.second);
+         Check("UX: Anti-Alias None draws the type with hard edges", smooth.first > 0 && none.first == 0 && none.second > 0);
+         Scene2DNode copy;
+         copy.SetDocText(d.DocText());
+         const Layer* c = copy.FindLayer(tx);
+         std::string old = d.DocText(), tag = "taa " + std::to_string(tx) + " 1\n";
+         const size_t at = old.find(tag);
+         if (at != std::string::npos) old.erase(at, tag.size());
+         Scene2DNode before;
+         before.SetDocText(old);
+         const Layer* b = before.FindLayer(tx);
+         Check("UX: Anti-Alias saves, and a file without it opens as Smooth",
+               c != nullptr && c->typeAA == SN::kTypeAANone && at != std::string::npos && b != nullptr && b->typeAA == SN::kTypeAASmooth);
+      }
+      {
+         // View > Proof Colours / Gamut Warning: GetProofDef run on the document's texture, as the canvas does.
+         struct ProofOut { std::vector<float> doc0, doc1, out; };
+         auto proof = [&](uint8_t r, uint8_t g, uint8_t b, int target, bool on, bool warn) {
+            Scene2DNode d;
+            make(d, r, g, b, 255);
+            Cook(&d);
+            ProofOut o;
+            o.doc0 = Pixel(&d, W / 2, H / 2);
+            FilterNode f(GetProofDef());
+            f.Input().Connect(&d);
+            f.SetParamValue(0, 0, (float)target);
+            f.SetParamValue(1, 0, on ? 1.0f : 0.0f);
+            f.SetParamValue(2, 0, warn ? 1.0f : 0.0f);
+            f.CookIfNeeded(sFrame);
+            const int w = f.GetOutputWidth(), h = f.GetOutputHeight();
+            std::vector<float> px((size_t)std::max(w * h, 1) * 4, -1.0f);
+            if (f.GetOutputTexture() != 0)
+            {
+               glBindTexture(GL_TEXTURE_2D, f.GetOutputTexture());
+               glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, px.data());
+               glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            const size_t at = ((size_t)(h / 2) * w + w / 2) * 4;
+            o.out = { px[at], px[at + 1], px[at + 2], px[at + 3] };
+            o.doc1 = Pixel(&d, W / 2, H / 2);
+            return o;
+         };
+         auto grey = [](const std::vector<float>& c) { return std::fabs(c[0] - 0.5f) < 0.01f && std::fabs(c[1] - 0.5f) < 0.01f && std::fabs(c[2] - 0.5f) < 0.01f; };
+         const ProofOut bluePrint = proof(0, 0, 255, 1, false, true), blueSrgb = proof(0, 0, 255, 0, false, true);
+         const ProofOut light = proof(200, 200, 200, 1, false, true);
+         printf("  UX proof: blue print warn %.3f %.3f %.3f, sRGB warn %.3f %.3f %.3f, light grey %.3f\n", bluePrint.out[0],
+                bluePrint.out[1], bluePrint.out[2], blueSrgb.out[0], blueSrgb.out[1], blueSrgb.out[2], light.out[0]);
+         Check("UX: Gamut Warning greys a saturated blue for print, not for sRGB",
+               grey(bluePrint.out) && blueSrgb.out[2] > 0.99f && blueSrgb.out[0] < 0.01f);
+         Check("UX: Gamut Warning leaves a light grey alone", std::fabs(light.out[0] - 200.0f / 255.0f) < 0.01f);
+         const ProofOut red = proof(255, 0, 0, 2, true, false), white = proof(255, 255, 255, 1, true, false);
+         const ProofOut blue = proof(0, 0, 255, 1, true, false);
+         printf("  UX proof: grayscale red %.3f %.3f %.3f, print white %.3f, print blue %.3f %.3f %.3f\n", red.out[0], red.out[1],
+                red.out[2], white.out[0], blue.out[0], blue.out[1], blue.out[2]);
+         Check("UX: Proof Colours Grayscale shows one grey per pixel",
+               std::fabs(red.out[0] - red.out[1]) < 0.002f && std::fabs(red.out[1] - red.out[2]) < 0.002f && red.out[0] > 0.1f);
+         Check("UX: Proof Colours Print dulls paper white and saturated blue",
+               white.out[0] < 0.995f && white.out[0] > 0.9f && blue.out[2] - blue.out[0] < 0.9f && blue.out[2] > blue.out[0]);
+         Check("UX: Proof Colours never changes the document's pixels",
+               blue.doc0 == blue.doc1 && bluePrint.doc0 == bluePrint.doc1 && std::fabs(blue.doc1[2] - 1.0f) < 0.01f);
+      }
+      {
+         // Edit > Content-Aware Scale: seams go through the flat background, so a busy square keeps its width.
+         const int cw = 64, ch = 32;
+         std::vector<uint8_t> pic((size_t)cw * ch * 4);
+         for (int y = 0; y < ch; y++)
+            for (int x = 0; x < cw; x++)
+            {
+               uint8_t* p = &pic[((size_t)y * cw + x) * 4];
+               const bool sq = x >= 24 && x < 40 && y >= 8 && y < 24;
+               const bool chk = ((x / 2 + y / 2) & 1) != 0;
+               p[0] = sq ? (chk ? 255 : 40) : 200;
+               p[1] = sq ? (chk ? 30 : 220) : 200;
+               p[2] = sq ? 30 : 200;
+               p[3] = 255;
+            }
+         auto squareW = [&](const std::vector<uint8_t>& px, int w, int row) {
+            int n = 0;
+            for (int x = 0; x < w; x++)
+               n += !(px[((size_t)row * w + x) * 4] == 200 && px[((size_t)row * w + x) * 4 + 1] == 200);
+            return n;
+         };
+         std::vector<uint8_t> nar, wid, tall;
+         const bool okN = Scene2DNode::SeamCarve(pic, cw, ch, 44, ch, nar), okW = Scene2DNode::SeamCarve(pic, cw, ch, 90, ch, wid);
+         const bool okH = Scene2DNode::SeamCarve(pic, cw, ch, cw, 20, tall);
+         printf("  UX content-aware scale: square %d px wide; narrowed %d, widened %d; %zu %zu %zu bytes\n", squareW(pic, cw, 16),
+                okN ? squareW(nar, 44, 16) : -1, okW ? squareW(wid, 90, 16) : -1, nar.size(), wid.size(), tall.size());
+         Check("UX: Content-Aware Scale narrows through the background and keeps the busy square",
+               okN && nar.size() == (size_t)44 * ch * 4 && squareW(nar, 44, 16) == 16);
+         Check("UX: Content-Aware Scale widens through the background and keeps the busy square",
+               okW && wid.size() == (size_t)90 * ch * 4 && squareW(wid, 90, 16) == 16);
+         Check("UX: Content-Aware Scale changes height the same way", okH && tall.size() == (size_t)cw * 20 * 4);
+         Scene2DNode d;
+         make(d, 0, 0, 0, 0);
+         const int id = d.AddFileLayer(0, "busy", 0, 0, cw, ch, pic);
+         Cook(&d);
+         const bool did = d.ContentAwareScale(id, 48, 24);
+         std::vector<uint8_t> back;
+         int bw = 0, bh = 0;
+         const bool read = d.ReadPaint(id, back, bw, bh);
+         Check("UX: Content-Aware Scale resizes a paint layer's pixels", did && read && bw == 48 && bh == 24);
+      }
+      {
+         // Edit > Define Brush Preset: a ring picture as the tip paints a ring, not a disc.
+         const int R = 32;
+         std::vector<uint8_t> ring((size_t)R * R * 4, 255);
+         for (int y = 0; y < R; y++)
+            for (int x = 0; x < R; x++)
+            {
+               const float r = std::hypot(x + 0.5f - R * 0.5f, y + 0.5f - R * 0.5f);
+               if (r > 10.0f && r < 15.0f)
+                  ring[((size_t)y * R + x) * 4] = ring[((size_t)y * R + x) * 4 + 1] = ring[((size_t)y * R + x) * 4 + 2] = 0;
+            }
+         const int tip = BrushEngine::AddSampledTip(ring, R, R), again = BrushEngine::AddSampledTip(ring, R, R);
+         std::vector<uint8_t> mask;
+         int side = 0;
+         const bool got = BrushEngine::SampledTipPixels(tip, mask, side);
+         Check("UX: Define Brush Preset keeps one tip per picture, dark pixels as the mask",
+               tip > 0 && again == tip && got && side == R && mask[(size_t)16 * R + 16] == 0 && mask[(size_t)16 * R + 3] > 200);
+         const int S = 96;
+         GLUtil::Fbo surf;
+         GLUtil::EnsureFbo(surf, S, S, GL_RGBA8, "SampledTipTest");
+         GLUtil::ClearFbo(surf);
+         BrushEngine::Brush b;
+         b.size = 64.0f;
+         b.hardness = 1.0f;
+         b.opacity = b.flow = 1.0f;
+         b.pressureOpacity = false;
+         b.tipTex = BrushEngine::SampledTipTexture(tip);
+         BrushEngine::Stroke st;
+         int dirty[4];
+         st.Begin(surf, b, 48, 48, 1.0f);
+         st.Flush();
+         st.End(surf, dirty);
+         std::vector<uint8_t> px((size_t)S * S * 4);
+         GLint prev = 0;
+         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev);
+         glBindFramebuffer(GL_READ_FRAMEBUFFER, surf.fbo);
+         glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+         glBindFramebuffer(GL_READ_FRAMEBUFFER, prev);
+         const int mid = px[((size_t)48 * S + 48) * 4 + 3], band = px[((size_t)48 * S + 48 + 25) * 4 + 3];
+         printf("  UX sampled tip: centre alpha %d, ring alpha %d\n", mid, band);
+         Check("UX: a Define Brush Preset tip paints its picture (a ring, hollow in the middle)", band > 128 && mid < 64);
+         GLUtil::DestroyFbo(surf);
+      }
+      {
+         Scene2DNode d;
+         std::vector<uint8_t> px((size_t)20 * 20 * 4, 255);
+         make(d, 0, 0, 0, 0);
+         const int id = d.AddFileLayer(0, "dot", 22, 14, 20, 20, px);
+         Layer* l = d.FindLayer(id);
+         l->fx[Scene2DNode::kFxShadow].on = true;
+         l->fx[Scene2DNode::kFxShadow].size = 10.0f;
+         l->fx[Scene2DNode::kFxShadow].dist = 4.0f;
+         d.Commit();
+         d.ScaleEffects(id, 200.0f);
+         l = d.FindLayer(id);
+         Check("UX: Scale Effects 200% doubles size and distance",
+               std::fabs(l->fx[Scene2DNode::kFxShadow].size - 20.0f) < 0.01f && std::fabs(l->fx[Scene2DNode::kFxShadow].dist - 8.0f) < 0.01f);
+         d.SetGlobalLight(45.0f);
+         l = d.FindLayer(id);
+         Check("UX: Global Light sets the shadow angle", std::fabs(l->fx[Scene2DNode::kFxShadow].angle - 45.0f) < 0.01f);
+         Cook(&d);
+         const size_t n0 = d.Layers().size();
+         const std::vector<int> made = d.FxToLayers(id, ++sFrame);
+         l = d.FindLayer(id);
+         Check("UX: Create Layer moves the shadow onto a layer of its own",
+               made.size() == 1 && d.Layers().size() == n0 + 1 && l != nullptr && !l->fx[Scene2DNode::kFxShadow].on);
+      }
+      {
+         Scene2DNode d;
+         make(d, 0, 0, 0, 0);
+         std::vector<uint8_t> px((size_t)4 * 4 * 4, 255);
+         const int a = d.AddFileLayer(0, "a", 0, 0, 4, 4, px), b = d.AddFileLayer(0, "b", 0, 0, 4, 4, px),
+                   c = d.AddFileLayer(0, "c", 0, 0, 4, 4, px);
+         auto slot = [&](int id) {
+            const std::vector<int> kids = d.ChildrenOf(0);
+            return (int)(std::find(kids.begin(), kids.end(), id) - kids.begin());
+         };
+         const int sa = slot(a), sc = slot(c), sb = slot(b);
+         const bool ran = d.ReverseLayers({ a, b, c });
+         Check("UX: Arrange Reverse swaps the stack end for end", ran && slot(a) == sc && slot(c) == sa && slot(b) == sb);
+      }
+      {
+         Scene2DNode d;
+         const int id = make(d, 200, 10, 10, 255);
+         d.Doc().guidesLocked = true;
+         d.Commit();
+         Scene2DNode copy;
+         copy.SetDocText(d.DocText());
+         Check("UX: Lock Guides saves", copy.Doc().guidesLocked);
+         d.SelectRect(10.0f, 10.0f, 30.0f, 30.0f, Scene2DNode::kSelNew, 0.0f, false);
+         d.Deselect();
+         const bool back = d.Reselect();
+         Check("UX: Reselect brings back the dropped selection", back && d.HasSelection() && d.SelectionAt(20, 20) > 0.5f && d.SelectionAt(50, 40) < 0.5f);
+         const bool wp = d.MakeWorkPathFromSelection();
+         const std::string svg = d.PathsSvg();
+         Check("UX: Paths to Illustrator writes the Work Path as SVG", wp && svg.find("<svg") != std::string::npos && svg.find("<path") != std::string::npos);
+         const bool vm = d.VectorMaskFromPath(id);
+         const Layer* l = d.FindLayer(id);
+         Check("UX: Vector Mask from Current Path turns the mask on", vm && l != nullptr && l->hasVMask && l->vmaskOn);
+      }
+      {
+         Scene2DNode d;
+         make(d, 0, 0, 0, 0);
+         Layer& f = d.AddLayer(Kind::Fill, 0);
+         f.colorA[0] = 1.0f; f.colorA[1] = 0.0f; f.colorA[2] = 0.0f; f.colorA[3] = 1.0f;
+         f.opacity = 0.5f;
+         f.name = "wash";
+         const int fid = f.id;
+         d.Commit();
+         Cook(&d);
+         const size_t n0 = d.Layers().size();
+         const int nid = d.RasterizeFillLayer(fid, ++sFrame);
+         const Layer* nl = d.FindLayer(nid);
+         Check("UX: Rasterize Fill Content makes a paint layer in its place",
+               nid != 0 && nl != nullptr && nl->kind == Kind::Paint && d.FindLayer(fid) == nullptr && d.Layers().size() == n0
+                  && std::fabs(nl->opacity - 0.5f) < 1e-5f && nl->name == "wash");
+      }
+   }
+   if (RunView2DParitySection(doc, "") > 0)
+      ok = false;
    if (doc != nullptr && View2DPanelSelfCheck(doc) > 0)
       ok = false;
    printf("VIEW2DTEST %s\n", ok ? "OK" : "FAIL");

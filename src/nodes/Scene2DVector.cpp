@@ -5,6 +5,7 @@
 
 #include "Scene2DNode.h"
 #include "TileStore.h"
+#include "core/SelectMaths.h"
 
 #include "gl3.h"
 #include <algorithm>
@@ -49,6 +50,13 @@ namespace
          h = HF(h, g.t);
          for (float f : g.c) h = HF(h, f);
       }
+      h = H(h, (unsigned)s.strokeType);
+      h = HF(h, s.strokeAngle);
+      for (const Scene2DNode::GradStop& g : s.strokeStops)
+      {
+         h = HF(h, g.t);
+         for (float f : g.c) h = HF(h, f);
+      }
       h = HS(h, s.fillImage);
       h = H(h, (unsigned)s.imageMode);
       for (const auto& c : s.meshC) for (float f : c) h = HF(h, f);
@@ -57,7 +65,7 @@ namespace
          h = HF(h, s.cornerR[i]);
          h = H(h, (unsigned)s.cornerType[i]);
       }
-      for (float f : { s.noise, s.miter, s.dashPhase, s.arrowSize, s.taperS, s.taperE, s.pressMin })
+      for (float f : { s.noise, s.miter, s.dashPhase, s.arrowSize, s.arrowConcave, s.taperS, s.taperE, s.pressMin })
          h = HF(h, f);
       h = H(h, (unsigned)(s.arrowS * 64 + s.arrowE * 8 + s.balanced * 4 + s.behind * 2 + s.scaleStroke));
       h = H(h, (unsigned)(s.sides * 64 + s.cap * 16 + s.join * 4 + s.align));
@@ -66,23 +74,30 @@ namespace
       return HS(h, s.svg);
    }
 
-   // Regular polygon / star corners around the box's ellipse, first point at the top.
+   // Regular polygon / star corners around the box's ellipse, first point at the top. A triangle fills its box
+   // instead, apex at the top centre whichever way the box was dragged (PhotoCraft triangle_box_geometry).
    void StarPoints(const Scene2DNode::Shape& s, bool star, std::vector<float>& xy)
    {
       const float cx = (s.x0 + s.x1) * 0.5f, cy = (s.y0 + s.y1) * 0.5f;
       const float rx = std::fabs(s.x1 - s.x0) * 0.5f, ry = std::fabs(s.y1 - s.y0) * 0.5f;
-      const int n = std::clamp(s.sides, 3, 64) * (star ? 2 : 1);
+      int n = std::clamp(s.sides, 3, 64) * (star ? 2 : 1);
       xy.clear();
-      for (int i = 0; i < n; i++)
+      if (s.type == Scene2DNode::Shape::kTriangle)
       {
-         const float a = -kPi * 0.5f + 2.0f * kPi * (float)i / (float)n;
-         const float k = star && (i % 2) == 1 ? std::clamp(s.inner, 0.01f, 1.0f) : 1.0f;
-         xy.push_back(cx + std::cos(a) * rx * k);
-         xy.push_back(cy + std::sin(a) * ry * k);
+         n = 3;
+         xy = { cx, cy - ry, cx + rx, cy + ry, cx - rx, cy + ry };
       }
+      else
+         for (int i = 0; i < n; i++)
+         {
+            const float a = -kPi * 0.5f + 2.0f * kPi * (float)i / (float)n;
+            const float k = star && (i % 2) == 1 ? std::clamp(s.inner, 0.01f, 1.0f) : 1.0f;
+            xy.push_back(cx + std::cos(a) * rx * k);
+            xy.push_back(cy + std::sin(a) * ry * k);
+         }
       // Corner radius (Photoshop's polygon/star Radius): each corner becomes a circular arc tangent to both
       // sides, the tangent run capped at half the shorter side so neighbouring arcs never cross.
-      if (s.radius <= 0.0f)
+      if (!(s.radius > 0.0f))   // NaN too (PhotoCraft hostile_radii_never_panic)
          return;
       const std::vector<float> v = xy;
       xy.clear();
@@ -236,6 +251,7 @@ namespace
          return true;
       case S::kPolygon:
       case S::kStar:
+      case S::kTriangle:
       {
          if (w <= 0 || h <= 0)
             return false;
@@ -537,12 +553,16 @@ namespace
             plutovg_canvas_set_line_join(cv, PLUTOVG_LINE_JOIN_MITER);
             plutovg_canvas_stroke(cv);
             return;
-         case 2:   // triangle
+         case 2:   // triangle; Concavity moves the back's middle toward the tip (+) or away (-), Photoshop's arrowhead
+         {
+            const float c = std::clamp(s.arrowConcave, -Scene2DNode::Shape::kArrowConcaveMax, Scene2DNode::Shape::kArrowConcaveMax) / 100.0f * L;
             plutovg_canvas_move_to(cv, ex + nx * W, ey + ny * W);
             plutovg_canvas_line_to(cv, ex + dx * L, ey + dy * L);
             plutovg_canvas_line_to(cv, ex - nx * W, ey - ny * W);
+            plutovg_canvas_line_to(cv, ex + dx * c, ey + dy * c);
             plutovg_canvas_close_path(cv);
             break;
+         }
          case 3:   // circle
             plutovg_canvas_circle(cv, ex + dx * W * 0.5f, ey + dy * W * 0.5f, W);
             break;
@@ -664,8 +684,25 @@ namespace
             plutovg_canvas_set_dash(c, s.dashPhase, d, 2);
          }
       };
+      // The stroke's paint: its colour, or its gradient over the item's box (the fill's geometry, from a copy whose
+      // fill is the stroke's). A conical stroke paints through a surface freed after the stroke.
+      std::vector<plutovg_surface_t*> owned;
+      auto strokePaint = [&](plutovg_canvas_t* c) {
+         if (s.strokeType < 1 || s.strokeType > 4)
+         {
+            plutovg_canvas_set_rgba(c, s.strokeC[0], s.strokeC[1], s.strokeC[2], s.strokeC[3]);
+            return;
+         }
+         S g = s;
+         g.fillType = s.strokeType;
+         g.fillAngle = s.strokeAngle;
+         g.fillStops = s.strokeStops;
+         std::copy(s.strokeC, s.strokeC + 4, g.fillC);
+         if (plutovg_surface_t* own = SetFillPaint(c, g))
+            owned.push_back(own);
+      };
       plutovg_canvas_save(cv);
-      setColor(s.strokeC);
+      strokePaint(cv);
       const bool tapered = s.taperS > 0.0f || s.taperE > 0.0f;
       if (tapered)
          TaperStroke(cv, s, width);
@@ -687,7 +724,7 @@ namespace
          plutovg_canvas_t* t = plutovg_canvas_create(tmp);
          lineStyle(t);
          BuildPath(t, s);
-         plutovg_canvas_set_rgba(t, s.strokeC[0], s.strokeC[1], s.strokeC[2], s.strokeC[3]);
+         strokePaint(t);
          plutovg_canvas_set_line_width(t, width * 2.0f);
          plutovg_canvas_stroke(t);
          BuildPath(t, s);
@@ -711,10 +748,12 @@ namespace
       if (!closedShape && (s.arrowS > 0 || s.arrowE > 0))
       {
          plutovg_canvas_set_dash_array(cv, nullptr, 0);
-         setColor(s.strokeC);
+         strokePaint(cv);
          Arrowheads(cv, s, width);
       }
       plutovg_canvas_restore(cv);
+      for (plutovg_surface_t* own : owned)
+         plutovg_surface_destroy(own);
       if (s.behind)
          drawFill();
    }
@@ -764,6 +803,77 @@ namespace
       RasterShapesArgb(shapes.data(), shapes.size(), w, h, mask, argb.data(), strokeK);
       out.resize(argb.size());
       plutovg_convert_argb_to_rgba(out.data(), argb.data(), w, h, w * 4);
+   }
+
+   // A soft shape (PhotoCraft soft_shape_tests): the fills alone, their alpha feathered (Gaussian, sigma = feather) and
+   // shown at 1 - density beyond the path, then the strokes alone drawn crisp over them. Straight RGBA, top row first.
+   void RasterSoftShapes(const std::vector<Scene2DNode::Shape>& shapes, int w, int h, float feather, float density, std::vector<uint8_t>& out,
+                         float strokeK)
+   {
+      feather = std::isfinite(feather) ? std::clamp(feather, 0.0f, 128.0f) : 0.0f;
+      density = std::isfinite(density) ? std::clamp(density, 0.0f, 1.0f) : 1.0f;
+      std::vector<Scene2DNode::Shape> fills = shapes, strokes = shapes;
+      float base[3] = { 0.0f, 0.0f, 0.0f };   // beyond every fill: the first fill's colour
+      bool haveBase = false;
+      for (auto& f : fills)
+      {
+         f.strokeOn = false;
+         if (!haveBase && f.fillOn && f.op == Scene2DNode::Shape::kAdd)
+         {
+            std::copy(f.fillC, f.fillC + 3, base);
+            haveBase = true;
+         }
+      }
+      for (auto& k : strokes)
+         k.fillOn = false;
+      const size_t n = (size_t)w * h;
+      std::vector<uint8_t> fp;
+      RasterShapes(fills, w, h, false, fp, strokeK);
+      std::vector<float> a(n), pr(n), pg(n), pb(n);
+      for (size_t i = 0; i < n; i++)
+      {
+         const float al = fp[i * 4 + 3] / 255.0f;
+         a[i] = al;
+         pr[i] = fp[i * 4] / 255.0f * al;
+         pg[i] = fp[i * 4 + 1] / 255.0f * al;
+         pb[i] = fp[i * 4 + 2] / 255.0f * al;
+      }
+      if (feather > 0.25f)
+         for (std::vector<float>* c : { &a, &pr, &pg, &pb })
+            SelectMaths::GaussianBlur(*c, w, h, feather);
+      out.assign(n * 4, 0);
+      for (size_t i = 0; i < n; i++)
+      {
+         const float al = std::clamp(a[i], 0.0f, 1.0f);
+         const float shown = (1.0f - density) + density * al;
+         float rgb[3] = { base[0], base[1], base[2] };
+         if (al > 1e-4f)
+         {
+            rgb[0] = pr[i] / al, rgb[1] = pg[i] / al, rgb[2] = pb[i] / al;
+            // Beyond the path the base colour shows through what the feathered edge leaves.
+            const float k = (1.0f - density) * (1.0f - al) / std::max(1e-4f, shown);
+            for (int c = 0; c < 3; c++)
+               rgb[c] = rgb[c] * (1.0f - k) + base[c] * k;
+         }
+         for (int c = 0; c < 3; c++)
+            out[i * 4 + c] = (uint8_t)std::lround(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f);
+         out[i * 4 + 3] = (uint8_t)std::lround(std::clamp(shown, 0.0f, 1.0f) * 255.0f);
+      }
+      std::vector<uint8_t> sp;
+      RasterShapes(strokes, w, h, false, sp, strokeK);
+      for (size_t i = 0; i < n; i++)
+      {
+         const float sa = sp[i * 4 + 3] / 255.0f;
+         if (sa <= 0.0f)
+            continue;
+         const float da = out[i * 4 + 3] / 255.0f, oa = sa + da * (1.0f - sa);
+         for (int c = 0; c < 3; c++)
+         {
+            const float v = (sp[i * 4 + c] / 255.0f * sa + out[i * 4 + c] / 255.0f * da * (1.0f - sa)) / std::max(1e-6f, oa);
+            out[i * 4 + c] = (uint8_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f);
+         }
+         out[i * 4 + 3] = (uint8_t)std::lround(oa * 255.0f);
+      }
    }
 
    void Upload(unsigned& tex, int& tw, int& th, int w, int h, const std::vector<uint8_t>& topFirst)
@@ -863,7 +973,16 @@ int Scene2DNode::AddTextLayer(const std::string& text, float x, float y, float b
    l.ay = 0.0f;
    l.x = x;
    l.y = y;
+   // A saved default type style (Type > Save Default Type Styles) starts every new type layer.
+   if (mDefaultTypeSet)
+   {
+      SetSummary(l, mDefaultType);
+      l.runs.assign(1, { l.text.size(), mDefaultType });
+      l.runSummary = mDefaultType;
+      l.runText = l.text;
+   }
    const int id = l.id;
+   NoteTypeWarnings(id);
    Commit();
    return id;
 }
@@ -974,6 +1093,7 @@ void Scene2DNode::Outline(const Shape& s, std::vector<std::vector<float>>& out)
    }
    case Shape::kPolygon:
    case Shape::kStar:
+   case Shape::kTriangle:
    {
       std::vector<float> p;
       StarPoints(s, s.type == Shape::kStar, p);
@@ -1071,6 +1191,38 @@ int Scene2DNode::ConvertTextToShapes(int id)
    int tw = 0, th = 0;
    if (!TextSize(*src, tw, th) || tw <= 0 || th <= 0)
       return 0;
+   // Warp Text: the letters fit the box before the warp; the anchors go through the warp afterwards.
+   if (src->warpStyle != 0)
+   {
+      tw = std::max(1, mTextBoxes[id].gw);
+      th = std::max(1, mTextBoxes[id].gh);
+   }
+   // Type on / in a path and vertical type: the glyphs where they were laid, about the box centre.
+   if (UsesGlyphType(*src))
+   {
+      std::vector<std::vector<float>> glyphs;
+      if (!TypeGlyphAnchors(*src, glyphs) || glyphs.empty())
+         return 0;
+      const float gx = std::clamp(std::fabs(src->sx), 0.01f, 100.0f), gy = std::clamp(std::fabs(src->sy), 0.01f, 100.0f);
+      std::vector<Shape> out;
+      for (auto& p : glyphs)
+      {
+         Shape s;
+         s.type = Shape::kPath;
+         s.closed = true;
+         s.fillOn = true;
+         std::copy(src->textC, src->textC + 4, s.fillC);
+         s.op = out.empty() ? Shape::kAdd : Shape::kXor;
+         s.pts.resize(p.size());
+         for (size_t i = 0; i + 1 < p.size(); i += 2)
+         {
+            s.pts[i] = (p[i] + tw * 0.5f) * gx;
+            s.pts[i + 1] = (p[i + 1] + th * 0.5f) * gy;
+         }
+         out.push_back(std::move(s));
+      }
+      return ShapesLayerFromText(id, tw, th, std::move(out));
+   }
    const std::string text = src->caps ? UpperText(src->text) : src->text;
    const float letter = src->fontSize > 0.0f ? src->tracking / src->fontSize : 0.0f;
    // Cap height is one unit; an em is about 1.43 of it.
@@ -1084,8 +1236,18 @@ int Scene2DNode::ConvertTextToShapes(int id)
       Line ln;
       ln.x0 = ln.x1 = 0.0f;
       std::string err;
-      if (!row.empty() && Platform::GetTextOutlines(row, src->font, letter, ln.c, err))
+      float base = 0.0f;
+      if (!row.empty() && Platform::GetTextOutlines(row, src->font, letter, ln.c, err, &base))
       {
+         // Each row comes back centred on its own ink: put every row's baseline at 0 so rows with and without
+         // descenders stack on the leading alike.
+         for (auto& c : ln.c)
+         {
+            for (size_t i = 1; i < c.points.size(); i += 2)
+               c.points[i] -= base;
+            for (size_t i = 1; i < c.curve.size(); i += 2)
+               c.curve[i] -= base;
+         }
          ln.x0 = 1e30f;
          ln.x1 = -1e30f;
          for (const auto& c : ln.c)
@@ -1204,7 +1366,38 @@ int Scene2DNode::ConvertTextToShapes(int id)
       }
       shapes.push_back(std::move(s));
    }
+   return ShapesLayerFromText(id, tw, th, std::move(shapes));
+}
+
+// The shapes (box px times the layer's scale) as a new vector layer above the text, which hides.
+int Scene2DNode::ShapesLayerFromText(int id, int tw, int th, std::vector<Shape> shapes)
+{
+   const Layer* src = FindConst(id);
+   if (src == nullptr || shapes.empty())
+      return 0;
+   const float bx = std::clamp(std::fabs(src->sx), 0.01f, 100.0f), by = std::clamp(std::fabs(src->sy), 0.01f, 100.0f);
+   // Warp Text: every anchor and handle through the same warp the raster had, into the warped box.
+   if (src->warpStyle != 0)
+   {
+      const TextBox& tb = mTextBoxes[id];
+      const float W0 = (float)std::max(1, tw), H0 = (float)std::max(1, th);
+      const float W1 = (float)std::max(1, tb.w), H1 = (float)std::max(1, tb.h);
+      for (Shape& s : shapes)
+         for (size_t i = 0; i + 1 < s.pts.size(); i += 2)
+         {
+            float u = s.pts[i] / bx / W0 * 2.0f - 1.0f, v = s.pts[i + 1] / by / H0 * 2.0f - 1.0f;
+            WarpStyleMap(src->warpStyle, src->warpBend, src->warpH, src->warpV, src->warpVert, u, v, H0 / W0);
+            s.pts[i] = (W1 * 0.5f + u * W0 * 0.5f) * bx;
+            s.pts[i + 1] = (H1 * 0.5f + v * H0 * 0.5f) * by;
+         }
+      tw = (int)W1;
+      th = (int)H1;
+   }
    Layer v = *src;   // copy before the add: it may move the layers
+   v.typeMode = 0;
+   v.typePath.clear();
+   v.vertical = false;
+   v.warpStyle = 0;
    const int vid = AddVectorLayer(id);
    Layer* dst = FindLayer(vid);
    if (dst == nullptr)
@@ -1254,10 +1447,36 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
    if (l.highlight)
       for (float f : l.highlightC)
          key = HF(key, f);
+   key = H(key, (unsigned)(l.typeMode | (l.pathFlip << 2) | (l.vertical << 3) | (l.warpVert << 4)));
+   key = H(key, (unsigned)l.warpStyle);
+   key = H(key, (unsigned)l.typeAA + 101u);
+   for (float f : { l.pathOffset, l.pathEnd, l.warpBend, l.warpH, l.warpV })
+      key = HF(key, f);
+   for (const Shape& s : l.typePath)
+      key = HashShape(key, s);
+   // Styled runs, as they would be synced now (the layer's fields may have moved since the last save).
+   const std::vector<TextRun> runs = CharRuns(l);
+   float runMax = l.fontSize;
+   const bool styled = runs.size() > 1 || (runs.size() == 1 && !runs[0].st.Plain());
+   if (styled)
+      for (const TextRun& r : runs)
+      {
+         key = H(key, (unsigned)r.len);
+         key = HS(key, r.st.font);
+         key = HS(key, r.st.features);
+         for (float f : { r.st.size, r.st.tracking, r.st.c[0], r.st.c[1], r.st.c[2], r.st.c[3], r.st.kern })
+            key = HF(key, f);
+         key = H(key, (unsigned)(r.st.bold | (r.st.italic << 1) | (r.st.underline << 2) | (r.st.caps << 3) | (r.st.kernMode << 4)));
+         runMax = std::max(runMax, r.st.size);
+      }
    TextBox& tb = mTextBoxes[l.id];
    if (tb.key != key || tb.rgba.empty())
    {
       tb.key = key;
+      if (UsesGlyphType(l))
+         GlyphTypeRaster(l, tb);
+      else
+      {
       // Lay out in a canvas wide enough for the longest line (or the box), then trim to the ink.
       int lines = 1, longest = 0, cur = 0;
       for (char c : l.text)
@@ -1274,17 +1493,28 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
       // Super/subscript: the letters at 58%, raised by a third or dropped by a seventh of the full size.
       const float full = std::clamp(l.fontSize, 1.0f, 2000.0f);
       const float size = l.script != 0 ? full * 0.58f : full;
+      // The canvas fits the largest run (a run bigger than the first one needs the room).
+      const float roomScale = std::clamp(runMax, 1.0f, 2000.0f) / full;
       const float shift = l.baseShift + (l.script == 1 ? full * 0.33f : l.script == 2 ? -full * 0.14f : 0.0f);
       const float tsx = std::clamp(l.textSX, 0.01f, 100.0f), tsy = std::clamp(l.textSY, 0.01f, 100.0f);
-      const int pad = (int)std::ceil(size * 0.5f + std::fabs(shift)) + 4;
+      const int pad = (int)std::ceil(size * roomScale * 0.5f + std::fabs(shift)) + 4;
       // No break: the box never wraps (laid out as point text).
       const float boxW = l.noBreak ? 0.0f : l.boxW;
       int cw = boxW > 0.0f ? (int)std::ceil(boxW) + pad * 2
-                             : (int)std::ceil((longest * size * (0.9f + std::max(0.0f, l.tracking) * 0.01f) + l.indentL + l.indentFirst) * tsx) +
-                                  pad * 2 + (int)size;
-      int ch = (int)std::ceil((lines * size * std::max(0.5f, l.leading) * 1.4f + lines * (l.spaceBefore + l.spaceAfter)) * tsy) + pad * 2;
+                             : (int)std::ceil((longest * size * roomScale * (0.9f + std::max(0.0f, l.tracking) * 0.01f) + l.indentL + l.indentFirst) * tsx) +
+                                  pad * 2 + (int)(size * roomScale);
+      int ch = (int)std::ceil((lines * size * roomScale * std::max(0.5f, l.leading) * 1.4f + lines * (l.spaceBefore + l.spaceAfter)) * tsy) + pad * 2;
       if (boxW > 0.0f)
-         ch = std::max(ch, (int)std::ceil(size * 1.5f * (1 + longest * size * 0.6f / std::max(1.0f, boxW)))) + pad * 2;
+      {
+         // Wrapped lines at the leading asked for: a loose leading must not clip the lower lines off the canvas.
+         size_t glyphs = 0;
+         for (char c : l.text)
+            glyphs += (c & 0xC0) != 0x80 && c != '\n' ? 1 : 0;
+         const float wrapped = (float)lines + (float)glyphs * size * 0.6f / std::max(1.0f, boxW);
+         const float pitch = size * roomScale * std::max(1.07f, std::max(0.5f, l.leading) * 1.4f) + l.spaceBefore + l.spaceAfter;
+         ch = std::max(ch, (int)std::ceil(size * 1.5f * (1 + longest * size * 0.6f / std::max(1.0f, boxW))) + pad * 2);
+         ch = std::max(ch, (int)std::ceil(wrapped * pitch * tsy) + pad * 2);
+      }
       cw = std::clamp(cw, 8, 8192);
       ch = std::clamp(ch, 8, 8192);
       std::vector<uint8_t> px((size_t)cw * ch * 4, 0);
@@ -1292,6 +1522,21 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
       {
          Platform::TextRasterRequest req;
          req.text = l.caps ? UpperText(l.text) : l.text;
+         // ALL CAPS on single runs, where it keeps the byte length (the spans index the bytes).
+         if (!l.caps && styled)
+         {
+            size_t at = 0;
+            for (const TextRun& r : runs)
+            {
+               if (r.st.caps && at + r.len <= l.text.size())
+               {
+                  const std::string up = UpperText(l.text.substr(at, r.len));
+                  if (up.size() == r.len)
+                     req.text.replace(at, r.len, up);
+               }
+               at += r.len;
+            }
+         }
          req.bold = l.bold;
          req.italic = l.italic;
          req.underline = l.underline;
@@ -1307,6 +1552,7 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
          req.wrapWidth = boxW > 0.0f ? std::clamp(boxW / (float)cw, 0.05f, 1.0f) : 1.0f;
          req.wrapHeight = 1.0f;
          req.lineSpacing = l.leading;
+         req.exactLeading = true;
          req.strike = l.strike;
          req.kerning = l.kerning;
          req.baseShift = shift;
@@ -1331,6 +1577,35 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
          // Width / height scale: the letters stretch about the box centre; a box keeps its width.
          req.scaleX = tsx;
          req.scaleY = tsy;
+         // Styled runs; ALL CAPS that changes the byte length (e.g. a German sharp s) draws one style.
+         if (styled && req.text.size() == l.text.size())
+         {
+            const float alpha = std::max(1e-4f, std::clamp(l.textC[3], 0.0f, 1.0f));
+            size_t at = 0;
+            for (const TextRun& r : runs)
+            {
+               Platform::TextRasterRequest::Span sp;
+               sp.start = at;
+               sp.len = r.len;
+               sp.font = r.st.font;
+               sp.size = (l.script != 0 ? 0.58f : 1.0f) * std::clamp(r.st.size, 1.0f, 2000.0f);
+               sp.tracking = r.st.tracking;
+               std::copy(r.st.c, r.st.c + 3, sp.color);
+               sp.color[3] = std::clamp(r.st.c[3] / alpha, 0.0f, 1.0f);
+               sp.bold = r.st.bold;
+               sp.italic = r.st.italic;
+               sp.underline = r.st.underline;
+               sp.features = r.st.features;
+               // Tabular figures keep one advance: the font's pair kerning between them is off (Photoshop, PhotoCraft
+               // tabular numerals), unless the run turns kern on itself.
+               if ((" " + sp.features + " ").find(" tnum ") != std::string::npos && (" " + sp.features + " ").find("kern ") == std::string::npos)
+                  sp.features += " -kern";
+               sp.kernMode = r.st.kernMode;
+               sp.kern = r.st.kern;
+               req.spans.push_back(sp);
+               at += r.len;
+            }
+         }
          float fitted = size;
          Platform::RasterizeText(req, cw, ch, px.data(), fitted);
       }
@@ -1386,6 +1661,12 @@ bool Scene2DNode::TextSize(const Layer& l, int& w, int& h)
             tb.w = nw;
          }
       }
+      }
+      tb.gw = tb.w;
+      tb.gh = tb.h;
+      if (l.warpStyle != 0)
+         WarpTypeRaster(l, tb);
+      ShapeTypeEdges(l.typeAA, l.textC[3], tb.rgba);
    }
    w = tb.w;
    h = tb.h;
@@ -1432,6 +1713,10 @@ Scene2DNode::Raster* Scene2DNode::SyncRaster(std::map<int, Raster>& in, const La
    }
    if (mask)
       key = H(key, (unsigned)std::lround(l.vmaskFeather * 64.0f));
+   const bool soft = !mask && l.kind == Kind::Vector && l.SoftShape();
+   if (soft)
+      key = H(H(key, (unsigned)std::lround(std::clamp(l.shapeFeather, 0.0f, 128.0f) * 64.0f)),
+              (unsigned)std::lround(std::clamp(l.shapeDensity, 0.0f, 1.0f) * 4096.0f) + 11u);
    key = H(H(H(key, (unsigned)w), (unsigned)h), (unsigned)l.aaMode);
    Raster& r = in[l.id];
    if (r.key == key && r.tex != 0)
@@ -1443,49 +1728,18 @@ Scene2DNode::Raster* Scene2DNode::SyncRaster(std::map<int, Raster>& in, const La
          for (size_t i = 3; i < px.size(); i += 4)
             px[i] = px[i] >= 128 ? 255 : 0;
    };
-   // Separable 3-pass sliding box blur on the alpha channel for feathered vector masks.
+   // Feathered vector masks: a Gaussian of sigma = Feather on the alpha, Photoshop's measured ramp
+   // (PhotoCraft feather_matches_photoshops_ramp: within 1 level).
    auto featherAlpha = [&](std::vector<uint8_t>& px) {
       if (!mask || l.vmaskFeather <= 0.25f || w <= 0 || h <= 0)
          return;
-      const int rad = std::clamp((int)std::lround(l.vmaskFeather), 1, 128);
       const size_t npix = (size_t)w * (size_t)h;
-      std::vector<float> bufA(npix), bufB(npix);
+      std::vector<float> a(npix);
       for (size_t i = 0; i < npix; i++)
-         bufA[i] = (float)px[i * 4 + 3];
-      for (int pass = 0; pass < 3; pass++)
-      {
-         const float denom = (float)(rad * 2 + 1);
-         for (int y = 0; y < h; y++)
-         {
-            const float* row = &bufA[(size_t)y * w];
-            float* dst = &bufB[(size_t)y * w];
-            float acc = 0.0f;
-            for (int k = -rad; k <= rad; k++)
-               acc += row[std::clamp(k, 0, w - 1)];
-            for (int x = 0; x < w; x++)
-            {
-               dst[x] = acc / denom;
-               const int addX = std::min(x + rad + 1, w - 1);
-               const int subX = std::max(x - rad, 0);
-               acc += row[addX] - row[subX];
-            }
-         }
-         for (int x = 0; x < w; x++)
-         {
-            float acc = 0.0f;
-            for (int k = -rad; k <= rad; k++)
-               acc += bufB[(size_t)std::clamp(k, 0, h - 1) * w + x];
-            for (int y = 0; y < h; y++)
-            {
-               bufA[(size_t)y * w + x] = acc / denom;
-               const int addY = std::min(y + rad + 1, h - 1);
-               const int subY = std::max(y - rad, 0);
-               acc += bufB[(size_t)addY * w + x] - bufB[(size_t)subY * w + x];
-            }
-         }
-      }
+         a[i] = (float)px[i * 4 + 3];
+      SelectMaths::GaussianBlur(a, w, h, l.vmaskFeather);
       for (size_t i = 0; i < npix; i++)
-         px[i * 4 + 3] = (uint8_t)std::clamp((int)std::lround(bufA[i]), 0, 255);
+         px[i * 4 + 3] = (uint8_t)std::clamp((int)std::lround(a[i]), 0, 255);
    };
    if (l.kind == Kind::Text && !mask)
    {
@@ -1505,7 +1759,7 @@ Scene2DNode::Raster* Scene2DNode::SyncRaster(std::map<int, Raster>& in, const La
       float lo[2], hi[2];
       // A shape being drawn or dragged is the top one (Illustrator redraws only what changed): the shapes under
       // it are drawn once, and each frame only the last shape's box is redrawn, converted and uploaded.
-      const bool local = !(mask && l.vmaskFeather > 0.25f) && last != nullptr && last->op == Shape::kAdd && last->type != Shape::kSvg &&
+      const bool local = !soft && !(mask && l.vmaskFeather > 0.25f) && last != nullptr && last->op == Shape::kAdd && last->type != Shape::kSvg &&
                          last->noise <= 0.0f && ShapeBounds(*last, lo, hi);
       const unsigned long long bk = H(H(H(H(prefix, (unsigned)w), (unsigned)h), (unsigned)l.aaMode), (unsigned)std::lround(strokeK * 4096.0f) + (mask ? 7u : 0u));
       if (!local)
@@ -1516,7 +1770,10 @@ Scene2DNode::Raster* Scene2DNode::SyncRaster(std::map<int, Raster>& in, const La
          r.work.shrink_to_fit();
          r.baseKey = 0;
          std::vector<uint8_t> px;
-         RasterShapes(all, w, h, mask, px, strokeK);
+         if (soft)
+            RasterSoftShapes(all, w, h, l.shapeFeather, l.shapeDensity, px, strokeK);
+         else
+            RasterShapes(all, w, h, mask, px, strokeK);
          hard(px);
          featherAlpha(px);
          Upload(r.tex, r.w, r.h, w, h, px);
@@ -2005,7 +2262,7 @@ std::string Scene2DNode::ToSvg(const Layer& l)
          else if (s.type == Shape::kLine)
             geo = "<line x1=\"" + std::to_string(s.x0) + "\" y1=\"" + std::to_string(s.y0) + "\" x2=\"" + std::to_string(s.x1) +
                   "\" y2=\"" + std::to_string(s.y1) + "\"";
-         else if (s.type == Shape::kPolygon || s.type == Shape::kStar)
+         else if (s.type == Shape::kPolygon || s.type == Shape::kStar || s.type == Shape::kTriangle)
          {
             std::vector<float> xy;
             StarPoints(s, s.type == Shape::kStar, xy);
@@ -2119,6 +2376,109 @@ bool Scene2DNode::ImportSvg(int id, const std::string& svgText)
    return true;
 }
 
+void Scene2DNode::CopyShapeStyle(const Shape& from, Shape& to)
+{
+   to.fillOn = from.fillOn;
+   std::copy(from.fillC, from.fillC + 4, to.fillC);
+   to.fillType = from.fillType;
+   to.fillAngle = from.fillAngle;
+   to.fillStops = from.fillStops;
+   to.fillImage = from.fillImage;
+   to.imageMode = from.imageMode;
+   std::copy(&from.meshC[0][0], &from.meshC[0][0] + 16, &to.meshC[0][0]);
+   to.noise = from.noise;
+   to.strokeOn = from.strokeOn;
+   std::copy(from.strokeC, from.strokeC + 4, to.strokeC);
+   to.strokeType = from.strokeType;
+   to.strokeAngle = from.strokeAngle;
+   to.strokeStops = from.strokeStops;
+   to.width = from.width;
+   to.cap = from.cap;
+   to.join = from.join;
+   to.align = from.align;
+   to.dash = from.dash;
+   to.gap = from.gap;
+   to.dashPhase = from.dashPhase;
+   to.balanced = from.balanced;
+   to.miter = from.miter;
+   to.behind = from.behind;
+   to.scaleStroke = from.scaleStroke;
+}
+
+int Scene2DNode::CombineShapeLayers(const std::vector<int>& ids, int op)
+{
+   Layers();
+   if (op < Shape::kAdd || op > Shape::kXor)
+      return 0;
+   // The vector layers among the ids, bottom to top in the stack.
+   std::vector<int> order;
+   for (const Layer& l : mLayers)
+      if (l.kind == Kind::Vector && std::find(ids.begin(), ids.end(), l.id) != ids.end())
+         order.push_back(l.id);
+   if (order.size() < 2)
+      return 0;
+   auto locked = [&](const Layer& l) {
+      unsigned lk = l.lock;
+      for (int p = l.parent, guard = 0; p != 0 && guard < 64; guard++)
+      {
+         const Layer* g = FindConst(p);
+         if (g == nullptr)
+            break;
+         lk |= g->lock;
+         p = g->parent;
+      }
+      return (lk & (kLockAll | kLockPixels)) != 0;
+   };
+   for (int id : order)
+      if (locked(*FindConst(id)))
+         return 0;
+   const int keep = order.back();
+   float t[6];
+   LayerMatrix(*FindConst(keep), t);
+   const float det = t[0] * t[4] - t[1] * t[3];
+   if (!std::isfinite(det) || std::fabs(det) < 1e-8f)
+      return 0;
+   // Inverse of the top layer's box -> document map.
+   const float inv[6] = { t[4] / det, -t[1] / det, (t[1] * t[5] - t[4] * t[2]) / det,
+                          -t[3] / det, t[0] / det, (t[3] * t[2] - t[0] * t[5]) / det };
+   Shape style;
+   if (!FindConst(keep)->shapes.empty())
+      style = FindConst(keep)->shapes.front();
+   std::vector<Shape> merged;
+   for (size_t li = 0; li < order.size(); li++)
+   {
+      const Layer& src = *FindConst(order[li]);
+      float a[6];
+      LayerMatrix(src, a);
+      // m = inv * a: the source box -> the top layer's box.
+      const float m[6] = { inv[0] * a[0] + inv[1] * a[3], inv[0] * a[1] + inv[1] * a[4], inv[0] * a[2] + inv[1] * a[5] + inv[2],
+                           inv[3] * a[0] + inv[4] * a[3], inv[3] * a[1] + inv[4] * a[4], inv[3] * a[2] + inv[4] * a[5] + inv[5] };
+      const float eps = 1e-5f;
+      const bool axial = std::fabs(m[1]) < eps && std::fabs(m[3]) < eps;
+      const bool same = axial && std::fabs(m[0] - 1.0f) < eps && std::fabs(m[4] - 1.0f) < eps;   // a pure move
+      for (size_t j = 0; j < src.shapes.size(); j++)
+      {
+         Shape s = src.shapes[j];
+         if (s.type == Shape::kSvg && !same && (!axial || m[0] <= 0.0f || m[4] <= 0.0f))
+            return 0;   // an SVG item keeps its box; only a move or a positive axis-aligned scale maps it exactly
+         if (!TransformShape(s, m))
+            continue;   // an empty live shape draws nothing
+         if (order[li] != keep)
+            CopyShapeStyle(style, s);
+         if (li > 0)
+            s.op = op;   // the bottom layer's items keep their own ops
+         merged.push_back(std::move(s));
+      }
+   }
+   Layer* top = FindLayer(keep);
+   top->shapes = std::move(merged);
+   for (int id : order)
+      if (id != keep)
+         RemoveLayer(id);
+   Commit();
+   return keep;
+}
+
 unsigned Scene2DNode::VectorMaskTexture(int id)
 {
    Layers();
@@ -2127,6 +2487,92 @@ unsigned Scene2DNode::VectorMaskTexture(int id)
       return 0;
    Raster* r = SyncRaster(mVMasks, *l, true);
    return r != nullptr ? r->tex : 0;
+}
+
+// Ported from PhotoCraft engine/src/cmd/vector_cmds/shape.rs arrow_axis_scales (Apache 2.0), in Infinite's row-major
+// matrix (x' = m0 x + m1 y + m2, y' = m3 x + m4 y + m5).
+bool Scene2DNode::ArrowAxisScales(const float m[6], float x0, float y0, float x1, float y1, float& axial, float& perpendicular)
+{
+   const double dx = (double)x1 - x0, dy = (double)y1 - y0, len = std::hypot(dx, dy);
+   if (!std::isfinite(len) || len <= 1e-12)
+      return false;
+   const double ux = dx / len, uy = dy / len;
+   const double ax = m[0] * ux + m[1] * uy, ay = m[3] * ux + m[4] * uy;
+   const double px = -m[0] * uy + m[1] * ux, py = -m[3] * uy + m[4] * ux;
+   const double a = std::hypot(ax, ay), p = std::hypot(px, py);
+   if (!std::isfinite(a) || !std::isfinite(p) || a <= 1e-12 || p <= 1e-12)
+      return false;
+   if (std::fabs(ax * px + ay * py) > 1e-5 * a * p)
+      return false;
+   axial = (float)a;
+   perpendicular = (float)p;
+   return true;
+}
+
+bool Scene2DNode::TransformShape(Shape& s, const float m[6])
+{
+   for (int i = 0; i < 6; i++)
+      if (!std::isfinite(m[i]))
+         return false;
+   const float eps = 1e-5f;
+   const bool axial = std::fabs(m[1]) < eps && std::fabs(m[3]) < eps;
+   const bool positive = axial && m[0] > 0.0f && m[4] > 0.0f;
+   const bool uniform = positive && std::fabs(m[0] - m[4]) <= eps * std::max(1.0f, std::fabs(m[0]));
+   const float k = std::sqrt(std::fabs(m[0] * m[4] - m[1] * m[3]));
+   auto map = [&](float& x, float& y) {
+      const float nx = m[0] * x + m[1] * y + m[2], ny = m[3] * x + m[4] * y + m[5];
+      x = nx;
+      y = ny;
+   };
+   if (s.type == Shape::kLine || s.type == Shape::kSvg)
+   {
+      if (s.type == Shape::kSvg && !positive)
+         return false;   // an SVG item keeps its box; only a move or a positive axis scale maps it
+      const float len = std::hypot((s.x1 - s.x0) * m[0] + (s.y1 - s.y0) * m[1], (s.x1 - s.x0) * m[3] + (s.y1 - s.y0) * m[4]);
+      float axial = 0.0f, across = 0.0f;
+      const bool similar = ArrowAxisScales(m, s.x0, s.y0, s.x1, s.y1, axial, across) &&
+                           std::fabs(axial - across) <= 1e-4f * std::max(1.0f, axial);
+      if (s.type == Shape::kLine && (s.arrowS || s.arrowE) && (!similar || len < kLiveMinPx))
+      {
+         // Arrowheads are drawn from the stroke width: a squash, shear or sub-pixel line cannot keep them live.
+         if (!ShapeToPath(s))
+            return false;
+      }
+      else
+      {
+         map(s.x0, s.y0);
+         map(s.x1, s.y1);
+         if (s.scaleStroke)
+            s.width *= k;
+         return true;
+      }
+   }
+   else if (s.type != Shape::kPath)
+   {
+      const bool plain = (s.type == Shape::kRect && s.radius <= 0.0f && !CustomCorners(s)) || s.type == Shape::kEllipse;
+      const float bw = std::fabs((s.x1 - s.x0) * m[0]), bh = std::fabs((s.y1 - s.y0) * m[4]);
+      if ((uniform || (positive && plain)) && std::max(bw, bh) >= kLiveMinPx)
+      {
+         map(s.x0, s.y0);
+         map(s.x1, s.y1);
+         if (uniform)
+         {
+            s.radius *= k;
+            for (float& r : s.cornerR)
+               r *= k;
+         }
+         if (s.scaleStroke)
+            s.width *= k;
+         return true;
+      }
+      if (!ShapeToPath(s))
+         return false;
+   }
+   for (size_t p = 0; p + 1 < s.pts.size(); p += 2)
+      map(s.pts[p], s.pts[p + 1]);
+   if (s.scaleStroke)
+      s.width *= k;
+   return s.Anchors() >= 2;
 }
 
 bool Scene2DNode::ShapeToPath(Shape& s)
@@ -2189,6 +2635,7 @@ bool Scene2DNode::ShapeToPath(Shape& s)
    }
    case Shape::kPolygon:
    case Shape::kStar:
+   case Shape::kTriangle:
    {
       if (w <= 0.0f || h <= 0.0f)
          return false;
@@ -2357,4 +2804,74 @@ void Scene2DNode::DeformShape(Shape& s, int mode, float amount, float freq)
       p[0] = nax;
       p[1] = nay;
    }
+}
+
+// PhotoCraft trim_to_painted (Apache 2.0, ported): each edge is found with strips that double from it, so an empty
+// layer stops after the top edge and a small spot in a large box takes a handful of renders.
+bool Scene2DNode::TrimToPainted(const int rect[4], const std::function<void(const int strip[4], int painted[4])>& painted, int out[4])
+{
+   if (rect[2] <= rect[0] || rect[3] <= rect[1])
+      return false;
+   int box[4] = { rect[0], rect[1], rect[2], rect[3] };
+   // edge 0 top, 1 bottom, 2 left, 3 right: grow a strip from that edge until it holds paint; its painted box is exact
+   for (int e = 0; e < 4; e++)
+   {
+      const bool vert = e < 2;
+      const int len = vert ? box[3] - box[1] : box[2] - box[0];
+      bool found = false;
+      for (int k = 1;; k = std::min(len, k * 2))
+      {
+         int st[4] = { box[0], box[1], box[2], box[3] };
+         if (e == 0) st[3] = box[1] + k;
+         if (e == 1) st[1] = box[3] - k;
+         if (e == 2) st[2] = box[0] + k;
+         if (e == 3) st[0] = box[2] - k;
+         int p[4] = { 0, 0, 0, 0 };
+         painted(st, p);
+         if (p[2] > p[0] && p[3] > p[1])
+         {
+            if (e == 0) box[1] = std::max(box[1], p[1]);
+            if (e == 1) box[3] = std::min(box[3], p[3]);
+            if (e == 2) box[0] = std::max(box[0], p[0]);
+            if (e == 3) box[2] = std::min(box[2], p[2]);
+            found = true;
+            break;
+         }
+         if (k >= len)
+            break;
+      }
+      if (!found)
+         return false;
+   }
+   std::copy(box, box + 4, out);
+   return true;
+}
+
+bool Scene2DNode::SoftShapeFrame(int id, int out[4])
+{
+   const Layer* l = FindLayer(id);
+   if (l == nullptr || l->kind != Kind::Vector || l->shapes.empty())
+      return false;
+   float bw = 1, bh = 1;
+   LayerBox(*l, bw, bh);
+   const int w = std::clamp((int)std::lround(bw), 1, GLUtil::kMaxTargetSide), h = std::clamp((int)std::lround(bh), 1, GLUtil::kMaxTargetSide);
+   std::vector<Shape> fills = l->shapes;
+   for (Shape& f : fills)
+      f.strokeOn = false;
+   std::vector<uint8_t> px;
+   RasterShapes(fills, w, h, false, px, 1.0f);
+   const int all[4] = { 0, 0, w, h };
+   int renders = 0;
+   const bool any = TrimToPainted(all, [&](const int st[4], int p[4]) {
+      renders++;
+      p[0] = st[2], p[1] = st[3], p[2] = st[0], p[3] = st[1];
+      for (int y = st[1]; y < st[3]; y++)
+         for (int x = st[0]; x < st[2]; x++)
+            if (px[((size_t)y * w + x) * 4 + 3] != 0)
+            {
+               p[0] = std::min(p[0], x), p[1] = std::min(p[1], y), p[2] = std::max(p[2], x + 1), p[3] = std::max(p[3], y + 1);
+            }
+   }, out);
+   std::fprintf(stderr, "PROBE soft shape frame %d: %d strips, any %d\n", id, renders, (int)any);
+   return any;
 }

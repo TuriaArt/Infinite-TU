@@ -4264,7 +4264,403 @@
         "Field Effect",
         "Audio Out"
       ]
+    },
+    {
+      "id": "buchla-wavefolder-complex-synth",
+      "name": "Buchla Wavefolder Complex Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "West-coast complex oscillator pairing linear FM modulation with a multi-stage trigonometric wavefolder and vactrol-style lowpass gate.",
+      "price": 0,
+      "preview": "assets/templates/buchla-wavefolder-complex-synth.webp",
+      "file": "assets/templates/buchla-wavefolder-complex-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "metallic-gong-inharmonic-synth",
+      "name": "Metallic Gong Inharmonic Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Four-partial inharmonic bronze gong and metallophone synthesizer with mallet strike transient, shimmer beating, and warm nonlinear saturation.",
+      "price": 0,
+      "preview": "assets/templates/metallic-gong-inharmonic-synth.webp",
+      "file": "assets/templates/metallic-gong-inharmonic-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "quadrature-allpass-phaser-fx",
+      "name": "Quadrature Allpass Phaser FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Six-stage staggered allpass phaser-chorus driven by quadrature LFOs with resonant feedback and soft compander saturation.",
+      "price": 0,
+      "preview": "assets/templates/quadrature-allpass-phaser-fx.webp",
+      "file": "assets/templates/quadrature-allpass-phaser-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "twin-peak-formant-filter-fx",
+      "name": "Twin Peak Formant Filter FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Parallel dual-SVF vowel formant resonator swept by an envelope follower and slow LFO morphing with warm nonlinear drive.",
+      "price": 0,
+      "preview": "assets/templates/twin-peak-formant-filter-fx.webp",
+      "file": "assets/templates/twin-peak-formant-filter-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "serge-slope-wavefolder-synth",
+      "name": "Serge Slope Wavefolder Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "West-Coast patch-programmable dual-slope envelope driving a 4-stage trigonometric wavefolder with sub-octave divider and soft analog saturation.",
+      "price": 0,
+      "preview": "assets/templates/serge-slope-wavefolder-synth.webp",
+      "file": "assets/templates/serge-slope-wavefolder-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "grotto-quartzite-resonator-synth",
+      "name": "Grotto Quartzite Resonator Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Modal mineral-chamber resonator coupling fundamental, slightly stretched octave, and stone-plate partials with smooth thermal envelope.",
+      "price": 0,
+      "preview": "assets/templates/grotto-quartzite-resonator-synth.webp",
+      "file": "assets/templates/grotto-quartzite-resonator-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "vals-stone-grotto-reverb-fx",
+      "name": "Vals Stone Grotto Reverb FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Four-stage staggered allpass stone-chamber diffuser with water-ripple drift and dual-pole quartzite damping.",
+      "price": 0,
+      "preview": "assets/templates/vals-stone-grotto-reverb-fx.webp",
+      "file": "assets/templates/vals-stone-grotto-reverb-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "serge-variable-q-phasor-fx",
+      "name": "Serge Variable-Q Phasor FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Resonant state-variable bandpass-to-allpass dispersion cascade with LFO sweep and soft asymmetric saturation.",
+      "price": 0,
+      "preview": "assets/templates/serge-variable-q-phasor-fx.webp",
+      "file": "assets/templates/serge-variable-q-phasor-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "gamelan-pelog-bronze-synth",
+      "name": "Gamelan Pelog Bronze Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Inharmonic bronze metallophone modes with ombak paired detuning and bamboo tube formant resonance.",
+      "price": 0,
+      "preview": "assets/templates/gamelan-pelog-bronze-synth.webp",
+      "file": "assets/templates/gamelan-pelog-bronze-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "trautonium-subharmonic-synth",
+      "name": "Trautonium Subharmonic Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Mixtur-Trautonium subharmonic frequency-divider oscillator blending /2, /3, and /4 subharmonics through twin resonant formants.",
+      "price": 0,
+      "preview": "assets/templates/trautonium-subharmonic-synth.webp",
+      "file": "assets/templates/trautonium-subharmonic-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "leslie-doppler-horn-fx",
+      "name": "Leslie Doppler Horn FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Dual-rotor speaker emulator splitting lows and highs across Doppler allpass dispersion and warm tube overdrive.",
+      "price": 0,
+      "preview": "assets/templates/leslie-doppler-horn-fx.webp",
+      "file": "assets/templates/leslie-doppler-horn-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "karplus-sympathetic-bridge-fx",
+      "name": "Karplus Sympathetic Bridge FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Tuned sympathetic string-bridge resonator bank with lowpass bridge damping and nonlinear inter-string feedback.",
+      "price": 0,
+      "preview": "assets/templates/karplus-sympathetic-bridge-fx.webp",
+      "file": "assets/templates/karplus-sympathetic-bridge-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "casio-cz-phase-distortion-synth",
+      "name": "Casio CZ Phase Distortion Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Dual-line phase-distortion synthesizer inspired by Casio CZ series with dynamic DCW cosine wave-shaping, detuned harmonic twin, and soft saturation.",
+      "price": 0,
+      "preview": "assets/templates/casio-cz-phase-distortion-synth.webp",
+      "file": "assets/templates/casio-cz-phase-distortion-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "theremin-heterodyne-ribbon-synth",
+      "name": "Theremin Heterodyne Ribbon Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Continuous glide heterodyne oscillator with slow-attack vocal formant filtering, expressive vibrato, and warm triode saturation.",
+      "price": 0,
+      "preview": "assets/templates/theremin-heterodyne-ribbon-synth.webp",
+      "file": "assets/templates/theremin-heterodyne-ribbon-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "helical-plate-reverb-fx",
+      "name": "Helical Plate Reverb FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Dense metallic plate dispersion effect using cascaded allpass diffusion cells, high-frequency air damping, and gentle transformer warmth.",
+      "price": 0,
+      "preview": "assets/templates/helical-plate-reverb-fx.webp",
+      "file": "assets/templates/helical-plate-reverb-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "shepard-allpass-cascade-fx",
+      "name": "Shepard Allpass Cascade FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Continuously rising quadrature allpass phaser network with cross-coupled feedback, silky notch sweep, and warm analog saturation.",
+      "price": 0,
+      "preview": "assets/templates/shepard-allpass-cascade-fx.webp",
+      "file": "assets/templates/shepard-allpass-cascade-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "trautonium-subharmonic-organ-synth",
+      "name": "Trautonium Subharmonic Organ Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Mixtur-Trautonium inspired subharmonic frequency-divider synthesizer generating f0/2, f0/3, and f0/4 sub-octaves with formant bandpass shaping and germanium soft saturation.",
+      "price": 0,
+      "preview": "assets/templates/trautonium-subharmonic-organ-synth.webp",
+      "file": "assets/templates/trautonium-subharmonic-organ-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "koto-harmonic-pluck-synth",
+      "name": "Koto Harmonic Pluck Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Physical-inspired plucked koto string synthesizer with fast bridge-pluck transient, decaying harmonic partials, one-pole string damping, and wooden body resonance.",
+      "price": 0,
+      "preview": "assets/templates/koto-harmonic-pluck-synth.webp",
+      "file": "assets/templates/koto-harmonic-pluck-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "leslie-horn-doppler-fx",
+      "name": "Leslie Horn Doppler FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Dual-rotor rotary speaker simulation splitting signal into treble horn and bass drum rotors with quadrature Doppler phase modulation and tube warmth.",
+      "price": 0,
+      "preview": "assets/templates/leslie-horn-doppler-fx.webp",
+      "file": "assets/templates/leslie-horn-doppler-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "resonant-comb-matrix-fx",
+      "name": "Resonant Comb Matrix FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Four-stage staggered allpass-comb dispersion matrix with prime-ratio damping, slow LFO detune drift, and soft-clipping feedback limiter.",
+      "price": 0,
+      "preview": "assets/templates/resonant-comb-matrix-fx.webp",
+      "file": "assets/templates/resonant-comb-matrix-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "helmholtz-bowed-cello-synth",
+      "name": "Helmholtz Bowed Cello Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Physical-inspired bowed cello synthesizer with stick-slip rosin friction excitation, harmonic string waveguide, and woody bridge/body formant resonances.",
+      "price": 0,
+      "preview": "assets/templates/helmholtz-bowed-cello-synth.webp",
+      "file": "assets/templates/helmholtz-bowed-cello-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "fm-bell-carillon-synth",
+      "name": "FM Bell Carillon Synth",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Synths",
+      "description": "Four-operator phase-modulated metallic carillon synthesizer with inharmonic partial ratios, exponential modulation index decay, and stereo chorus shimmer.",
+      "price": 0,
+      "preview": "assets/templates/fm-bell-carillon-synth.webp",
+      "file": "assets/templates/fm-bell-carillon-synth.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Field Synth",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "tube-slew-saturator-fx",
+      "name": "Tube Slew Saturator FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Asymmetric vacuum-tube triode saturator with transformer slew-rate limiting, dynamic bias drift, and passive Baxandall warmth.",
+      "price": 0,
+      "preview": "assets/templates/tube-slew-saturator-fx.webp",
+      "file": "assets/templates/tube-slew-saturator-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
+    },
+    {
+      "id": "bbd-ensemble-chorus-fx",
+      "name": "BBD Ensemble Chorus FX",
+      "category": "Templates",
+      "kind": "Template",
+      "group": "Audio effects",
+      "description": "Three-phase 120-degree LFO Bucket-Brigade Device string-ensemble chorus with staggered allpass dispersion and dark analog rolloff.",
+      "price": 0,
+      "preview": "assets/templates/bbd-ensemble-chorus-fx.webp",
+      "file": "assets/templates/bbd-ensemble-chorus-fx.inf",
+      "nodes": [
+        "Note Sequencer",
+        "Analog",
+        "Field Effect",
+        "Audio Out"
+      ]
     }
   ],
-  "count": 260
+  "count": 284
 }

@@ -50,18 +50,41 @@ namespace BrushEngine
          "uniform sampler2D uColTex;\n"
          "uniform int uHasColTex;\n"
          "uniform vec2 uSurfSize;\n"
+         "uniform int uWrap;\n"
          "float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7)) + uSeed) * 43758.5453); }\n"
          "float h1(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n"
          "float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
          "   return mix(mix(h1(i), h1(i + vec2(1.0, 0.0)), f.x), mix(h1(i + vec2(0.0, 1.0)), h1(i + vec2(1.0, 1.0)), f.x), f.y); }\n"
          "float rnd(float k) { return fract(sin(uSeed * 12.9898 + k * 78.233) * 43758.5453); }\n"
          "vec2 turn(vec2 p, float t) { float c = cos(t), s = sin(t); return vec2(c * p.x + s * p.y, -s * p.x + c * p.y); }\n"
+         // Photoshop's round tip as PhotoCraft measured it (crates/paint tip_shape, MIT/Apache-2.0): a solid core of
+         // r0 R, then a Gaussian shoulder of s R, both by hardness; a soft tip reaches past its radius (h 0: 8 % at 1.05 R).
+         "const float kTipR0[11] = float[11](0.0, 0.14, 0.28, 0.40, 0.52, 0.63, 0.70, 0.78, 0.84, 0.89, 1.0);\n"
+         "const float kTipS[11] = float[11](0.664, 0.58, 0.50, 0.44, 0.36, 0.29, 0.24, 0.19, 0.15, 0.11, 0.0);\n"
+         "float RoundTip(float d, float rad, float hard) {\n"
+         "   float h = clamp(hard, 0.0, 1.0) * 10.0; int i = min(int(floor(h)), 9); float t = h - float(i);\n"
+         "   float r0 = mix(kTipR0[i], kTipR0[i + 1], t), s = mix(kTipS[i], kTipS[i + 1], t);\n"
+         "   float edge = max(min(1.2, 0.3 * rad), 0.25);\n"
+         "   float core = max(min(r0 * rad, rad - edge), 0.0), sh = max(max(s * rad, edge), 1e-3);\n"
+         "   if (d <= core) return 1.0;\n"
+         "   float x = (d - core) / sh; float g = clamp(1.0 - x * x / 64.0, 0.0, 1.0);\n"   // exp(-x^2) as (1 - u/64)^64
+         "   g *= g; g *= g; g *= g; g *= g; g *= g; g *= g; return g;\n"
+         "}\n"
          "// One tip's mask at p (the tip's own frame, px from its centre), fc the surface pixel.\n"
          "float Tip(int tip, vec2 p, vec2 fc, float rad, float hard) {\n"
          "   float r = length(p) / rad;\n"
          "   float aa = min(1.0, 1.0 / rad);\n"
-         "   if (uPencil == 1) return (tip == 3) ? step(max(abs(p.x), abs(p.y)), rad) : step(length(p), rad);\n"
-         "   if (tip == 0 || tip == 1) return 1.0 - smoothstep(min(hard, 1.0 - aa), 1.0, r);\n"
+         // Hard edge on a soft round or square tip: fully on wherever the soft tip would show at all, so it keeps the
+         // soft tip's reach (PhotoCraft replace_anti_alias_tests); a hard tip is the plain aliased disc or square.
+         "   if (uPencil == 1) {\n"
+         "      if ((tip == 0 || tip == 1) && hard < 1.0 - aa) return step(0.002, RoundTip(length(p), rad, hard));\n"
+         "      if (tip == 3 && hard < 1.0 - aa) {\n"
+         // "Would show": at least half an 8-bit level (1/510), the smallest change a soft dab leaves in the picture.
+         "         return step(0.002, 1.0 - smoothstep(hard, 1.0, max(abs(p.x), abs(p.y)) / rad));\n"
+         "      }\n"
+         "      return (tip == 3) ? step(max(abs(p.x), abs(p.y)), rad) : step(length(p), rad);\n"
+         "   }\n"
+         "   if (tip == 0 || tip == 1) return RoundTip(length(p), rad, hard);\n"
          "   if (tip == 2) return 1.0 - smoothstep(min(0.94, 1.0 - aa), 1.0, r);\n"
          "   if (tip == 3) { float m = max(abs(p.x), abs(p.y)) / rad; return 1.0 - smoothstep(min(hard, 1.0 - aa), 1.0, m); }\n"
          "   if (tip == 4) return (1.0 - smoothstep(0.0, 1.0, r)) * step(0.55, hash(floor(fc)));\n"
@@ -144,6 +167,7 @@ namespace BrushEngine
          "void main() {\n"
          "   vec2 fc = gl_FragCoord.xy;\n"
          "   vec2 w = fc - uCenter;\n"
+         "   if (uWrap == 1) w -= uSurfSize * floor(w / uSurfSize + 0.5);   // the nearest copy of the dab on the tiled page\n"
          "   float c = cos(uAngle), s = sin(uAngle);\n"
          "   vec2 p = vec2(c * w.x + s * w.y, -s * w.x + c * w.y);\n"
          "   p.y /= max(uRound, 0.05);\n"
@@ -176,7 +200,7 @@ namespace BrushEngine
          "      base = mix(uCol, uColB, 1.0 - abs(2.0 * t - 1.0));\n"
          "   } else if (uColAlong == 2) base = mix(uCol, uColB, across * 0.5 + 0.5);\n"
          "   if (uHasColTex == 1) base = texture(uColTex, fc / max(uSurfSize, vec2(1.0))).rgb;\n"
-         "   if (uWet == 1) base = texture(uCarry, vec2(0.5)).rgb;\n"
+         "   if (uWet == 1) { vec4 cw = texture(uCarry, vec2(0.5)); if (cw.a < 0.5) discard; base = cw.rgb; }\n"
          "   if (uMat >= 0) {\n"
          "      // Height across the stroke and its slope (per unit of across).\n"
          "      float x = across, sl = 0.0;\n"
@@ -225,7 +249,8 @@ namespace BrushEngine
          "      base = clamp(col, 0.0, 1.0);\n"
          "   }\n"
          "   a = clamp(a, 0.0, 1.0) * uFlow;\n"
-         "   if (a > 1e-4) {\n"
+         // Dither only partial coverage: full coverage must stay exactly opaque (a hard dab, a bucket fill).
+         "   if (a > 1e-4 && a < 1.0) {\n"
          "      float d = (h1(fc + uSeed) + h1(fc * 1.37 + uSeed + 7.3) - 1.0) / 255.0;\n"
          "      a = clamp(a + d, 0.0, 1.0);\n"
          "   }\n"
@@ -246,17 +271,39 @@ namespace BrushEngine
          "uniform float uHard;\n"
          "uniform float uStrength;\n"
          "uniform int uLock;\n"
+         "uniform sampler2D uComp;\n"   // Sample All Layers: the picture as it stood, under the layer's own paint
+         "uniform int uHasComp;\n"
+         "uniform int uSmudgeMode;\n"   // 0 normal, 1 darken, 2 lighten, 3 hue, 4 saturation, 5 color, 6 luminosity
+         "float lumOf(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }\n"
+         "vec3 clipC(vec3 c) { float l = lumOf(c); float n = min(c.r, min(c.g, c.b)); float x = max(c.r, max(c.g, c.b));\n"
+         "   if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-5); if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-5); return c; }\n"
+         "vec3 setLum(vec3 c, float l) { return clipC(c + (l - lumOf(c))); }\n"
+         "float satOf(vec3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }\n"
+         "vec3 setSat(vec3 c, float s) { float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));\n"
+         "   return mx > mn ? (c - mn) * s / (mx - mn) : vec3(0.0); }\n"
+         "vec3 smBlend(vec3 b, vec3 s) {\n"   // b the pixel as it was, s the smudged colour (the separable / non-separable modes)
+         "   if (uSmudgeMode == 1) return min(b, s);\n"
+         "   if (uSmudgeMode == 2) return max(b, s);\n"
+         "   if (uSmudgeMode == 3) return setLum(setSat(s, satOf(b)), lumOf(b));\n"
+         "   if (uSmudgeMode == 4) return setLum(setSat(b, satOf(s)), lumOf(b));\n"
+         "   if (uSmudgeMode == 5) return setLum(s, lumOf(b));\n"
+         "   if (uSmudgeMode == 6) return setLum(b, lumOf(s));\n"
+         "   return s; }\n"
          "void main() {\n"
          "   vec2 uv = gl_FragCoord.xy * uTexel;\n"
          "   vec4 d = texture(uSrc, uv);\n"
          "   vec4 s = texture(uSrc, uv + uOff * uTexel);\n"
+         "   if (uHasComp == 1) { vec4 c = texture(uComp, uv + uOff * uTexel); float oa = s.a + c.a * (1.0 - s.a);\n"
+         "      s = vec4((s.rgb * s.a + c.rgb * c.a * (1.0 - s.a)) / max(oa, 1e-4), oa); }\n"
          "   float r = length(gl_FragCoord.xy - uCenter) / max(uRadius, 0.5);\n"
          "   float m = (1.0 - smoothstep(uHard, 1.0, r)) * uStrength;\n"
          "   if (uHasSel == 1) m *= texture(uSel, uv).r;\n"
          "   float a = mix(d.a, s.a, m);\n"
          "   vec3 rgb = mix(d.rgb * d.a, s.rgb * s.a, m) / max(a, 1e-4);\n"
          "   if (a <= 1e-4) rgb = d.rgb;\n"
-         "   fragColor = uLock == 1 ? vec4(mix(d.rgb, s.rgb, m * s.a), d.a) : vec4(rgb, a);\n"
+         "   vec3 n = uLock == 1 ? mix(d.rgb, s.rgb, m * s.a) : rgb;\n"
+         "   if (uSmudgeMode > 0 && d.a > 0.0) n = mix(n, smBlend(d.rgb, n), d.a);\n"
+         "   fragColor = uLock == 1 ? vec4(n, d.a) : vec4(n, a);\n"
          "}\n";
 
       // The surface with the stroke's coverage applied, straight alpha.
@@ -287,6 +334,10 @@ namespace BrushEngine
          "uniform int uSponge;\n"
          "uniform vec3 uKey;\n"
          "uniform float uKeyTol;\n"
+         "uniform int uProtectFg;\n"
+         "uniform float uBgTol;\n"   // Background Eraser Tolerance, 0..1 of the channel range
+         "float bgDist(vec3 c, vec3 k) { vec3 v = c - k; return max(max(v.r, max(v.g, v.b)), 0.0) + max(max(-v.r, max(-v.g, -v.b)), 0.0); }\n"
+         "uniform int uDither;\n"   // 8-bit soft paint: noise under one level, so a low-flow falloff does not band
          "uniform int uFinal;\n"
          "uniform sampler2D uSrcTex;\n"
          "uniform int uHasSrc;\n"
@@ -297,6 +348,8 @@ namespace BrushEngine
          "uniform sampler2D uGrainTex;\n"
          "uniform int uHasGrainTex;\n"
          "uniform vec2 uGrainTexSize;\n"
+         "uniform float uPatScale;\n"
+         "uniform vec2 uPatPhase;\n"
          "float h1(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n"
          "float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
          "   return mix(mix(h1(i), h1(i + vec2(1.0, 0.0)), f.x), mix(h1(i + vec2(0.0, 1.0)), h1(i + vec2(1.0, 1.0)), f.x), f.y); }\n"
@@ -310,7 +363,18 @@ namespace BrushEngine
          "      return mix(0.5 + 0.5 * sin(w.y * 6.2832), 0.5 + 0.5 * sin(w.x * 6.2832), chk); }\n"
          "   return h1(floor(g)) * 0.5 + vn(g * 0.5) * 0.5;\n"
          "}\n"
-         "vec4 srcAt(vec2 uv) { return uHasSrc == 1 ? texture(uSrcTex, uv) : texture(uSurf, uv); }\n"
+         "uniform int uWrap;\n"
+         // Bilinear with wrapped texel indices: the source reads across the seam, as the tiled page would.
+         "vec4 wrapTex(sampler2D t, vec2 uv) {\n"
+         "   vec2 sz = vec2(textureSize(t, 0)); vec2 p = uv * sz - 0.5; vec2 i = floor(p); vec2 f = p - i;\n"
+         "   ivec2 a = ivec2(mod(i, sz)), b = ivec2(mod(i + 1.0, sz));\n"
+         "   return mix(mix(texelFetch(t, a, 0), texelFetch(t, ivec2(b.x, a.y), 0), f.x),\n"
+         "              mix(texelFetch(t, ivec2(a.x, b.y), 0), texelFetch(t, b, 0), f.x), f.y);\n"
+         "}\n"
+         "vec4 srcAt(vec2 uv) {\n"
+         "   if (uWrap == 1) return uHasSrc == 1 ? wrapTex(uSrcTex, uv) : wrapTex(uSurf, uv);\n"
+         "   return uHasSrc == 1 ? texture(uSrcTex, uv) : texture(uSurf, uv);\n"
+         "}\n"
          "vec3 softSrc(vec2 uv) {\n"
          "   vec3 s = vec3(0.0); float w = 0.0;\n"
          "   for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {\n"
@@ -327,6 +391,17 @@ namespace BrushEngine
          "   }\n"
          "   return s / w;\n"
          "}\n"
+         // Protect Detail (PhotoCraft local_sharpen, Apache 2.0): a sigma 2.5 Gaussian and a soft limit on the
+         // difference, so an edge gets a low, wide halo and a lone pixel a gentle lift.
+         "vec3 gaussPD(sampler2D t, vec2 uv) {\n"
+         "   vec3 s = vec3(0.0); float w = 0.0;\n"
+         "   for (int i = -8; i <= 8; i++) for (int j = -8; j <= 8; j++) {\n"
+         "      float k = exp(-float(i * i + j * j) / 12.5);\n"
+         "      s += texture(t, uv + vec2(float(i), float(j)) * uTexel).rgb * k; w += k;\n"
+         "   }\n"
+         "   return s / w;\n"
+         "}\n"
+         "vec3 protectPD(vec3 v, vec3 bl) { vec3 d = v - bl; return v + d * (6.0 / 255.0) / (6.0 / 255.0 + abs(d)); }\n"
          "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
          // Keep d's hue and saturation, take r's lightness.
          "vec3 keepHue(vec3 d, vec3 r) { float ld = lum(d), lr = lum(r);\n"
@@ -363,11 +438,34 @@ namespace BrushEngine
          "      vec2 src = (uAnchor + uOff + uSrcM * (px - uAnchor)) * uTexel;\n"
          "      if (uMode == 10) { vec4 s = srcAt(src); if (uSrcBlend > 0) s.rgb = mix(s.rgb, cloneBlend(d.rgb, s.rgb), d.a);\n"
          "         fragColor = mix(d, s, a); return; }\n"
+         "      if (uMode == 29) { vec2 ts = vec2(textureSize(uSrcTex, 0)); ivec2 q = ivec2(mod(floor((px + uPatPhase) / uPatScale), ts));\n"
+         "         vec4 s = uHasSrc == 1 ? texelFetch(uSrcTex, q, 0) : vec4(uColor, 1.0);\n"   // pattern stamp: the tile, repeated
+         "         if (uSrcBlend == 7) { if (uLock == 1) { fragColor = d; return; } float k = a * (1.0 - d.a); float oa = d.a + k;\n"   // Behind
+         "            fragColor = oa > 0.0 ? vec4((d.rgb * d.a + s.rgb * k) / oa, oa) : d; return; }\n"
+         "         if (uSrcBlend > 0) s.rgb = mix(s.rgb, cloneBlend(d.rgb, s.rgb), d.a);\n"   // the other modes paint over the pixels
+         "         fragColor = uLock == 1 ? vec4(mix(d.rgb, s.rgb, a), d.a) : mix(d, s, a); return; }\n"
          "      if (uMode == 24) { vec4 s = srcAt(vUv); if (uSrcBlend > 0) s.rgb = mix(s.rgb, cloneBlend(d.rgb, s.rgb), d.a);\n"
          "         fragColor = uLock == 1 ? vec4(mix(d.rgb, s.rgb, a), d.a) : mix(d, s, a); return; }\n"   // undo brush: the earlier state
-         "      if (uMode == 26) { float k = 1.0 - smoothstep(uKeyTol * 0.6, uKeyTol, distance(d.rgb, uKey));\n"   // background erase
-         "         fragColor = vec4(d.rgb, d.a * (1.0 - a * k)); return; }\n"
+         // Background erase as PhotoCraft measured Photoshop's (crates/paint bg_erase, MIT/Apache-2.0): the distance is the
+         // largest rise plus the largest fall over the channels; a match is erased fully up to a short plateau, then
+         // less, linearly, out to the Tolerance; what stays is decontaminated of the sampled colour. Protect Foreground
+         // narrows the Tolerance to the foreground's distance.
+         "      if (uMode == 26) { if (d.a <= 0.0) { fragColor = d; return; } float tol = uBgTol;\n"
+         "         if (uProtectFg == 1) { float lim = bgDist(uColor, uKey); if (lim <= 0.0) { fragColor = d; return; } tol = min(tol, lim); }\n"
+         "         float e = bgDist(d.rgb, uKey), w = e <= 0.0 ? 1.0 : 0.0;\n"
+         "         if (e > 0.0 && e < tol) { float d0 = min(tol / 20.0, 8.0 / 255.0); w = e <= d0 ? 1.0 : clamp(1.0 - (e - d0) / (tol - d0), 0.0, 1.0); }\n"
+         "         float keep = 1.0 - min(a * w, 1.0);\n"
+         "         if (keep <= 0.0) { fragColor = vec4(0.0); return; }\n"
+         "         if (keep >= 1.0) { fragColor = d; return; }\n"
+         "         fragColor = vec4(clamp((d.rgb - uKey * (1.0 - keep)) / keep, vec3(0.0), max(d.rgb, vec3(1.0))), d.a * keep); return; }\n"
          "      if (uMode == 28) { fragColor = uFinal == 1 ? d : vec4(mix(d.rgb, vec3(1.0, 0.25, 0.3), a * 0.55), max(d.a, a * 0.55)); return; }\n"
+         "      if ((uMode == 6 || uMode == 7) && uHasSrc == 1) {\n"   // Sample All Layers: the picture's blur / sharpen lands here
+         "         vec4 b = srcAt(vUv); vec3 bl = softSrc(vUv), o = bl;\n"
+         "         if (uMode == 7) { if (uSharpMode == 3) o = protectPD(b.rgb, gaussPD(uSrcTex, vUv));\n"
+         "            else if (uSharpMode == 0) { float l = lum(b.rgb); o = b.rgb + (b.rgb - bl) * 2.0 * (1.0 - abs(2.0 * l - 1.0)); }\n"
+         "            else o = b.rgb + (b.rgb - bl) * (uSharpMode == 2 ? 3.5 : 1.5); o = clamp(o, 0.0, 1.0); }\n"
+         "         vec4 s = vec4(o, b.a);\n"
+         "         fragColor = uLock == 1 ? vec4(mix(d.rgb, s.rgb, a), d.a) : mix(d, s, a); return; }\n"
          "      vec3 r = d.rgb;\n"
          "      if (uMode == 6) r = soft(vUv);\n"
          "      if (uMode == 22) { float l = lum(d.rgb); float sat = max(d.r, max(d.g, d.b)) - min(d.r, min(d.g, d.b));\n"
@@ -386,7 +484,8 @@ namespace BrushEngine
          "         r = mix(d.rgb, vec3(g * 0.8, d.g * 0.9, d.b * 0.9), k); }\n"
          "      if (uMode == 7) {\n"   // clarity: local contrast, midtones only; unsharp mask; harsh: strong and wide
          "         vec3 bl = soft(vUv);\n"
-         "         if (uSharpMode == 0) { float l = lum(d.rgb); r = d.rgb + (d.rgb - bl) * 2.0 * (1.0 - abs(2.0 * l - 1.0)); }\n"
+         "         if (uSharpMode == 3) r = protectPD(d.rgb, gaussPD(uSurf, vUv));\n"
+         "         else if (uSharpMode == 0) { float l = lum(d.rgb); r = d.rgb + (d.rgb - bl) * 2.0 * (1.0 - abs(2.0 * l - 1.0)); }\n"
          "         else r = d.rgb + (d.rgb - bl) * (uSharpMode == 2 ? 3.5 : 1.5);\n"
          "         r = clamp(r, 0.0, 1.0);\n"
          "      }\n"
@@ -423,6 +522,14 @@ namespace BrushEngine
          "   if (uLock == 1) { fragColor = vec4(mix(d.rgb, src, a), d.a); return; }\n"
          "   float oa = a + d.a * (1.0 - a);\n"
          "   vec3 rgb = (src * a + d.rgb * d.a * (1.0 - a)) / max(oa, 1e-4);\n"
+         // Only where the stroke blends part way: full paint keeps its exact colour, untouched pixels stay.
+         "   if (uDither == 1 && a > 0.0 && a < 1.0) {\n"
+         "      float n = (h1(gl_FragCoord.xy) + h1(gl_FragCoord.xy + vec2(17.31, 5.77)) - 1.0) / 255.0;\n"
+         // Colour only where the blend makes an in-between value (paint over the same colour, or over nothing, is exact);
+         // alpha only where the stroke reaches a visible 8-bit step, so the faint tail past the dab stays empty.
+         "      vec3 k = step(0.5 / 255.0, abs(src - d.rgb)) * step(0.001, d.a);\n"
+         "      rgb = clamp(rgb + n * k, 0.0, 1.0); oa = clamp(oa + n * step(d.a, 0.999) * step(1.0 / 255.0, a), 0.0, 1.0);\n"
+         "   }\n"
          "   fragColor = vec4(rgb, oa);\n"
          "}\n";
 
@@ -502,14 +609,14 @@ namespace BrushEngine
          "uniform float uRefill;\n"
          "uniform vec3 uCol;\n"
          "void main() {\n"
-         "   vec3 c = texture(uPrev, vec2(0.5)).rgb;\n"
+         "   vec4 p = texture(uPrev, vec2(0.5)); vec3 c = p.rgb;\n"
          "   vec3 rgb = vec3(0.0); float al = 0.0;\n"
          "   for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {\n"
          "      vec4 t = texture(uSurf, uUv + vec2(float(i), float(j)) * uSpan);\n"
          "      rgb += t.rgb * t.a; al += t.a;\n"
          "   }\n"
          "   vec3 under = al > 1e-4 ? rgb / al : c;\n"
-         "   vec3 o = mix(c, under, uPick * al / 9.0);\n"
+         "   vec3 o = mix(c, under, p.a < 0.5 ? 1.0 : uPick * al / 9.0);\n"
          "   fragColor = vec4(mix(o, uCol, uRefill), 1.0);\n"
          "}\n";
 
@@ -633,7 +740,7 @@ namespace BrushEngine
          b = Make(kSoftRound, 120, 0, 1, 0.08f, 0.05f);
          b.pressureSize = false;
          b.pressureOpacity = true;
-         b.airbrushRate = 0.5f;
+         b.airbrushRate = AirbrushRateFor(10.0f);   // Photoshop's airbrush default: ten dabs a second
          add("Basic", "Soft airbrush", b);
          b = Make(kRound, 30, 1, 1, 1, 0.05f);
          b.pressureSize = false;
@@ -917,12 +1024,21 @@ namespace BrushEngine
       {
          if (!GLUtil::EnsureFbo(mWetCarry[0], 1, 1, GL_RGBA16F, "BrushCarry") || !GLUtil::EnsureFbo(mWetCarry[1], 1, 1, GL_RGBA16F, "BrushCarry"))
             mBrush.wet = 0.0f;
-         else if (b.autoClean || !mCarryReady)
+         else
          {
-            const float c[4] = { b.color[0], b.color[1], b.color[2], 1.0f };
-            GLUtil::ClearFbo(mWetCarry[0], c);
-            mCarryIdx = 0;
+            // A new colour loads the reservoir; a fresh load (no pickup) or a first stroke starts from it, a pickup
+            // kept by Clean off carries on, and a clean, unloaded brush starts empty.
+            const bool fresh = !mMixer.hasColor || !MixerState::Same(mMixer.color, b.color);
+            mMixer.BeginStroke(b.color);
+            mEmpty = !mMixer.hasRes && !mMixer.hasPick;
+            if (mEmpty || fresh || !mMixer.hasPick || !mCarryReady)
+            {
+               const float c[4] = { mMixer.res[0], mMixer.res[1], mMixer.res[2], mEmpty ? 0.0f : 1.0f };
+               GLUtil::ClearFbo(mWetCarry[0], c);
+               mCarryIdx = 0;
+            }
             mCarryReady = true;
+            mMixer.hasPick = true;   // the stroke picks paint up as it goes
          }
       }
       mSelection = selection;
@@ -946,7 +1062,11 @@ namespace BrushEngine
       }
       mQueue.clear();
       sStrokeSeed = sStrokeSeed * 1664525u + 1013904223u;
-      mRng = sStrokeSeed | 1u;
+      mRng = (b.seed != 0 ? b.seed : sStrokeSeed) | 1u;
+      {
+         float tx = 0, ty = 0, r = 0;
+         ApplyPose(b, pressure, tx, ty, r);
+      }
       const float p = ApplyPressureCurve(pressure);
       mLastX = mPenX = x;
       mLastY = mPenY = y;
@@ -957,6 +1077,7 @@ namespace BrushEngine
       mEuroP = { p, 0.0f, true };
       mEuroLastTime = mPenTime;
       mAirAccum = 0.0f;
+      mDabN = 0;
       mCarry = 0.0f;
       mDabX = x;
       mDabY = y;
@@ -965,7 +1086,18 @@ namespace BrushEngine
       mPrevX = x;
       mPrevY = y;
       Dab(x, y, p, Rand(mRng) * 100.0f);
+      // An airbrush click lays two dabs, as Photoshop's does, before the hold builds up.
+      if (mBrush.airbrushRate > 0.0f && !DirectMode(mBrush.mode))
+         Dab(x, y, p, Rand(mRng) * 100.0f);
       mDisplayStale = true;
+   }
+
+   float DabShare(float base, float jitter, float seed)
+   {
+      if (jitter <= 0.0f)
+         return base;
+      const float u = std::fmod(std::fabs(std::sin(seed * 39.3468f) * 15731.743f), 1.0f);
+      return base * (1.0f - u * std::clamp(jitter, 0.0f, 1.0f));
    }
 
    void Stroke::Dab(float x, float y, float pressure, float seed)
@@ -985,8 +1117,10 @@ namespace BrushEngine
          x += (Rand(mRng) - 0.5f) * mBrush.jitter * mBrush.size;
          y += (Rand(mRng) - 0.5f) * sy * mBrush.size;
       }
-      const float tiltMag = std::min(1.0f, std::hypot(mTiltX, mTiltY));
-      const float tiltAz = std::atan2(mTiltY, mTiltX);
+      float tX = mTiltX, tY = mTiltY, penRot = mPenRot;
+      ApplyPose(mBrush, pressure, tX, tY, penRot);
+      const float tiltMag = std::min(1.0f, std::hypot(tX, tY));
+      const float tiltAz = std::atan2(tY, tX);
       const float p = ApplyPressureCurve(pressure);
       mDist += std::hypot(x - mPrevX, y - mPrevY);
       const float fx = mPrevX, fy = mPrevY;
@@ -1006,10 +1140,16 @@ namespace BrushEngine
       mRot = b.angleJitter > 0.0f ? (Rand(mRng) - 0.5f) * 6.2831853f * std::clamp(b.angleJitter, 0.0f, 1.0f) : 0.0f;
       if (b.tiltAngle && tiltMag > 0.05f)
          mRot += tiltAz;
-      mRot += mPenRot * (3.14159265f / 180.0f);
+      mRot += penRot * (3.14159265f / 180.0f);
       mRound = b.roundJitter > 0.0f ? 1.0f - Rand(mRng) * std::clamp(b.roundJitter, 0.0f, 0.95f) : 1.0f;
       if (b.tiltRound)
          mRound = std::max(0.05f, mRound * (1.0f - 0.75f * tiltMag));
+      if (b.projection && tiltMag > 1e-4f)
+      {
+         // A tip leaning tiltMag of the way to flat (90 degrees) shows cos of that lean across the lean's direction.
+         mRound = std::max(0.05f, mRound * std::cos(tiltMag * 1.5707963f));
+         mRot += tiltAz + 1.5707963f;   // the tip squashes along its own y: turn that onto the lean
+      }
       if (b.hueJitter > 0.0f || b.satJitter > 0.0f || b.valJitter > 0.0f)
       {
          const float dh = (Rand(mRng) - 0.5f) * b.hueJitter, ds = (Rand(mRng) - 0.5f) * 2.0f * b.satJitter, dv = (Rand(mRng) - 0.5f) * 2.0f * b.valJitter;
@@ -1017,7 +1157,19 @@ namespace BrushEngine
       }
       else
          std::copy(b.color, b.color + 3, mRgb);
+      if (b.impressionist && b.patternRgba != nullptr && b.patternW > 0 && b.patternH > 0)
+      {
+         // Impressionist: the tile under the dab's centre, its phase jittered by up to one tile per dab.
+         const float jx = (Rand(mRng) - 0.5f) * 2.0f * (float)b.patternW, jy = (Rand(mRng) - 0.5f) * 2.0f * (float)b.patternH;
+         const float k = std::max(0.05f, b.patternScale);
+         auto wrapI = [](float v, int n) { const int i = (int)std::floor(v); return ((i % n) + n) % n; };
+         const int qx = wrapI((x + b.patternPhase[0] + jx) / k, b.patternW), qy = wrapI((y + b.patternPhase[1] + jy) / k, b.patternH);
+         const uint8_t* t = b.patternRgba + ((size_t)qy * b.patternW + qx) * 4;
+         for (int c = 0; c < 3; c++)
+            mRgb[c] = t[c] / 255.0f;
+      }
       Queue(x, y, p, seed, mDir, fx, fy);
+      struct NextDab { int& n; ~NextDab() { n++; } } nextDab{ mDabN };   // mirrored copies share the index
       for (const auto& m : mMirrors)
          Queue(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5], p, seed, std::atan2(m[3] * std::cos(mDir) + m[4] * std::sin(mDir), m[0] * std::cos(mDir) + m[1] * std::sin(mDir)),
                m[0] * fx + m[1] * fy + m[2], m[3] * fx + m[4] * fy + m[5]);
@@ -1025,7 +1177,9 @@ namespace BrushEngine
 
    void Stroke::Queue(float x, float y, float p, float seed, float dir, float fx, float fy)
    {
-      Pending q{ x, y, p, seed, dir, mDist, mSize, mFlow, mHard, mRot, mRound, { mRgb[0], mRgb[1], mRgb[2] }, fx, fy };
+      Pending q{ x, y, p, seed, dir, mDist, mSize, mFlow, mHard, mRot, mRound, { mRgb[0], mRgb[1], mRgb[2] }, fx, fy,
+                 DabShare(mBrush.wet, mBrush.wetJitter, seed), DabShare(mBrush.refill, mBrush.refillJitter, seed + 17.0f) };
+      q.index = mDabN;
       mQueue.push_back(q);
       // A drop pushes paint out to five radii; a comb's tines drag a little past its width.
       const float sz = mBrush.size * std::max(1.0f, mSize);
@@ -1045,6 +1199,20 @@ namespace BrushEngine
          mDirty[2] = std::max(mDirty[2], x + r);
          mDirty[3] = std::max(mDirty[3], y + r);
       }
+      // Wrapped: a dab over an edge also lands on the far side (DrawDab widens its clip the same way).
+      if (mBrush.wrap && !WarpMode(mBrush.mode) && mBrush.mode != kSmudge)
+      {
+         if (x - r < 0.0f || x + r > (float)mW)
+         {
+            mDirty[0] = 0.0f;
+            mDirty[2] = (float)mW;
+         }
+         if (y - r < 0.0f || y + r > (float)mH)
+         {
+            mDirty[1] = 0.0f;
+            mDirty[3] = (float)mH;
+         }
+      }
    }
 
    void Stroke::Walk(float x, float y, float pressure)
@@ -1053,7 +1221,17 @@ namespace BrushEngine
       const float d = std::sqrt(dx * dx + dy * dy);
       if (d <= 1e-4f)
          return;
-      const float scale = mBrush.pressureSize ? std::max(0.05f, std::max(mLastP, pressure)) : 1.0f;
+      if (mBrush.spacingOff)
+      {
+         // Spacing off: a dab where each pointer sample lands, so the pointer's speed sets the gaps.
+         Dab(x, y, pressure, Rand(mRng) * 100.0f);
+         mCarry = 0.0f;
+         mLastX = x;
+         mLastY = y;
+         mLastP = pressure;
+         return;
+      }
+      const float scale = mBrush.pressureSize ? std::max(0.05f, ResponseAt(mBrush.sizeCurveMid, std::max(mLastP, pressure))) : 1.0f;
       const float step = std::max(mBrush.pencil ? 1.0f : 0.5f, mBrush.size * scale * std::max(0.01f, mBrush.spacing));
       float t = step - mCarry;
       int guard = 0;
@@ -1082,9 +1260,14 @@ namespace BrushEngine
       if (!mActive)
          return;
       const float p = ApplyPressureCurve(pressure);
+      // Catch-up off: a pen held still (the same sample fed again each frame) does not pull the smoothed brush
+      // on toward it (PhotoCraft smoothing_without_catch_up_stops_while_the_pointer_pauses).
+      const bool still = x == mPenX && y == mPenY && p == mPenP;
       mPenX = x;
       mPenY = y;
       mPenP = p;
+      if (still && !mBrush.catchUp && (mBrush.stabiliser > 0 || mBrush.smoothing > 0.0f))
+         return;
       if (mBrush.stabiliser > 0)
       {
          StabWalk(x, y, p);
@@ -1218,16 +1401,21 @@ namespace BrushEngine
    void Stroke::DrawDab(const Pending& q, float taper)
    {
       const Brush& b = mBrush;
-      const float scale = (b.pressureSize ? std::max(0.05f, q.pressure) : 1.0f) * q.size * taper;
+      const float fadeS = FadeAt(b.fadeSize, q.index), fadeO = FadeAt(b.fadeOpacity, q.index);
+      if (fadeS <= 0.0f || fadeO <= 0.0f)
+         return;   // faded out
+      const float scale = (b.pressureSize ? std::max(0.05f, ResponseAt(b.sizeCurveMid, q.pressure)) : 1.0f) * q.size * taper * fadeS;
       float r = 0.5f * b.size * scale;
       float cx = q.x, cy = q.y;
-      if (b.pencil)
+      // A hard aliased tip sits on the pixel grid; a soft one with anti-alias off keeps the soft tip's centre, so both
+      // reach the same pixels (PhotoCraft replace_anti_alias_tests).
+      if (b.pencil && b.hardness >= 0.999f)
       {
          r = std::max(0.5f, std::round(r * 2.0f) * 0.5f);
          cx = std::floor(cx) + 0.5f;
          cy = std::floor(cy) + 0.5f;
       }
-      const float flow = b.flow * q.flow * (b.pressureOpacity ? q.pressure : 1.0f);
+      const float flow = b.flow * q.flow * (b.pressureOpacity ? ResponseAt(b.opacityCurveMid, q.pressure) : 1.0f) * fadeO;
       if (b.mode == kSmudge)
       {
          SmudgeDab(q, r, std::clamp(flow * b.opacity, 0.0f, 1.0f));
@@ -1240,11 +1428,29 @@ namespace BrushEngine
          mDabCount++;
          return;
       }
-      int sc[4] = { (int)std::floor(cx - r - 2), (int)std::floor(cy - r - 2), 0, 0 };
-      sc[2] = (int)std::ceil(cx + r + 2) - sc[0];
-      sc[3] = (int)std::ceil(cy + r + 2) - sc[1];
-      const int x0 = std::max(0, sc[0]), y0 = std::max(0, sc[1]);
-      const int x1 = std::min(mW, sc[0] + sc[2]), y1 = std::min(mH, sc[1] + sc[3]);
+      // A soft round tip paints past its radius (RoundTip): clip to where it still shows.
+      const bool round = (b.tip == kRound || b.tip == kSoftRound) && b.tipTex == 0 && !(b.pencil && b.hardness >= 0.999f);
+      const float rc = round ? std::max(r, RoundTipReach(r, std::clamp(b.hardness * q.hard, 0.0f, 0.98f))) : r;
+      int sc[4] = { (int)std::floor(cx - rc - 2), (int)std::floor(cy - rc - 2), 0, 0 };
+      sc[2] = (int)std::ceil(cx + rc + 2) - sc[0];
+      sc[3] = (int)std::ceil(cy + rc + 2) - sc[1];
+      int x0 = std::max(0, sc[0]), y0 = std::max(0, sc[1]);
+      int x1 = std::min(mW, sc[0] + sc[2]), y1 = std::min(mH, sc[1] + sc[3]);
+      // Wrapped: a dab that leaves the surface comes back on the far side, so it may touch any row or column it spans
+      // modulo the size. Widen the clip to the whole span on that axis (the shader picks the nearest copy per pixel).
+      if (b.wrap)
+      {
+         if (sc[0] < 0 || sc[0] + sc[2] > mW)
+         {
+            x0 = 0;
+            x1 = mW;
+         }
+         if (sc[1] < 0 || sc[1] + sc[3] > mH)
+         {
+            y0 = 0;
+            y1 = mH;
+         }
+      }
       if (x1 <= x0 || y1 <= y0)
          return;
       const int clip[4] = { x0, y0, x1 - x0, y1 - y0 };
@@ -1310,6 +1516,7 @@ namespace BrushEngine
          glUniform1i(sDabLoc.colTex, 3);
          glUniform1i(sDabLoc.hasColTex, b.colorTex != 0 ? 1 : 0);
          glUniform2f(sDabLoc.surfSize, (float)std::max(1, mW), (float)std::max(1, mH));
+         glUniform1i(GLUtil::UniformLoc(sDab, "uWrap"), b.wrap ? 1 : 0);
          glActiveTexture(GL_TEXTURE1);
          glBindTexture(GL_TEXTURE_2D, b.tipTex);
          glActiveTexture(GL_TEXTURE2);
@@ -1332,8 +1539,8 @@ namespace BrushEngine
       const Brush& b = mBrush;
       // Pick-up and refill are shares per brush width travelled, so the spacing does not change the look.
       const float per = std::clamp(b.spacing, 0.01f, 2.0f);
-      const float pick = 1.0f - std::pow(1.0f - std::clamp(b.wet, 0.0f, 0.999f), per);
-      const float refill = 1.0f - std::pow(1.0f - std::clamp(b.refill, 0.0f, 0.999f), per);
+      const float pick = 1.0f - std::pow(1.0f - std::clamp(q.wet, 0.0f, 0.999f), per);
+      const float refill = mEmpty ? 0.0f : 1.0f - std::pow(1.0f - std::clamp(q.refill, 0.0f, 0.999f), per);
       GLUtil::DrawPass(mWetCarry[to], sCarry, [&]()
       {
          glActiveTexture(GL_TEXTURE0);
@@ -1392,6 +1599,11 @@ namespace BrushEngine
          glUniform1f(GLUtil::UniformLoc(sSmudge, "uHard"), std::clamp(mBrush.hardness, 0.0f, 0.98f));
          glUniform1f(GLUtil::UniformLoc(sSmudge, "uStrength"), strength);
          glUniform1i(GLUtil::UniformLoc(sSmudge, "uLock"), mBrush.lockAlpha ? 1 : 0);
+         glUniform1i(GLUtil::UniformLoc(sSmudge, "uSmudgeMode"), std::clamp(mBrush.smudgeMode, 0, 6));
+         glActiveTexture(GL_TEXTURE2);
+         glBindTexture(GL_TEXTURE_2D, mBrush.sourceTex);
+         glUniform1i(GLUtil::UniformLoc(sSmudge, "uComp"), 2);
+         glUniform1i(GLUtil::UniformLoc(sSmudge, "uHasComp"), mBrush.sourceTex != 0 ? 1 : 0);
          glActiveTexture(GL_TEXTURE0);
       }, clip);
       if (blendOn)
@@ -1496,7 +1708,10 @@ namespace BrushEngine
          glUniform1i(GLUtil::UniformLoc(sMerge, "uSponge"), mBrush.spongeMode);
          glUniform3f(GLUtil::UniformLoc(sMerge, "uKey"), mBrush.key[0], mBrush.key[1], mBrush.key[2]);
          glUniform1f(GLUtil::UniformLoc(sMerge, "uKeyTol"), std::max(0.005f, mBrush.keyTolerance * 1.7320508f));
+         glUniform1i(GLUtil::UniformLoc(sMerge, "uProtectFg"), mBrush.protectFg && mBrush.mode == kBgErase ? 1 : 0);
+         glUniform1f(GLUtil::UniformLoc(sMerge, "uBgTol"), std::clamp(mBrush.keyTolerance, 0.0f, 1.0f));
          glUniform1i(GLUtil::UniformLoc(sMerge, "uFinal"), mFinal ? 1 : 0);
+         glUniform1i(GLUtil::UniformLoc(sMerge, "uDither"), !mBrush.pencil && mBrush.mode == 0 ? 1 : 0);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uSharpMode"), mBrush.sharpMode);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uSrcBlend"), mBrush.sourceBlend);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uWetEdges"), mBrush.wetEdges ? 1 : 0);
@@ -1515,12 +1730,15 @@ namespace BrushEngine
          glBindTexture(GL_TEXTURE_2D, mBrush.sourceTex);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uSrcTex"), 3);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uHasSrc"), mBrush.sourceTex != 0 ? 1 : 0);
+         glUniform1i(GLUtil::UniformLoc(sMerge, "uWrap"), mBrush.wrap && !WarpMode(mBrush.mode) && mBrush.mode != kSmudge ? 1 : 0);
          glUniform1f(GLUtil::UniformLoc(sMerge, "uSpread"), std::max(1.0f, mBrush.size * 0.06f));
          glUniform1i(GLUtil::UniformLoc(sMerge, "uGrain"), mBrush.grainTex != 0 ? std::max(1, mBrush.grain) : mBrush.grain);
          glActiveTexture(GL_TEXTURE4);
          glBindTexture(GL_TEXTURE_2D, mBrush.grainTex);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uGrainTex"), 4);
          glUniform1i(GLUtil::UniformLoc(sMerge, "uHasGrainTex"), mBrush.grainTex != 0 ? 1 : 0);
+         glUniform1f(GLUtil::UniformLoc(sMerge, "uPatScale"), std::max(0.05f, mBrush.patternScale));
+         glUniform2f(GLUtil::UniformLoc(sMerge, "uPatPhase"), mBrush.patternPhase[0], mBrush.patternPhase[1]);
          glUniform2f(GLUtil::UniformLoc(sMerge, "uGrainTexSize"), (float)std::max(1, mBrush.grainTexW), (float)std::max(1, mBrush.grainTexH));
          glUniform1f(GLUtil::UniformLoc(sMerge, "uGrainScale"), std::max(0.05f, mBrush.grainScale));
          glUniform1f(GLUtil::UniformLoc(sMerge, "uGrainDepth"), std::clamp(mBrush.grainDepth, 0.0f, 1.0f));
@@ -1577,6 +1795,8 @@ namespace BrushEngine
       dirty[0] = dirty[1] = dirty[2] = dirty[3] = 0;
       if (!mActive)
          return;
+      if (mBrush.wet > 0.0f && !DirectMode(mBrush.mode))
+         mMixer.EndStroke(mBrush.color, mBrush.autoClean, mBrush.autoLoad);
       // A smoothed stroke catches up to where the pen let go when catchUp is on: the stabiliser by feeding
       // the last pen point until every sample in the window is it, smoothing/string by walking straight there.
       if (mBrush.catchUp)
@@ -1624,5 +1844,105 @@ namespace BrushEngine
    {
       mActive = false;
       mQueue.clear();
+   }
+}
+
+namespace BrushEngine
+{
+   namespace
+   {
+      struct SampledTip { std::vector<uint8_t> mask; int side = 0; unsigned tex = 0; };
+      std::vector<SampledTip>& Tips()
+      {
+         static std::vector<SampledTip>* tips = new std::vector<SampledTip>();
+         return *tips;
+      }
+   }
+
+   // The same table as the shader's RoundTip (PhotoCraft tip_shape, MIT/Apache-2.0): a solid core, then a Gaussian shoulder.
+   static void RoundTipShape(float radius, float hardness, float& core, float& sh)
+   {
+      static const float kR0[11] = { 0.0f, 0.14f, 0.28f, 0.40f, 0.52f, 0.63f, 0.70f, 0.78f, 0.84f, 0.89f, 1.0f };
+      static const float kS[11] = { 0.664f, 0.58f, 0.50f, 0.44f, 0.36f, 0.29f, 0.24f, 0.19f, 0.15f, 0.11f, 0.0f };
+      const float h = std::clamp(hardness, 0.0f, 1.0f) * 10.0f;
+      const int i = std::min((int)std::floor(h), 9);
+      const float t = h - (float)i;
+      const float r0 = kR0[i] + (kR0[i + 1] - kR0[i]) * t, s = kS[i] + (kS[i + 1] - kS[i]) * t;
+      const float edge = std::max(std::min(1.2f, 0.3f * radius), 0.25f);
+      core = std::max(std::min(r0 * radius, radius - edge), 0.0f);
+      sh = std::max(std::max(s * radius, edge), 1e-3f);
+   }
+
+   float RoundTipReach(float radius, float hardness)
+   {
+      float core = 0.0f, sh = 1.0f;
+      RoundTipShape(radius, hardness, core, sh);
+      return core + 2.6f * sh;   // exp(-2.6^2) ~ 0.0012, under the 0.002 a dab can show
+   }
+
+   float RoundTipWeight(float d, float radius, float hardness)
+   {
+      float core = 0.0f, sh = 1.0f;
+      RoundTipShape(radius, hardness, core, sh);
+      if (d <= core)
+         return 1.0f;
+      const float x = (d - core) / sh;
+      return std::exp(-x * x);
+   }
+
+   int AddSampledTip(const std::vector<uint8_t>& rgba, int w, int h)
+   {
+      if (w <= 0 || h <= 0 || rgba.size() < (size_t)w * h * 4)
+         return 0;
+      // Centred on a square, so the dab's square frame doesn't stretch it; mask = (1 - luma) x alpha.
+      SampledTip t;
+      t.side = std::max(w, h);
+      t.mask.assign((size_t)t.side * t.side, 0);
+      const int ox = (t.side - w) / 2, oy = (t.side - h) / 2;
+      for (int y = 0; y < h; y++)
+         for (int x = 0; x < w; x++)
+         {
+            const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
+            const float luma = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 255.0f;
+            t.mask[(size_t)(oy + y) * t.side + ox + x] = (uint8_t)std::lround((1.0f - luma) * p[3]);
+         }
+      for (SampledTip& o : Tips())   // the same picture twice is one tip
+         if (o.side == t.side && o.mask == t.mask)
+            return (int)(&o - Tips().data()) + 1;
+      Tips().push_back(std::move(t));
+      return (int)Tips().size();
+   }
+
+   bool SampledTipPixels(int id, std::vector<uint8_t>& mask, int& side)
+   {
+      if (id <= 0 || id > (int)Tips().size())
+         return false;
+      mask = Tips()[(size_t)id - 1].mask;
+      side = Tips()[(size_t)id - 1].side;
+      return true;
+   }
+
+   unsigned SampledTipTexture(int id)
+   {
+      if (id <= 0 || id > (int)Tips().size())
+         return 0;
+      SampledTip& t = Tips()[(size_t)id - 1];
+      if (t.tex == 0)
+      {
+         // The dab reads luma x alpha, GL rows bottom first: white, with the mask as alpha.
+         std::vector<uint8_t> px((size_t)t.side * t.side * 4, 255);
+         for (int y = 0; y < t.side; y++)
+            for (int x = 0; x < t.side; x++)
+               px[((size_t)(t.side - 1 - y) * t.side + x) * 4 + 3] = t.mask[(size_t)y * t.side + x];
+         glGenTextures(1, &t.tex);
+         glBindTexture(GL_TEXTURE_2D, t.tex);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.side, t.side, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+         glBindTexture(GL_TEXTURE_2D, 0);
+      }
+      return t.tex;
    }
 }

@@ -300,6 +300,23 @@ namespace Platform
       return out;
    }
 
+   bool FontFaceInstalled(const std::string& postscriptName)
+   {
+      if (postscriptName.empty())
+         return false;
+      std::lock_guard<std::mutex> lock(gFtMutex);
+      FcPattern* pat = FcPatternCreate();
+      FcPatternAddString(pat, FC_POSTSCRIPT_NAME, (const FcChar8*)postscriptName.c_str());
+      FcObjectSet* os = FcObjectSetBuild(FC_POSTSCRIPT_NAME, nullptr);
+      FcFontSet* set = FcFontList(nullptr, pat, os);
+      const bool found = set != nullptr && set->nfont > 0;
+      if (set != nullptr)
+         FcFontSetDestroy(set);
+      FcObjectSetDestroy(os);
+      FcPatternDestroy(pat);
+      return found;
+   }
+
    const std::vector<std::string>& AvailableFontFamilies()
    {
       static std::vector<std::string> sFamilies;
@@ -337,6 +354,9 @@ namespace Platform
       return sFamilies;
    }
 
+   float PairKerning(const std::string&, float, const std::string&, const std::string&) { return 0.0f; }
+   bool CheckWord(const std::string&, const std::string&) { return true; }
+   std::vector<std::string> SpellSuggestions(const std::string&, int, const std::string&) { return {}; }
    bool AddFontFile(const std::string& path, std::string& family)
    {
       family.clear();
@@ -365,8 +385,10 @@ namespace Platform
 
    bool GetTextOutlines(const std::string& text, const std::string& fontName,
                         float letterSpacing, std::vector<TextContour>& outContours,
-                        std::string& outError)
+                        std::string& outError, float* outBaselineY)
    {
+      if (outBaselineY != nullptr)
+         *outBaselineY = 0.0f;
       outContours.clear();
       if (text.empty())
       {
@@ -483,6 +505,8 @@ namespace Platform
       }
       const float cx = (lo[0] + hi[0]) * 0.5f;
       const float cy = (lo[1] + hi[1]) * 0.5f;
+      if (outBaselineY != nullptr)
+         *outBaselineY = -cy;
       for (TextContour& c : outContours)
       {
          for (size_t i = 0; i + 1 < c.points.size(); i += 2)

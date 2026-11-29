@@ -16,11 +16,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <sstream>
 #include "BlendModes.h"
 #include "TileStore.h"
+#include "app/graph/NodeParams.h"
 #include "miniz.h"
 #include "stb_image.h"
 #include "stb_image_write.h"
@@ -1591,4 +1593,377 @@ unsigned Scene2DNode::FillTexture(const std::string& path, int& w, int& h)
    w = it->second.w;
    h = it->second.h;
    return it->second.tex;
+}
+
+std::vector<uint8_t> Scene2DNode::ResampleRgba(const std::vector<uint8_t>& rgba, int w, int h, int nw, int nh, int method)
+{
+   std::vector<uint8_t> out((size_t)std::max(0, nw) * std::max(0, nh) * 4, 0);
+   if (w <= 0 || h <= 0 || nw <= 0 || nh <= 0 || rgba.size() < (size_t)w * h * 4)
+      return out;
+   const double fx = (double)w / nw, fy = (double)h / nh;
+   auto px = [&](int x, int y, int c) {
+      x = std::clamp(x, 0, w - 1);
+      y = std::clamp(y, 0, h - 1);
+      const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
+      return c == 3 ? p[3] / 255.0 : (p[c] / 255.0) * (p[3] / 255.0);   // premultiplied
+   };
+   auto cubic = [](double t) {   // Keys cubic, a = -0.75: Photoshop's Bicubic (PhotoCraft bicubic_upscale_matches_photoshop)
+      constexpr double a = -0.75;
+      t = std::fabs(t);
+      return t < 1 ? (a + 2) * t * t * t - (a + 3) * t * t + 1 : t < 2 ? a * t * t * t - 5 * a * t * t + 8 * a * t - 4 * a : 0.0;
+   };
+   auto lanczos = [](double t) {   // sinc(t) sinc(t / 3), |t| < 3
+      t = std::fabs(t);
+      if (t < 1e-9)
+         return 1.0;
+      if (t >= 3.0)
+         return 0.0;
+      const double a = 3.14159265358979323846 * t;
+      return 3.0 * std::sin(a) * std::sin(a / 3.0) / (a * a);
+   };
+   for (int y = 0; y < nh; y++)
+      for (int x = 0; x < nw; x++)
+      {
+         double v[4] = { 0, 0, 0, 0 };
+         const double sx = (x + 0.5) * fx - 0.5, sy = (y + 0.5) * fy - 0.5;
+         if (method == 0)
+         {
+            const int ix = std::min(w - 1, (int)std::floor((x + 0.5) * fx)), iy = std::min(h - 1, (int)std::floor((y + 0.5) * fy));
+            std::memcpy(&out[((size_t)y * nw + x) * 4], &rgba[((size_t)iy * w + ix) * 4], 4);
+            continue;
+         }
+         const int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+         const int r = method == 1 ? 1 : method == 3 ? 3 : 2;
+         double sum = 0;
+         for (int j = y0 - r + 1; j <= y0 + r; j++)
+            for (int i = x0 - r + 1; i <= x0 + r; i++)
+            {
+               const double wgt = method == 1   ? std::max(0.0, 1 - std::fabs(sx - i)) * std::max(0.0, 1 - std::fabs(sy - j))
+                                  : method == 3 ? lanczos(sx - i) * lanczos(sy - j)
+                                                : cubic(sx - i) * cubic(sy - j);
+               if (wgt == 0)
+                  continue;
+               sum += wgt;
+               for (int c = 0; c < 4; c++)
+                  v[c] += wgt * px(i, j, c);
+            }
+         if (sum != 0)
+            for (double& c : v)
+               c /= sum;
+         const double a = std::clamp(v[3], 0.0, 1.0);
+         uint8_t* o = &out[((size_t)y * nw + x) * 4];
+         for (int c = 0; c < 3; c++)
+            o[c] = (uint8_t)std::lround(a > 0 ? std::clamp(v[c] / a, 0.0, 1.0) * 255.0 : 0.0);
+         o[3] = (uint8_t)std::lround(a * 255.0);
+      }
+   return out;
+}
+
+bool Scene2DNode::ExportLayerPng(int id, const std::string& path, int scalePct, const std::string& resample, std::string* err,
+                                 int* outW, int* outH)
+{
+   auto fail = [&](const char* why) {
+      if (err != nullptr)
+         *err = why;
+      std::fprintf(stderr, "PROBE export layer %d: refused (%s)\n", id, why);
+      return false;
+   };
+   const int method = resample == "nearest" ? 0 : resample == "bilinear" ? 1 : resample == "bicubic" ? 2 : -1;
+   if (method < 0)
+      return fail("resample");
+   if (scalePct < 1 || scalePct > 1000)
+      return fail("scale");
+   if (FindConst(id) == nullptr)
+      return fail("layer");
+   std::vector<uint8_t> rgba;
+   static int sExportFrame = 1 << 24;
+   int W = mDoc.w, H = mDoc.h;
+   if (!RenderSet({ id }, ++sExportFrame, rgba) || rgba.size() < (size_t)W * H * 4)
+      return fail("layer");
+   // The file holds the layer's pixels trimmed to their bounds, not the canvas around them (PhotoCraft
+   // export_layer_trims_to_its_pixels).
+   {
+      int x0 = W, y0 = H, x1 = -1, y1 = -1;
+      for (int y = 0; y < H; y++)
+         for (int x = 0; x < W; x++)
+            if (rgba[((size_t)y * W + x) * 4 + 3] != 0)
+               x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+      if (x1 < 0)
+         return fail("empty");
+      if (x0 > 0 || y0 > 0 || x1 < W - 1 || y1 < H - 1)
+      {
+         const int tw = x1 - x0 + 1, th = y1 - y0 + 1;
+         std::vector<uint8_t> t((size_t)tw * th * 4);
+         for (int y = 0; y < th; y++)
+            std::memcpy(&t[(size_t)y * tw * 4], &rgba[((size_t)(y0 + y) * W + x0) * 4], (size_t)tw * 4);
+         rgba.swap(t);
+         W = tw, H = th;
+      }
+   }
+   const int nw = std::max(1, (int)std::lround((double)W * scalePct / 100.0)), nh = std::max(1, (int)std::lround((double)H * scalePct / 100.0));
+   const std::vector<uint8_t> scaled = (nw == W && nh == H) ? rgba : ResampleRgba(rgba, W, H, nw, nh, method);
+   if (stbi_write_png(path.c_str(), nw, nh, 4, scaled.data(), nw * 4) == 0)
+      return fail("write");
+   if (outW != nullptr)
+      *outW = nw;
+   if (outH != nullptr)
+      *outH = nh;
+   std::fprintf(stderr, "PROBE export layer %d: %dx%d %s\n", id, nw, nh, resample.c_str());
+   return true;
+}
+
+// ---- Edit > Content-Aware Scale --------------------------------------------
+// Seam carving (Avidan & Shamir 2007): the picture narrows or widens through its quietest paths, so busy parts keep
+// their shape. Energy is the colour gradient (premultiplied, alpha counted), each seam the cheapest 8-connected path.
+namespace
+{
+   void CarveEnergy(const std::vector<uint8_t>& px, int w, int h, std::vector<float>& e)
+   {
+      e.assign((size_t)w * h, 0.0f);
+      auto v = [&](int x, int y, int c) {
+         x = std::clamp(x, 0, w - 1);
+         y = std::clamp(y, 0, h - 1);
+         const uint8_t* p = &px[((size_t)y * w + x) * 4];
+         return c == 3 ? (float)p[3] : (float)p[c] * (float)p[3] / 255.0f;
+      };
+      for (int y = 0; y < h; y++)
+         for (int x = 0; x < w; x++)
+         {
+            float s = 0.0f;
+            for (int c = 0; c < 4; c++)
+               s += std::fabs(v(x + 1, y, c) - v(x - 1, y, c)) + std::fabs(v(x, y + 1, c) - v(x, y - 1, c));
+            e[(size_t)y * w + x] = s;
+         }
+   }
+
+   // The cheapest top-to-bottom seam: seam[y] = its column in row y.
+   void CarveSeam(const std::vector<float>& e, int w, int h, std::vector<int>& seam)
+   {
+      std::vector<float> m(e);
+      for (int y = 1; y < h; y++)
+         for (int x = 0; x < w; x++)
+         {
+            float best = m[(size_t)(y - 1) * w + x];
+            if (x > 0) best = std::min(best, m[(size_t)(y - 1) * w + x - 1]);
+            if (x + 1 < w) best = std::min(best, m[(size_t)(y - 1) * w + x + 1]);
+            m[(size_t)y * w + x] += best;
+         }
+      seam.assign((size_t)h, 0);
+      int bx = 0;
+      for (int x = 1; x < w; x++)
+         if (m[(size_t)(h - 1) * w + x] < m[(size_t)(h - 1) * w + bx]) bx = x;
+      seam[(size_t)h - 1] = bx;
+      for (int y = h - 2; y >= 0; y--)
+      {
+         int nx = bx;
+         for (int dx = -1; dx <= 1; dx += 2)
+         {
+            const int x = bx + dx;
+            if (x >= 0 && x < w && m[(size_t)y * w + x] < m[(size_t)y * w + nx]) nx = x;
+         }
+         bx = nx;
+         seam[(size_t)y] = bx;
+      }
+   }
+
+   // Width to `target` (top-down or bottom-first rows alike).
+   void CarveWidth(std::vector<uint8_t>& px, int& w, int h, int target)
+   {
+      std::vector<float> e;
+      std::vector<int> seam;
+      while (w > target)
+      {
+         CarveEnergy(px, w, h, e);
+         CarveSeam(e, w, h, seam);
+         std::vector<uint8_t> out((size_t)(w - 1) * h * 4);
+         for (int y = 0; y < h; y++)
+         {
+            const int cut = seam[(size_t)y];
+            const uint8_t* src = &px[(size_t)y * w * 4];
+            uint8_t* dst = &out[(size_t)y * (w - 1) * 4];
+            std::memcpy(dst, src, (size_t)cut * 4);
+            std::memcpy(dst + (size_t)cut * 4, src + (size_t)(cut + 1) * 4, (size_t)(w - 1 - cut) * 4);
+         }
+         px.swap(out);
+         w--;
+      }
+      while (w < target)
+      {
+         // Grow by up to half at a time: find that many seams on a copy (as removal would take them), then double each.
+         const int k = std::min(target - w, std::max(1, w / 2));
+         std::vector<uint8_t> work = px;
+         std::vector<int> idx((size_t)w * h);
+         for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) idx[(size_t)y * w + x] = x;
+         std::vector<int> dup((size_t)w * h, 0);
+         int ww = w;
+         for (int i = 0; i < k; i++)
+         {
+            CarveEnergy(work, ww, h, e);
+            CarveSeam(e, ww, h, seam);
+            std::vector<uint8_t> nw((size_t)(ww - 1) * h * 4);
+            std::vector<int> ni((size_t)(ww - 1) * h);
+            for (int y = 0; y < h; y++)
+            {
+               const int cut = seam[(size_t)y];
+               dup[(size_t)y * w + idx[(size_t)y * ww + cut]]++;
+               for (int x = 0, o = 0; x < ww; x++)
+                  if (x != cut)
+                  {
+                     std::memcpy(&nw[((size_t)y * (ww - 1) + o) * 4], &work[((size_t)y * ww + x) * 4], 4);
+                     ni[(size_t)y * (ww - 1) + o] = idx[(size_t)y * ww + x];
+                     o++;
+                  }
+            }
+            work.swap(nw);
+            idx.swap(ni);
+            ww--;
+         }
+         const int nwid = w + k;
+         std::vector<uint8_t> out((size_t)nwid * h * 4);
+         for (int y = 0; y < h; y++)
+         {
+            int o = 0;
+            for (int x = 0; x < w; x++)
+            {
+               const uint8_t* a = &px[((size_t)y * w + x) * 4];
+               const uint8_t* b = &px[((size_t)y * w + std::min(x + 1, w - 1)) * 4];
+               std::memcpy(&out[((size_t)y * nwid + o++) * 4], a, 4);
+               for (int d = 0; d < dup[(size_t)y * w + x] && o < nwid; d++, o++)
+                  for (int c = 0; c < 4; c++)
+                     out[((size_t)y * nwid + o) * 4 + c] = (uint8_t)((a[c] + b[c] + 1) / 2);
+            }
+         }
+         px.swap(out);
+         w = nwid;
+      }
+   }
+
+   void Transpose(const std::vector<uint8_t>& px, int w, int h, std::vector<uint8_t>& out)
+   {
+      out.resize((size_t)w * h * 4);
+      for (int y = 0; y < h; y++)
+         for (int x = 0; x < w; x++)
+            std::memcpy(&out[((size_t)x * h + y) * 4], &px[((size_t)y * w + x) * 4], 4);
+   }
+}
+
+bool Scene2DNode::SeamCarve(const std::vector<uint8_t>& rgba, int w, int h, int nw, int nh, std::vector<uint8_t>& out)
+{
+   if (w <= 0 || h <= 0 || nw <= 0 || nh <= 0 || rgba.size() < (size_t)w * h * 4)
+      return false;
+   out.assign(rgba.begin(), rgba.begin() + (ptrdiff_t)w * h * 4);
+   CarveWidth(out, w, h, nw);
+   if (nh != h)
+   {
+      std::vector<uint8_t> t;
+      Transpose(out, w, h, t);
+      int th = h;
+      CarveWidth(t, th, w, nh);   // t: th (the new height) wide, w tall
+      std::vector<uint8_t> back;
+      Transpose(t, th, w, back);  // back: w wide, th tall
+      out.swap(back);
+      h = th;
+   }
+   return true;
+}
+
+void Scene2DNode::UnsharpRgba(std::vector<uint8_t>& rgba, int w, int h, float amount, float radius)
+{
+   if (w <= 0 || h <= 0 || rgba.size() < (size_t)w * h * 4 || radius < 0.05f || amount == 0.0f)
+      return;
+   const int r = std::min((int)std::ceil(radius * 3.0f), 300);
+   std::vector<double> k((size_t)(2 * r + 1));
+   double kt = 0;
+   for (int i = -r; i <= r; i++)
+      kt += k[(size_t)(i + r)] = std::exp(-(double)i * i / (2.0 * radius * radius));
+   for (double& q : k)
+      q /= kt;
+   const size_t n = (size_t)w * h;
+   std::vector<double> pm(n * 4), tmp(n * 4);
+   for (size_t i = 0; i < n; i++)
+   {
+      const double a = rgba[i * 4 + 3] / 255.0;
+      for (int c = 0; c < 3; c++)
+         pm[i * 4 + c] = rgba[i * 4 + c] / 255.0 * a;
+      pm[i * 4 + 3] = a;
+   }
+   for (int y = 0; y < h; y++)   // horizontal, edges held
+      for (int x = 0; x < w; x++)
+         for (int c = 0; c < 4; c++)
+         {
+            double s = 0;
+            for (int i = -r; i <= r; i++)
+               s += k[(size_t)(i + r)] * pm[((size_t)y * w + std::clamp(x + i, 0, w - 1)) * 4 + c];
+            tmp[((size_t)y * w + x) * 4 + c] = s;
+         }
+   for (int y = 0; y < h; y++)   // vertical, then push each colour away from the blur
+      for (int x = 0; x < w; x++)
+      {
+         const size_t o = ((size_t)y * w + x) * 4;
+         if (rgba[o + 3] == 0)
+            continue;
+         double b[4] = { 0, 0, 0, 0 };
+         for (int i = -r; i <= r; i++)
+            for (int c = 0; c < 4; c++)
+               b[c] += k[(size_t)(i + r)] * tmp[((size_t)std::clamp(y + i, 0, h - 1) * w + x) * 4 + c];
+         for (int c = 0; c < 3; c++)
+         {
+            const double v = rgba[o + c] / 255.0, bl = b[3] > 0 ? b[c] / b[3] : 0.0;
+            rgba[o + c] = (uint8_t)std::lround(std::clamp(v + amount * (v - bl), 0.0, 1.0) * 255.0);
+         }
+      }
+}
+
+bool Scene2DNode::PreserveDetailsLayer(int id, int nw, int nh)
+{
+   Layers();
+   const Layer* l = FindConst(id);
+   if (l == nullptr || l->kind != Kind::Paint || l->pw <= 0 || l->ph <= 0 || l->angle != 0.0f || l->shear != 0.0f || l->warpOn ||
+       l->is3d || l->HasPixelMask() || l->fmw > 0 || (EffectiveLock(*l) & (kLockPixels | kLockAll)) != 0)
+      return false;
+   std::vector<uint8_t> px;
+   int w = 0, h = 0;
+   nw = std::clamp(nw, 1, GLUtil::kMaxTargetSide);
+   nh = std::clamp(nh, 1, GLUtil::kMaxTargetSide);
+   if (!ReadPaint(id, px, w, h) || w != l->pw || h != l->ph || nw < w || nh < h || (nw == w && nh == h))
+      return false;
+   // ReadPaint rows are bottom first; both filters are symmetric in y, and the tiles want top-down after.
+   std::vector<uint8_t> out = ResampleRgba(px, w, h, nw, nh, 3);
+   const float scale = std::max((float)nw / (float)w, (float)nh / (float)h);
+   UnsharpRgba(out, nw, nh, params::view2d::preserve_details_amount, params::view2d::preserve_details_radius * scale);
+   std::vector<uint8_t> top((size_t)nw * nh * 4);
+   for (int y = 0; y < nh; y++)
+      std::memcpy(&top[(size_t)y * nw * 4], &out[(size_t)(nh - 1 - y) * nw * 4], (size_t)nw * 4);
+   Layer* m = FindLayer(id);
+   m->pw = nw;
+   m->ph = nh;
+   m->tiles = CutTiles(top, nw, nh, false);
+   return true;
+}
+
+bool Scene2DNode::ContentAwareScale(int id, int nw, int nh)
+{
+   Layers();
+   Layer* l = FindLayer(id);
+   if (l == nullptr || l->kind != Kind::Paint || (EffectiveLock(*l) & (kLockPixels | kLockAll)) != 0)
+      return false;
+   std::vector<uint8_t> px, out;
+   int w = 0, h = 0;
+   if (!ReadPaint(id, px, w, h) || w <= 0 || h <= 0)
+      return false;
+   nw = std::clamp(nw, 1, GLUtil::kMaxTargetSide);
+   nh = std::clamp(nh, 1, GLUtil::kMaxTargetSide);
+   if ((nw == w && nh == h) || !SeamCarve(px, w, h, nw, nh, out))
+      return false;
+   // ReadPaint rows are bottom first; the carve doesn't care, the tiles want top-down.
+   std::vector<uint8_t> top((size_t)nw * nh * 4);
+   for (int y = 0; y < nh; y++)
+      std::memcpy(&top[(size_t)y * nw * 4], &out[(size_t)(nh - 1 - y) * nw * 4], (size_t)nw * 4);
+   l = FindLayer(id);
+   l->pw = nw;
+   l->ph = nh;
+   l->tiles = CutTiles(top, nw, nh, false);
+   Commit();
+   return true;
 }

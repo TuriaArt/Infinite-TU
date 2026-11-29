@@ -2850,6 +2850,28 @@ namespace params
 
    namespace view2d
    {
+      constexpr size_t kRgba = 4;   // bytes per pixel in an RGBA8 readback
+      // The canvas menu's prompts (AskDialog): Arbitrary rotation, guides, guide layout, Defringe, Scale Effects, Global Light.
+      constexpr float kAskDegLo = -359.9f, kAskDegHi = 359.9f, kAskArbitraryDeg = 90.0f;
+      constexpr float kAskPosLo = -100000.0f, kAskPosHi = 100000.0f;   // a guide's position, document px
+      constexpr float kAskCountHi = 64.0f, kAskLayoutCols = 4.0f;       // guide layout columns / rows
+      constexpr float kAskDefringeHi = 64.0f;                           // Defringe width, px
+      constexpr float kAskScaleHi = 1000.0f, kAskScalePct = 100.0f;    // Scale Effects, percent
+      constexpr float kAskLightLo = -180.0f, kAskLightHi = 180.0f, kAskLightDeg = 120.0f;   // Global Light angle (Photoshop's default)
+   constexpr float kAskFillRing = 2.0f;   // Edit > Content-Aware Fill: the Remove stroke round the selection, px
+   constexpr float kGuideSame = 0.5f;                                // px: a new guide this close to one is the same guide
+      constexpr float kAskCaScaleLo = 1.0f, kAskCaScaleHi = 400.0f;   // Content-Aware Scale, percent of the layer
+      constexpr int kTipSampleMax = 512;       // Define Brush Preset: the picture's longest side, px
+      constexpr float kTipSpacing = 0.25f;     // Define Brush Preset: Photoshop's 25% spacing for a sampled tip
+      constexpr float kTipSizeMax = 5000.0f;   // Define Brush Preset: Photoshop's largest brush, px
+      constexpr int kShapeAnchorFloats = 6;     // Define Custom Shape: an anchor and its two handles, x and y each
+      constexpr int kShapeMinAnchors = 2;       // a custom shape needs at least a line
+      constexpr float kShapeMinSpan = 1e-3f;    // a flat path still gets a size to normalise by, px
+      constexpr float kViewTurnStep = 0.2617994f;                       // View > Rotate Left / Right: 15 degrees, radians
+      constexpr float kHueShiftLo = -180.0f, kHueShiftHi = 180.0f;   // Hue/Saturation range hue (deg)
+      constexpr float kHueBoundLo = -180.0f, kHueBoundHi = 540.0f;   // a range's four bounds (deg), before they are tidied
+      constexpr double kFolderLutRescanSec = 2.0;   // how often the Colour Lookup folder list is read again
+      constexpr unsigned long long kFolderLutMaxBytes = 64ull << 20;   // a folder file bigger than this is not a LUT
       constexpr float loc_hi = 100.0f;
       constexpr float loc_lo = 0.0f;
       constexpr float q_0_lo = -2.0f;
@@ -2872,6 +2894,12 @@ namespace params
       constexpr float pct_lo = 1.0f;
       constexpr float sel_mod_px_hi = 100.0f;
       constexpr float sel_mod_px_lo = 1.0f;
+      constexpr float dist_spacing_lo = 0.0f;
+      constexpr float dist_spacing_hi = 1000.0f;
+      constexpr float crop_angle_lo = -45.0f;
+      constexpr float crop_angle_hi = 45.0f;
+      constexpr float trace_colours_lo = 2.0f;
+      constexpr float trace_colours_hi = 64.0f;
       constexpr float depth_hi = 300.0f;
       constexpr float depth_lo = 0.0f;
       constexpr float light_az_lo = -180.0f;
@@ -2890,6 +2918,15 @@ namespace params
       constexpr float color_period_hi = 2000.0f;
       constexpr float wet_hi = 100.0f;
       constexpr float wet_lo = 0.0f;
+      constexpr float cam_structure_lo = 1.0f;
+      constexpr float cam_structure_hi = 7.0f;
+      constexpr int cam_preview_px = 65536;
+      constexpr float cam_color_lo = 0.0f;
+      constexpr float cam_color_hi = 10.0f;
+      constexpr float cam_scale_lo = 1.0f;
+      constexpr float cam_scale_hi = 1000.0f;
+      constexpr float cam_rotate_lo = -180.0f;
+      constexpr float cam_rotate_hi = 180.0f;
       constexpr float refill_hi = 100.0f;
       constexpr float refill_lo = 0.0f;
       constexpr float tol_hi = 100.0f;
@@ -2917,6 +2954,13 @@ namespace params
       constexpr float stab_hi = 32.0f;
       constexpr float stab_lo = 0.0f;
       constexpr float pressure_curve_lo = 0.25f;
+      // Brush pose: fixed pen values (pressure 0..1, tilt -1..1, barrel rotation in degrees).
+      constexpr float pose_pressure_lo = 0.0f;
+      constexpr float pose_pressure_hi = 1.0f;
+      constexpr float pose_tilt_lo = -1.0f;
+      constexpr float pose_tilt_hi = 1.0f;
+      constexpr float pose_rot_lo = -180.0f;
+      constexpr float pose_rot_hi = 180.0f;
       constexpr float pressure_curve_hi = 3.0f;
       constexpr float smooth_hi = 100.0f;
       constexpr float smooth_lo = 0.0f;
@@ -2926,6 +2970,17 @@ namespace params
       constexpr float scatter_y_lo = 0.0f;
       constexpr float taper_in_hi = 1000.0f;
       constexpr float taper_in_lo = 0.0f;
+      constexpr float curve_mid_lo = 0.0f, curve_mid_hi = 1.0f;   // a dynamic's response at half pressure
+      constexpr float fade_lo = 0.0f, fade_hi = 200.0f;           // Fade: dabs to nothing
+      constexpr float dpi_lo = 1.0f, dpi_hi = 10000.0f;          // Image size resolution, pixels per inch
+      constexpr int one_field = 1;
+      constexpr int crop_target_fields = 3;                      // W, H, resolution
+      constexpr int rgba_bytes = 4;                              // a picture read back: R G B A per pixel
+      constexpr int sample_half = 2;                             // eyedropper sample size: half on each side
+      constexpr int capture_fields = 3;                          // brush preset captures: size, tool, colour
+      constexpr int colour_fields = 3;                           // r g b
+      constexpr const char* stylistic_set_tag = "ss%02d";        // OpenType ss01..ss20
+      constexpr int min_stroke_stops = 2;                        // a gradient stroke needs two stops
       constexpr float taper_out_hi = 1000.0f;
       constexpr float taper_out_lo = 0.0f;
       constexpr float accumulation_hi = 100.0f;
@@ -2961,6 +3016,11 @@ namespace params
       constexpr float marquee_fixed_1_hi = 8192.0f;
       constexpr float marquee_fixed_1_lo = 1.0f;
       constexpr float fill_angle_lo = -180.0f;
+      constexpr float fill_scale_lo = 0.1f, fill_scale_hi = 1.5f;      // Gradient Fill Scale, 10..150 % (Photoshop)
+      constexpr float fill_offset_lo = -1.0f, fill_offset_hi = 1.0f;   // Gradient Fill Offset, a share of the box
+      // Image Size > Preserve Details (PhotoCraft resample.rs): the Unsharp Mask after a Lanczos enlargement, amount 30%,
+      // radius 0.6 px per unit of scale.
+      constexpr float preserve_details_amount = 0.30f, preserve_details_radius = 0.6f;
       constexpr float fill_angle_hi = 180.0f;
       constexpr float width_hi = 200.0f;
       constexpr float width_lo = 0.0f;
@@ -2972,6 +3032,8 @@ namespace params
       constexpr float dash_phase_hi = 200.0f;
       constexpr float miter_hi = 100.0f;
       constexpr float miter_lo = 1.0f;
+      constexpr float arrow_concave_hi = 50.0f;
+      constexpr float arrow_concave_lo = -50.0f;
       constexpr float arrow_size_hi = 20.0f;
       constexpr float arrow_size_lo = 1.0f;
       constexpr float radius_hi = 500.0f;
@@ -3025,6 +3087,10 @@ namespace params
       constexpr float offset_x_hi = 400.0f;
       constexpr float base_shift_lo = -400.0f;
       constexpr float base_shift_hi = 400.0f;
+      constexpr float warp_bend_lo = -100.0f;
+      constexpr float warp_bend_hi = 100.0f;
+      constexpr float path_offset_lo = 0.0f;
+      constexpr float path_offset_hi = 1.0f;
       constexpr float text_sx_lo = 0.1f;
       constexpr float text_sx_hi = 4.0f;
       constexpr float text_sy_lo = 0.1f;
@@ -3083,6 +3149,43 @@ namespace params
       constexpr float opacity_hi = 1.0f;
       constexpr float flow_2_lo = 0.01f;
       constexpr float flow_2_hi = 1.0f;
+      constexpr float refine_radius_hi = 250.0f;
+      constexpr float refine_radius_lo = 0.0f;
+      constexpr float refine_brush_lo = 1.0f;     // Refine Edge Brush size, px
+      constexpr float refine_brush_hi = 500.0f;
+      constexpr float refine_brush_def = 40.0f;
+      constexpr float enhance_radius = 2.0f;      // Quick Selection's Enhance Edge: a small edge band
+      constexpr float enhance_smooth = 15.0f;
+      constexpr float contrast_hi = 100.0f;
+      constexpr float contrast_lo = 0.0f;
+      constexpr float shift_lo = -100.0f;
+      constexpr float shift_hi = 100.0f;
+      constexpr float refine_decon_amt_hi = 100.0f;
+      constexpr float refine_decon_amt_lo = 0.0f;
+      constexpr float fuzziness_hi = 200.0f;
+      constexpr float fuzziness_lo = 0.0f;
+      constexpr float local_range_hi = 100.0f;
+      constexpr float local_range_lo = 0.0f;
+      constexpr float tonal_fuzz_hi = 100.0f;
+      constexpr float tonal_fuzz_lo = 0.0f;
+      constexpr float type_size_step = 2.0f;           // Cmd+Shift+. / , (Photoshop's 2 pt)
+      constexpr float type_size_more = 5.0f;          // with Alt: 5 steps (10 pt)
+      constexpr size_t spell_menu_max = 12;          // misspelled words listed in Type > Check Spelling
+      constexpr const char* fallback_font = "Helvetica";   // Replace All Missing Fonts
+      constexpr float replace_hue_lo = -180.0f;
+      constexpr float replace_hue_hi = 180.0f;
+      constexpr float depth_sel_lo = 0.0f;
+      constexpr float depth_sel_hi = 100.0f;
+      constexpr float lens_focus_lo = 0.0f;
+      constexpr float lens_focus_hi = 1.0f;
+      constexpr float threshold_hi = 254.0f;
+      constexpr float threshold_lo = 1.0f;
+      constexpr float speck_hi = 200.0f;
+      constexpr float speck_lo = 1.0f;
+      constexpr float corner_lo = 10.0f;
+      constexpr float corner_hi = 170.0f;
+      constexpr float tol_2_lo = 0.2f;
+      constexpr float tol_2_hi = 8.0f;
    }
 
    namespace view3d

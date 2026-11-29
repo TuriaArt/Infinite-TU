@@ -6,5 +6,9 @@
   "ollama-harness": {
     "name": "Ollama Harness",
     "purpose": "Local models (Ollama, custom) driven through the text protocol harness"
+  },
+  "inpaint": {
+    "name": "Inpaint (MI-GAN)",
+    "purpose": "AI fill for the 2D Remove tool. MIT weights trained on Places2, a research and education dataset"
   }
 }

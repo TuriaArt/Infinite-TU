@@ -795,6 +795,66 @@
       "slug": "soto-kinetic-penetrable-moire",
       "title": "Soto Kinetic Penetrable Moire",
       "description": "Audio-reactive kinetic rod-array moire interference inspired by Jesus Rafael Soto."
+    },
+    {
+      "slug": "art-deco-sunburst-relief",
+      "title": "Art Deco Sunburst Relief",
+      "description": "Stepped Streamline Moderne brass and stainless-steel sunburst arches with audio-reactive radial louvers and specular rim sheen."
+    },
+    {
+      "slug": "urushi-raden-iridescence",
+      "title": "Urushi Raden Iridescence",
+      "description": "Obsidian urushi lacquer with domain-warped gold maki-e stream contours and audio-reactive iridescent raden mother-of-pearl arcs."
+    },
+    {
+      "slug": "moholy-shadow-projection",
+      "title": "Moholy Shadow Projection",
+      "description": "Rotating perforated Bauhaus discs and steel rod gratings casting audio-reactive tungsten shadow projections."
+    },
+    {
+      "slug": "vals-clerestory-caustics",
+      "title": "Vals Clerestory Caustics",
+      "description": "Layered Valser quartzite strata cut by narrow clerestory light slits over audio-reactive thermal water caustics."
+    },
+    {
+      "slug": "chladni-nodal-sand",
+      "title": "Chladni Nodal Sand",
+      "description": "Analytical Chladni plate standing-wave eigenmodes with audio-reactive quartz sand accumulating along zero-crossing nodal lines."
+    },
+    {
+      "slug": "kintsugi-lacquer-fracture",
+      "title": "Kintsugi Lacquer Fracture",
+      "description": "Domain-warped urushi ceramic shard network joined by audio-reactive molten-gold kintsugi seams and warm kiln relief."
+    },
+    {
+      "slug": "soap-film-lipid-interference",
+      "title": "Soap Film Lipid Interference",
+      "description": "Audio-reactive thin-film soap bubble optical interference across drifting lipid islands."
+    },
+    {
+      "slug": "fresnel-lighthouse-caustics",
+      "title": "Fresnel Lighthouse Caustics",
+      "description": "Audio-reactive stepped Fresnel dioptric lighthouse optics and amber-indigo caustics."
+    },
+    {
+      "slug": "prism-internal-refraction",
+      "title": "Prism Internal Refraction",
+      "description": "Audio-reactive borosilicate glass prism with total-internal-reflection beam bounces and chromatic dispersion fringes."
+    },
+    {
+      "slug": "dichroic-lattice-caustics",
+      "title": "Dichroic Lattice Caustics",
+      "description": "Audio-reactive dichroic glass lattice with thin-film spectral interference and domain-warped caustic ribbons."
+    },
+    {
+      "slug": "photoelastic-stress-fringes",
+      "title": "Photoelastic Stress Fringes",
+      "description": "Audio-reactive polarized-light birefringence with Michel-Levy spectral stress fringes and crossed-polarizer extinction."
+    },
+    {
+      "slug": "rayleigh-benard-convection",
+      "title": "Rayleigh Benard Convection",
+      "description": "Audio-reactive Rayleigh-Benard thermal convection cells with domain-warped buoyancy plumes and heat-flux gradients."
     }
   ]
 }

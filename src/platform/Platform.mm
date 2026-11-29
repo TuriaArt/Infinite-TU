@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <sstream>
 
 #import <objc/runtime.h>
 #import <Cocoa/Cocoa.h>
@@ -1748,6 +1749,75 @@ namespace Platform
       }
    }
 
+   float PairKerning(const std::string& font, float size, const std::string& a, const std::string& b)
+   {
+      @autoreleasepool
+      {
+         CFStringRef nameRef = CFStringCreateWithCString(kCFAllocatorDefault, font.c_str(), kCFStringEncodingUTF8);
+         CTFontRef f = CTFontCreateWithName(nameRef, std::max(1.0f, size), nullptr);
+         if (nameRef != nullptr)
+            CFRelease(nameRef);
+         if (f == nullptr)
+            return 0.0f;
+         auto width = [&](const std::string& t) -> double
+         {
+            CFStringRef str = CFStringCreateWithCString(kCFAllocatorDefault, t.c_str(), kCFStringEncodingUTF8);
+            if (str == nullptr)
+               return 0.0;
+            const void* k[1] = { kCTFontAttributeName };
+            const void* v[1] = { f };
+            CFDictionaryRef at = CFDictionaryCreate(kCFAllocatorDefault, k, v, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                    &kCFTypeDictionaryValueCallBacks);
+            CFAttributedStringRef as = CFAttributedStringCreate(kCFAllocatorDefault, str, at);
+            CTLineRef line = CTLineCreateWithAttributedString(as);
+            const double w = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+            CFRelease(line);
+            CFRelease(as);
+            CFRelease(at);
+            CFRelease(str);
+            return w;
+         };
+         const double k = width(a + b) - width(a) - width(b);
+         CFRelease(f);
+         return (float)k;
+      }
+   }
+
+   bool CheckWord(const std::string& word, const std::string& language)
+   {
+      @autoreleasepool
+      {
+         NSString* w = [NSString stringWithUTF8String:word.c_str()];
+         if (w == nil || w.length == 0)
+            return true;
+         NSSpellChecker* sc = [NSSpellChecker sharedSpellChecker];
+         NSString* lang = language.empty() ? [sc language] : [NSString stringWithUTF8String:language.c_str()];
+         const NSRange r = [sc checkSpellingOfString:w startingAt:0 language:lang wrap:NO inSpellDocumentWithTag:0 wordCount:nullptr];
+         return r.location == NSNotFound;
+      }
+   }
+
+   std::vector<std::string> SpellSuggestions(const std::string& word, int max, const std::string& language)
+   {
+      std::vector<std::string> out;
+      @autoreleasepool
+      {
+         NSString* w = [NSString stringWithUTF8String:word.c_str()];
+         if (w == nil || w.length == 0 || max <= 0)
+            return out;
+         NSSpellChecker* sc = [NSSpellChecker sharedSpellChecker];
+         NSString* lang = language.empty() ? [sc language] : [NSString stringWithUTF8String:language.c_str()];
+         NSArray<NSString*>* g = [sc guessesForWordRange:NSMakeRange(0, w.length) inString:w language:lang inSpellDocumentWithTag:0];
+         for (NSString* s in g)
+         {
+            if ((int)out.size() >= max)
+               break;
+            out.push_back([s UTF8String]);
+         }
+      }
+      return out;
+   }
+
    std::string FontFileForFamily(const std::string& family)
    {
       std::string out;
@@ -1775,6 +1845,37 @@ namespace Platform
          }
       }
       return out;
+   }
+
+   bool FontFaceInstalled(const std::string& postscriptName)
+   {
+      bool found = false;
+      @autoreleasepool
+      {
+         NSString* name = postscriptName.empty() ? nil : [NSString stringWithUTF8String:postscriptName.c_str()];
+         if (name == nil)
+            return false;
+         NSDictionary* attrs = @{ (__bridge NSString*)kCTFontNameAttribute : name };
+         CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+         if (desc == nullptr)
+            return false;
+         const void* keys[1] = { kCTFontNameAttribute };
+         CFSetRef mandatory = CFSetCreate(nullptr, keys, 1, &kCFTypeSetCallBacks);
+         CTFontDescriptorRef match = CTFontDescriptorCreateMatchingFontDescriptor(desc, mandatory);
+         CFRelease(mandatory);
+         CFRelease(desc);
+         if (match == nullptr)
+            return false;
+         // CoreText can still hand back a near face; only the exact name counts.
+         CFStringRef got = (CFStringRef)CTFontDescriptorCopyAttribute(match, kCTFontNameAttribute);
+         CFRelease(match);
+         if (got != nullptr)
+         {
+            found = [(__bridge NSString*)got isEqualToString:name];
+            CFRelease(got);
+         }
+      }
+      return found;
    }
 
    const std::vector<std::string>& AvailableFontFamilies()
@@ -1853,8 +1954,10 @@ namespace Platform
 
    bool GetTextOutlines(const std::string& text, const std::string& fontName,
                         float letterSpacing, std::vector<TextContour>& outContours,
-                        std::string& outError)
+                        std::string& outError, float* outBaselineY)
    {
+      if (outBaselineY != nullptr)
+         *outBaselineY = 0.0f;
       @autoreleasepool
       {
          outContours.clear();
@@ -1969,6 +2072,8 @@ namespace Platform
             }
          }
          const float cx = (lo[0] + hi[0]) * 0.5f, cy = (lo[1] + hi[1]) * 0.5f;
+         if (outBaselineY != nullptr)
+            *outBaselineY = -cy;
          for (TextContour& c : outContours)
          {
             for (size_t i = 0; i + 1 < c.points.size(); i += 2)
@@ -2019,7 +2124,10 @@ namespace Platform
             else if (req.align == 2) ctAlign = kCTTextAlignmentRight;
             else if (req.align == 3) ctAlign = kCTTextAlignmentJustified;
 
-            CGFloat lineSpacingMultiple = std::max(0.1f, req.lineSpacing);
+            CGFloat lineSpacingMultiple = req.exactLeading ? 1.0 : std::max(0.1f, req.lineSpacing);
+            // Exact leading: every line box is the pitch tall, so baselines sit that far apart.
+            CGFloat linePitch = req.exactLeading ? std::max(1.0f, req.fontSize * std::max(0.1f, req.lineSpacing)) : 0.0;
+            CGFloat linePitchMax = req.exactLeading ? linePitch : 0.0;
             // Paragraph indents and spacing, px. A tail indent below 0 counts from the trailing edge.
             CGFloat headIndent = req.indentL, firstIndent = req.indentL + req.indentFirst, tailIndent = -req.indentR;
             CGFloat spaceBefore = std::max(0.0f, req.spaceBefore), spaceAfter = std::max(0.0f, req.spaceAfter);
@@ -2032,9 +2140,11 @@ namespace Platform
                { kCTParagraphStyleSpecifierTailIndent, sizeof(tailIndent), &tailIndent },
                { kCTParagraphStyleSpecifierParagraphSpacingBefore, sizeof(spaceBefore), &spaceBefore },
                { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(spaceAfter), &spaceAfter },
+               { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof(linePitch), &linePitch },
+               { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(linePitchMax), &linePitchMax },
             };
             CTParagraphStyleRef paragraphStyle =
-               CTParagraphStyleCreate(paragraphSettings, 7);
+               CTParagraphStyleCreate(paragraphSettings, 9);
 
             CFStringRef cfText = CFStringCreateWithCString(kCFAllocatorDefault, req.text.c_str(), kCFStringEncodingUTF8);
             CFNumberRef kern =
@@ -2042,36 +2152,60 @@ namespace Platform
             CFNumberRef strokeNum =
                CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &strokeSetting);
 
-            auto buildAttrString = [&](float pointSize) -> CFAttributedStringRef
+            // A font at a size; bold / italic: the family's own face when it has one, else a drawn bold (fakeBold:
+            // fill + stroke) or a slant.
+            auto styledFont = [&](const std::string& name, float pointSize, bool bold, bool italic, bool& fakeBold) -> CTFontRef
             {
-               CFStringRef nameRef = CFStringCreateWithCString(kCFAllocatorDefault, req.fontName.c_str(), kCFStringEncodingUTF8);
-               CTFontRef trialFont = CTFontCreateWithName(nameRef, pointSize, nullptr);
-               CFRelease(nameRef);
-               // Bold / italic: the family's own face when it has one; else a drawn bold (fill + stroke) or a slant.
-               bool fakeBold = false;
-               if (req.bold || req.italic)
+               CFStringRef nameRef = CFStringCreateWithCString(kCFAllocatorDefault, name.c_str(), kCFStringEncodingUTF8);
+               CTFontRef f = CTFontCreateWithName(nameRef, pointSize, nullptr);
+               if (nameRef != nullptr)
+                  CFRelease(nameRef);
+               fakeBold = false;
+               if (bold || italic)
                {
-                  const CTFontSymbolicTraits want = (req.bold ? kCTFontBoldTrait : 0) | (req.italic ? kCTFontItalicTrait : 0);
-                  CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(trialFont, pointSize, nullptr, want, want);
-                  if (styled == nullptr && req.bold && req.italic)
-                     styled = CTFontCreateCopyWithSymbolicTraits(trialFont, pointSize, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+                  const CTFontSymbolicTraits want = (bold ? kCTFontBoldTrait : 0) | (italic ? kCTFontItalicTrait : 0);
+                  CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(f, pointSize, nullptr, want, want);
+                  if (styled == nullptr && bold && italic)
+                     styled = CTFontCreateCopyWithSymbolicTraits(f, pointSize, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
                   if (styled != nullptr)
                   {
-                     CFRelease(trialFont);
-                     trialFont = styled;
+                     CFRelease(f);
+                     f = styled;
                   }
-                  const CTFontSymbolicTraits got = CTFontGetSymbolicTraits(trialFont);
-                  fakeBold = req.bold && (got & kCTFontBoldTrait) == 0;
-                  if (req.italic && (got & kCTFontItalicTrait) == 0)
+                  const CTFontSymbolicTraits got = CTFontGetSymbolicTraits(f);
+                  fakeBold = bold && (got & kCTFontBoldTrait) == 0;
+                  if (italic && (got & kCTFontItalicTrait) == 0)
                   {
                      const CGAffineTransform slant = CGAffineTransformMake(1.0, 0.0, 0.21, 1.0, 0.0, 0.0);
-                     if (CTFontRef sl = CTFontCreateCopyWithAttributes(trialFont, pointSize, &slant, nullptr))
+                     if (CTFontRef sl = CTFontCreateCopyWithAttributes(f, pointSize, &slant, nullptr))
                      {
-                        CFRelease(trialFont);
-                        trialFont = sl;
+                        CFRelease(f);
+                        f = sl;
                      }
                   }
                }
+               return f;
+            };
+            // Byte offset in the UTF-8 text -> UTF-16 index, for the spans.
+            std::vector<CFIndex> u16;
+            if (!req.spans.empty())
+            {
+               u16.assign(req.text.size() + 1, 0);
+               CFIndex k = 0;
+               for (size_t i = 0; i < req.text.size(); i++)
+               {
+                  u16[i] = k;
+                  const unsigned char c = (unsigned char)req.text[i];
+                  if ((c & 0xC0) != 0x80)
+                     k += (c >= 0xF0) ? 2 : 1;
+               }
+               u16[req.text.size()] = k;
+            }
+
+            auto buildAttrString = [&](float pointSize) -> CFAttributedStringRef
+            {
+               bool fakeBold = false;
+               CTFontRef trialFont = styledFont(req.fontName, pointSize, req.bold, req.italic, fakeBold);
                float fakeStroke = -3.0f;   // percent of the size; negative = fill and stroke
                CFNumberRef fakeStrokeNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &fakeStroke);
                const bool useFake = fakeBold && req.outlineWidth <= 0.0f;
@@ -2115,6 +2249,107 @@ namespace Platform
                   CFAttributedStringCreate(kCFAllocatorDefault, cfText, attrs);
                CFRelease(attrs);
                CFRelease(trialFont);
+               if (!req.spans.empty() && result != nullptr)
+               {
+                  // Styled runs: each range gets its own font, colour, tracking, underline and drawn bold.
+                  CFMutableAttributedStringRef m = CFAttributedStringCreateMutableCopy(kCFAllocatorDefault, 0, result);
+                  CFRelease(result);
+                  const CFIndex total = CFAttributedStringGetLength(m);
+                  const float scale = req.fontSize > 0.0f ? pointSize / req.fontSize : 1.0f;
+                  for (const TextRasterRequest::Span& sp : req.spans)
+                  {
+                     if (sp.start >= req.text.size() || sp.len == 0)
+                        continue;
+                     const CFIndex a = u16[sp.start], b = u16[std::min(req.text.size(), sp.start + sp.len)];
+                     if (b <= a || b > total)
+                        continue;
+                     const CFRange r = CFRangeMake(a, b - a);
+                     bool fb = false;
+                     CTFontRef f = styledFont(sp.font, std::max(1.0f, sp.size * scale), sp.bold, sp.italic, fb);
+                     CGColorRef col = SrgbColor(colorSpace, sp.color[0], sp.color[1], sp.color[2], std::clamp(sp.color[3], 0.0f, 1.0f));
+                     float tr = sp.tracking;
+                     CFNumberRef trNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &tr);
+                     int sul = sp.underline ? kCTUnderlineStyleSingle : kCTUnderlineStyleNone;
+                     CFNumberRef sulNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sul);
+                     const bool fake = fb && req.outlineWidth <= 0.0f;
+                     float sw = fake ? -3.0f : strokeSetting;
+                     CFNumberRef swNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &sw);
+                     // OpenType features of the run: tags on, "-liga" standard ligatures off.
+                     bool ligaOff = false, kernOff = false;
+                     if (!sp.features.empty())
+                     {
+                        CFMutableArrayRef feats = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+                        std::istringstream fin(sp.features);
+                        std::string tag;
+                        while (fin >> tag)
+                        {
+                           const bool off = tag[0] == '-';
+                           const std::string t = off ? tag.substr(1) : tag;
+                           if (t.size() != 4)
+                              continue;
+                           if (t == "liga" && off)
+                              ligaOff = true;
+                           if (t == "kern" && off)
+                              kernOff = true;   // CoreText's pair kerning goes with a fixed kern, below
+                           int v = off ? 0 : 1;
+                           CFStringRef tRef = CFStringCreateWithCString(kCFAllocatorDefault, t.c_str(), kCFStringEncodingUTF8);
+                           CFNumberRef vRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &v);
+                           const void* fk[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
+                           const void* fv[2] = { tRef, vRef };
+                           CFDictionaryRef d = CFDictionaryCreate(kCFAllocatorDefault, fk, fv, 2, &kCFTypeDictionaryKeyCallBacks,
+                                                                  &kCFTypeDictionaryValueCallBacks);
+                           CFArrayAppendValue(feats, d);
+                           CFRelease(d);
+                           CFRelease(tRef);
+                           CFRelease(vRef);
+                        }
+                        if (CFArrayGetCount(feats) > 0)
+                        {
+                           const void* dk[1] = { kCTFontFeatureSettingsAttribute };
+                           const void* dv[1] = { feats };
+                           CFDictionaryRef da = CFDictionaryCreate(kCFAllocatorDefault, dk, dv, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                                   &kCFTypeDictionaryValueCallBacks);
+                           CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(da);
+                           if (CTFontRef ff = CTFontCreateCopyWithAttributes(f, 0.0, nullptr, desc))
+                           {
+                              CFRelease(f);
+                              f = ff;
+                           }
+                           CFRelease(desc);
+                           CFRelease(da);
+                        }
+                        CFRelease(feats);
+                     }
+                     CFAttributedStringSetAttribute(m, r, kCTFontAttributeName, f);
+                     CFAttributedStringSetAttribute(m, r, kCTForegroundColorAttributeName, col);
+                     if (ligaOff)
+                     {
+                        int lg = 0;
+                        CFNumberRef lgNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &lg);
+                        CFAttributedStringSetAttribute(m, r, kCTLigatureAttributeName, lgNum);
+                        CFRelease(lgNum);
+                     }
+                     // Kerning off with a fixed kern (1/1000 em) replaces the font's pairs; else tracking adds to them.
+                     if (sp.kernMode == 2 || !req.kerning || kernOff)
+                     {
+                        float kv = tr + (kernOff && sp.kernMode != 2 ? 0.0f : sp.kern) * 0.001f * std::max(1.0f, sp.size * scale);
+                        CFNumberRef kvNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &kv);
+                        CFAttributedStringSetAttribute(m, r, kCTKernAttributeName, kvNum);
+                        CFRelease(kvNum);
+                     }
+                     else
+                        CFAttributedStringSetAttribute(m, r, kCTTrackingAttributeName, trNum);
+                     CFAttributedStringSetAttribute(m, r, kCTUnderlineStyleAttributeName, sulNum);
+                     CFAttributedStringSetAttribute(m, r, kCTStrokeWidthAttributeName, swNum);
+                     CFAttributedStringSetAttribute(m, r, kCTStrokeColorAttributeName, fake ? col : strokeColor);
+                     CFRelease(f);
+                     CGColorRelease(col);
+                     CFRelease(trNum);
+                     CFRelease(sulNum);
+                     CFRelease(swNum);
+                  }
+                  result = m;
+               }
                return result;
             };
 

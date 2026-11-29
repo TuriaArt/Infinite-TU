@@ -3,17 +3,21 @@
 // layers; the nodes themselves are only read, so a layer keeps animating under
 // whatever is stacked on top of it. Plan: internal/plans/2d-view/README.md.
 #include "ColorSpace.h"
+#include <ctime>
+#include <filesystem>
 #include "app/AppCommon.h"
 #include "app/ui/design/ColourMath.h"
 #include "app/graph/NodeParams.h"
 #include "app/ui/design/components/ColourChip.h"
 #include "app/ui/design/components/Thumb.h"
 #include "app/ui/design/components/ListRow.h"
+#include <limits>
 #include "app/ui/design/UiInteract.h"
 #include "app/ui/design/Keymap.h"
 #include "app/ui/design/components/Tip.h"
 #include "app/AppShared.h"
 #include "core/Notices.h"
+#include "core/ml/AiSelect.h"
 #include "app/frame/CanvasLink.h"
 #include "ImageCable.h"
 #include "app/ui/design/GlyphDraw.h"
@@ -34,6 +38,7 @@
 #include "app/ui/design/components/SectionCard.h"
 #include "app/ui/design/components/SettingsWindow.h"
 #include "core/BlendModes.h"
+#include "core/Base64.h"
 #include "core/BrushEngine.h"
 #include "nodes/AudioColorRampNode.h"
 #include "nodes/DrawNode.h"
@@ -48,22 +53,28 @@
 #include "nodes/OutputNode.h"
 #include "nodes/PredictiveColoringNode.h"
 #include "nodes/Scene2DNode.h"
+#include "nodes/ArtHistory.h"
 #include "nodes/SketchNode.h"
 #include "nodes/TextNode.h"
+#include "nodes/FilterNode.h"
 #include "nodes/ModelSourceNode.h"
 #include "nodes/VideoSourceNode.h"
 #include "audio/MediaExtensions.h"
 #include "platform/Platform.h"
+#include "stb_image.h"
 #include "stb_image_write.h"
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <set>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -97,6 +108,15 @@ namespace
 
    bool OpenLayeredFile(const std::string& path, ImVec2 at);   // PSD or ORA as a new document
    void ExportLayered(Scene2DNode* doc, const char* ext);
+   void ExportLayerMenu(Scene2DNode* doc, int id);
+   void PhotoMenus(Scene2DNode* doc);   // Edit / Image / Layer / Filter / View in the canvas menu
+   void AskDialog(Scene2DNode* doc);
+   void ExportSubMenu(Scene2DNode* doc);
+   std::string DocLabel(const GraphNode* gn);
+   void PlaceEmbedded(Scene2DNode* doc);
+   void QuickExportPng();
+   void RecordTransform(int kind, float deg, bool vertical);
+   void ToggleQuickMask(Scene2DNode* doc);
 
    constexpr float kSideW = UiDensity::kInspectorW + tok::control_h + tok::space_3;   // tab rail + one compact strip
    constexpr float kIconW = tok::control_h;   // icon chips are square, one panel chip
@@ -127,17 +147,17 @@ namespace
    constexpr const char* kUndo = "Edit in 2D View";
 
    // Overlay colours are an image editor's, not the app's: they are read against the picture.
-   constexpr unsigned kPasteboard = 0x282828, kOutline = 0x2D8CFF, kSmart = 0xFF2DB4, kGuide = 0x00D2E6, kGrid = 0x808080;
+   constexpr unsigned kPasteboard = 0x282828, kOutline = 0x2D8CFF, kSmart = 0xFF2DB4, kGuide = 0x00D2E6, kGrid = 0x808080, kRemoveInk = 0xFF283C;
 
    enum Tool { kMove = 0, kCrop, kHand, kZoom, kBrush, kEraser, kFill, kPick, kMarquee, kLasso, kWand, kPen, kNode, kShape, kText,
                kGradient, kClone, kHeal, kBlur, kSharpen, kDodge, kBurn, kSponge, kMedian, kUndoBrush, kColourReplace, kMixer,
                kBgErase, kFloodErase, kSelBrush, kObjectSel, kRedEye, kBlemish, kPatch, kInpaint, kMeshWarp, kPerspective, kStylePick,
-               kMeasure, kToolCount };
+               kMeasure, kCAMove, kPatternStamp, kToolCount };
    int sTool = kMove;
    bool RetouchTool(int t)
    {
       return (t >= kClone && t <= kBurn) || t == kSponge || t == kMedian || t == kUndoBrush || t == kColourReplace || t == kBgErase ||
-             t == kRedEye || t == kInpaint;
+             t == kRedEye || t == kInpaint || t == kPatternStamp;
    }
    bool BrushTool(int t) { return t == kBrush || t == kEraser || t == kMixer || t == kSelBrush || RetouchTool(t); }
    [[maybe_unused]] bool PaintTool(int t) { return BrushTool(t) || t == kFill || t == kGradient; }
@@ -174,7 +194,8 @@ namespace
    void NoteColourUsed(const float* c);   // the recent-colours row, below
    int sFillKind = 1;              // gradient: 1 linear, 2 radial, 3 angle, 4 reflected, 5 diamond
    float sGradOpacity = 1.0f;
-   int sPickSize = 1;              // eyedropper: 1 point, 3 or 5 px square averaged
+   int sPickSize = 1;              // eyedropper: N of the N by N average (1 = point), one of kPickSizes
+   const int kPickSizes[7] = { 1, 3, 5, 11, 31, 51, 101 };
    bool sPickLayer = false;        // eyedropper reads the active paint layer alone
    bool sCloneAligned = true;      // clone / heal: the offset holds across strokes
    bool sCloneAll = false;         // clone / heal: copy from the whole picture
@@ -189,21 +210,57 @@ namespace
    BrushEngine::Brush sGroupStrokeBrush;
    bool sMeshNearest = false;      // mesh warp: nearest-neighbour resampling (off: bilinear)
    bool sObjSoft = false;          // object selection: feathered edge
+   bool sObjSoftPending = false;   // the waiting AI selection is feathered when it lands
    bool sRadiusAbs = true;         // shape radius in px (off: % of the short side)
    bool sPatchSrc = false, sPatchClear = false;   // patch: selection is source; transparent
+   bool sPatchCa = false;          // patch: content-aware (the content-aware move's blend, not the heal)
+   // Content-aware move: extend keeps the original; structure 1..7, colour 0..10; Transform On Drop holds the drop
+   // for a scale and turn with a live preview (coarse first, then exact), Enter applies and Esc cancels.
+   bool sCamExtend = false, sCamAll = false, sCamTransform = false;
+   float sCamStructure = 4.0f, sCamColor = 0.0f;
+   struct CamPending
+   {
+      Scene2DNode* doc = nullptr;
+      Scene2DNode::CamParams p;
+      Scene2DNode::CamParams shown;   // the params the preview shows
+      bool haveShown = false;
+      bool exact = false;       // the preview is the full-size solve
+      double changedAt = 0.0;
+      unsigned tex = 0;
+      int tw = 0, th = 0;
+      float r[4] = { 0, 0, 0, 0 };
+   } sCam;
    int sStyleParts = Scene2DNode::kStAll;   // style picker: which parts travel
    int sGradExtend = 0;            // past the ends: 0 pad, 1 repeat, 2 reflect
    bool sGradDither = true;        // breaks up 8-bit banding
+   int sGradMethod = 0;            // 0 straight ramp, 1 Smooth (Photoshop's measured curves)
    bool sCropDarken = true, sCropReveal = true;   // crop: dim outside the box; show it at all
    bool sSelBrushSub = false;      // selection brush: takes away (Alt flips it)
    bool sSelBrushSoft = true;      // selection brush: soft edges (off: hard)
+   bool sSelBrushEdges = true;     // selection brush: Quick Select, each dab grows to the picture's edges
+   bool sSelBrushEnhance = false;  // Quick Select's Enhance Edge: each stroke's edge refined to the picture
+   ImVec2 sQuickLast(0.0f, 0.0f);  // where the last Quick Select dab landed (document px)
+   // Remove tool (the J brush): strokes wait here until they are applied, each with its own brush size.
+   std::vector<Scene2DNode::RemoveStroke> sRemoveQueue;
+   bool sRemoveEach = true;        // apply after each stroke (off: strokes wait for Apply or Enter)
+   bool sRemoveNewLayer = false;   // write the fill to a new layer above the active one
+   bool sRemoveAi = true;          // MI-GAN fill when the opt-in Inpaint pack is installed (the pack is the opt-in)
    int sTolerance = 32;  // ui-audit-ok: unit (colour tolerance default (0-255))
    bool sContiguous = true, sAllLayers = false;
+   bool sFillPattern = false;   // the bucket fills with the chosen pattern (Photoshop's Fill: Pattern)
    int sImageFormat = 0, sVideoFormat = 0;   // the Render tab's default file types
    bool sSurfacePaint = true;      // brush / eraser / eyedropper work on a 3D object's surface
    bool sSurfaceStroke = false;    // the stroke now running paints a surface
    int sSkinSide = 2;              // 0..3: 512 .. 4096 px, for the next new skin
    bool sEditMask = false;         // the brush paints the active layer's pixel mask
+   bool sEditFxMask = false;       // the brush paints the active layer's filter mask (its effect stack's mask)
+   float sFxMaskBlur = 8.0f;       // px: Blur on the filter mask (Gaussian sigma)
+   int sMaskView = 0;              // Mask view (backslash): the layer whose pixel mask shows as a red overlay, 0 = off
+
+   // Backslash: the active layer's pixel mask as a red overlay, and back. Without a mask it does nothing.
+   void ToggleMaskView(Scene2DNode* doc);
+   // The view ends when its layer stops being the active one or loses its mask. Returns the layer still viewed.
+   int MaskViewLayer(Scene2DNode* doc);
    int sMarqueeShape = 0;          // 0 rectangle, 1 ellipse
    int sMarqueeRatio = 0;          // 0 free, 1 1:1, 2 4:3, 3 16:9, 4 fixed size
    float sMarqueeFixed[2] = { 256.0f, 256.0f };
@@ -212,6 +269,26 @@ namespace
    int sLassoKind = 0;             // 0 freehand, 1 polygon
    float sFeather = 0.0f;
    float sSelModPx = tok::view2d_sel_mod_px;         // Expand / Contract / Smooth / Border, document px
+   // Select and Mask / Color Range (ai-tools.md 1.5-1.6): one live dialog at a time, previewing on the canvas.
+   int sLiveDlg = 0;                                  // 0 none, 1 Select and Mask, 2 Color Range, 3 Depth
+   int sLiveFrame = 0;                                // the last frame its bar drew (a tool change cancels it)
+   SelectMaths::RefineParams sRefine;
+   bool sRefineDecon = false;
+   float sRefineDeconAmt = 1.0f;
+   int sRefineOut = 0;                                // 0 selection, 1 layer mask, 2 new layer with mask
+   bool sRefineBrush = false;                         // canvas drags paint the Refine Edge Brush
+   float sRefineBrushSize = params::view2d::refine_brush_def;
+   int sRefineMask = 0;                               // the layer whose mask Select and Mask refines (no selection)
+   ImVec2 sRefineLast;
+   SelectMaths::RangeParams sRange;
+   bool sRangeInvert = false;
+   std::vector<SelectMaths::Sample> sRangeSamples;
+   float sReplaceHue = 0.0f, sReplaceSat = 0.0f, sReplaceLight = 0.0f;   // Replace Color, off the Color Range window
+   float sDepthNear = 1.0f, sDepthFar = 0.5f, sDepthSoft = 0.1f;   // Depth Select, 0 far .. 1 near
+   bool sDepthInvert = false;
+   float sFocusRange = 0.5f, sFocusNoise = 0.1f;   // Focus Area, 0..1
+   bool sFocusInvert = false;
+   int sDepthState = 0;                               // LiveDepthPoll: 1 ready, 0 analysing, -1 no model
    int sSelOp = 0;                 // Scene2DNode::SelOp
    std::vector<float> sPoly;       // polygon lasso points so far, document px
    int sPolyOp = 0;
@@ -221,6 +298,10 @@ namespace
    std::vector<int> sSel;          // layer ids, in click order
    int sTab = 0;                   // 0 Layers, 1 Layer, 2 Transform, 3 Document, 4 Output
    bool sSideOpen = true;
+   // While the UI audit holds a state, moving decorations (marching ants, caret blink) read a fixed clock so the
+   // golden shots are the same every run.
+   bool sAuditFrozen = false;
+   double AnimNow() { return sAuditFrozen ? 0.0 : ImGui::GetTime(); }
    bool sAutoSelect = true;
    bool sDirty = false;            // a widget changed the model this frame
    float sZoom = 1.0f;
@@ -242,7 +323,10 @@ namespace
 
    struct Op
    {
-      int kind = 0;               // 1 move, 2 scale, 3 rotate, 4 pan, 5 crop box, 6 guide, 7 paint, 8 gradient, 9 marquee, 10 lasso, 11 pick
+      int kind = 0;               // 1 move, 2 scale, 3 rotate, 4 pan, 5 crop box, 6 guide, 7 paint, 8 gradient, 9 marquee, 10 lasso, 11 pick, 31 outline
+      bool snapOk = false;        // 7: Shape Snap may take this stroke (its points go in `path`)
+      int snapStage = 0;          // 7: 0 drawing, 1 snapped, 2 snapped exact, -1 nothing it looks like
+      float still = 0.0f;         // 7: seconds the pen has held still
       ImVec2 docStart;
       int selOp = 0;
       std::vector<float> path;    // freehand lasso, document px
@@ -264,6 +348,7 @@ namespace
       float g0[4] = { 0, 0, 0, 0 };   // 20/21: the group box at the start, x0 y0 x1 y1
       size_t undo0 = (size_t)-1;      // the undo depth before this drag's step, so Esc can drop it
       float cropWas[4] = { 0, 0, 0, 0 };   // 5: the crop box before the drag
+      ImVec2 quadWas[4];              // 5: the Perspective Crop quad before the drag
       float zoom0 = 1.0f;             // 19: the zoom as the drag began
       float angle0 = 0.0f;            // 22: the view angle as the turn began
    } sOp;
@@ -274,20 +359,85 @@ namespace
 
    bool sCropOn = false;
    int sImageW = 0, sImageH = 0;   // Document tab's Image size fields (namespace scope: the audit sets them)
+   float sImageDpi = 0.0f;         // its resolution field
+   bool sImagePrint = false;       // Keep print size: a new resolution resamples
+   int sImageResample = 0;         // 0 smooth, 1 nearest neighbour, 2 preserve details
    uint64_t sSizeFor = 0;           // the document and size those fields were last synced to
    int sSizeSeenW = 0, sSizeSeenH = 0;
-   float sCrop[4] = { 0, 0, 0, 0 };   // x0 y0 x1 y1, document px
+   float sCrop[4] = { 0, 0, 0, 0 };   // x0 y0 x1 y1, document px, before the box's turn
+   float sCropAngle = 0.0f;           // the box's turn about its centre, degrees clockwise on screen (Straighten)
+   bool sCropStraighten = false;      // the next crop drag draws a line to level, not a box
+   const int kCropStraightenDrag = -2;   // sOp.cropHandle while that line is drawn
+   Scene2DNode::ArtOptions sArt;      // History Brush: Art History (posed dabs from the History source)
+   bool sEraseHistory = false;        // eraser: paints back to the History source instead of erasing (Photoshop)
+   bool sShapeSnap = true;            // brush and eraser: hold at the end of a stroke to make it a clean shape
+   float sVecFillGap = Scene2DNode::kVectorFillGap;   // vector bucket: gaps between lines up to this many px count as closed
+   float sCropTarget[3] = { 0.0f, 0.0f, 0.0f };   // Crop target W x H x resolution (0 = as cropped / keep)
+   bool sCropFill = false;           // Fill: Content-Aware rebuilds what the crop uncovers (a new layer above the active one)
+   bool sCropDelete = false;         // Delete Cropped Pixels: paint layers lose what lies outside (type and node layers stay whole)
+   bool sCropPersp = false;           // Perspective Crop: four free corners, the quad becomes the document
+   ImVec2 sCropQuad[4];               // TL TR BR BL, document px; with Perspective on, sOp.cropHandle 0..3 is a corner
+   const float* CropQuadF() { return &sCropQuad[0].x; }
    std::vector<Scene2DNode::Layer> sClip;   // Copy / Cut: the layers waiting to be pasted
+   uint64_t sClipDoc = 0;                    // the document they came from, and its type styles then
+   Scene2DNode::TextStyles sClipStyles;
+   void ClipLayers(Scene2DNode* doc, const std::vector<int>& ids);
+   std::vector<Scene2DNode::Layer> ClipFor(Scene2DNode* doc);
    int sPasteCount = 0;                     // each paste of the same copy steps further from the original
    float sZoomVel = 0.0f;                   // smoothed wheel zoom: log-zoom still to apply
    ImVec2 sZoomAt(0, 0);
 
+   int sLastXf = 0;                 // Edit > Transform > Again: 0 none, 1 turn by sLastXfDeg, 2 flip
+   float sLastXfDeg = 0.0f;
+   bool sLastXfVert = false;
+   int sLastFilter = -1;            // Filter > Last Filter: the kNodeEffects entry last added
+   int sGuideSel = -1, sGuideSelAxis = 0;   // the guide last dragged (View > Guides > Clear / Edit Selected Guides)
+   bool sExtras = true;             // View > Extras: guides, grid and selection edges drawn
+   bool sShowTargetPath = true;     // View > Show > Target Path: the Work Path's outline drawn
+   bool sProof = false;             // View > Proof Colours: the canvas shown as sProofTarget would print it (display only)
+   bool sGamut = false;             // View > Gamut Warning: grey over pixels sProofTarget can't reproduce (display only)
+   int sProofTarget = 1;            // View > Proof Setup: 0 Monitor RGB (sRGB), 1 Working CMYK (print), 2 Working Gray (GetProofDef's uTarget)
+
+   // The document's picture as it is, for the proof pass: cooking it never re-cooks the document.
+   class ProofInput : public INode
+   {
+   public:
+      INode* doc = nullptr;
+      unsigned int GetOutputTexture() override { return doc ? doc->GetOutputTexture() : 0; }
+      int GetOutputWidth() const override { return doc ? doc->GetOutputWidth() : 0; }
+      int GetOutputHeight() const override { return doc ? doc->GetOutputHeight() : 0; }
+      void CookIfNeeded(int) override {}
+      unsigned long long TextureRevision() const override { return doc ? doc->TextureRevision() : 0; }
+   };
+
+   // The texture the canvas shows: the document's own, or (Proof Colours / Gamut Warning on) a display-only copy run
+   // through GetProofDef. Saved and exported pixels never pass through here.
+   unsigned ProofTexture(INode* doc, bool proof, bool warn, int target)
+   {
+      const unsigned tex = doc ? doc->GetOutputTexture() : 0;
+      if (tex == 0 || (!proof && !warn))
+         return tex;
+      static ProofInput* in = new ProofInput();
+      static FilterNode* node = [] { FilterNode* n = new FilterNode(GetProofDef()); n->Input().Connect(in); return n; }();
+      static int frame = 0;
+      in->doc = doc;
+      node->SetParamValue(0, 0, (float)std::clamp(target, 0, 2));
+      node->SetParamValue(1, 0, proof ? 1.0f : 0.0f);
+      node->SetParamValue(2, 0, warn ? 1.0f : 0.0f);
+      node->CookIfNeeded(++frame);
+      const unsigned out = node->GetOutputTexture();
+      return out != 0 ? out : tex;
+   }
+   char sLayerFind[64] = {};        // Select > Find Layers: the Layers list shows names holding this
+   bool sLayerFindOn = false;
+   std::vector<int> sIsolated;      // Select > Isolate Layers: the Layers list shows only these (and their groups)
+
    struct Pending
    {
-      enum What { None, NewDoc, DuplicateDoc, DeleteDoc, OpenFile, ExportPsd, ExportOra, Convert, RenderImage, RenderAnim, Group, Ungroup, Duplicate, Copy, Cut, Paste, Delete, AddFill, AddPaint, AddMask, MaskFromSel, RemoveMask, ToDraw, AddVector, AddVMask, RemoveVMask, ToSketch, ToText, ToShapes, AddAdjust, AddNode, ReplaceNode, LayerOutput, LayerBelow, MergeDown, MergeVisible, Flatten, FlattenGroup, CopyMerged, StampVisible, StampDown };
+      enum What { None, NewDoc, DuplicateDoc, DeleteDoc, OpenFile, ExportPsd, ExportOra, Convert, RenderImage, RenderAnim, Group, Ungroup, Duplicate, Copy, Cut, Paste, Delete, AddFill, AddPaint, AddMask, MaskFromSel, MaskFromAlpha, HideSel, MaskObjects, RemoveMask, ApplyMask, InvertMask, AddFxMask, RemoveFxMask, BlurFxMask, ToDraw, AddVector, AddVMask, RemoveVMask, ToSketch, ToText, ToShapes, AddAdjust, AddNode, ReplaceNode, LayerOutput, LayerBelow, MergeDown, MergeVisible, Flatten, FlattenGroup, CopyMerged, StampVisible, StampDown, LinkLayers, SelectLinked, NewFromClip, DupToDoc, RefineDoc };
       What what = None;
       int arg = 0;         // AddAdjust: the type
-      uint64_t uid = 0;    // AddNode / ReplaceNode: the canvas node
+      uint64_t uid = 0;    // AddNode / ReplaceNode: the canvas node; DupToDoc: the destination document (0 = new)
    } sPending;
 
    // Click-a-node-on-the-canvas mode, as the 3D View has: 0 off, 1 add the picked node as a layer, 2 replace the active layer's source.
@@ -732,14 +882,75 @@ namespace
    }
 
    // The layers that move with the selection: a group moves everything in it.
+   // Link Layers toggles (two or more selected, or a selection already in one group); Select Linked Layers needs a
+   // linked layer in the selection.
+   bool LinkedSelection(Scene2DNode* doc)
+   {
+      uint64_t g = 0;
+      bool same = !sSel.empty();
+      for (int id : sSel)
+      {
+         const Layer* l = doc->FindLayer(id);
+         const uint64_t k = l != nullptr ? l->link : 0;
+         same = same && k != 0 && (g == 0 || k == g);
+         g = k;
+      }
+      return same;
+   }
+
+   void LinkItems(Scene2DNode* doc)
+   {
+      const bool linked = LinkedSelection(doc);
+      if ((sSel.size() > 1 || linked) && MenuParts::Item(linked ? T("Unlink Layers") : T("Link Layers"), nullptr))
+         sPending.what = Pending::LinkLayers;
+      if (!doc->LinkedWith(sSel).empty() && MenuParts::Item(T("Select Linked Layers"), nullptr))
+         sPending.what = Pending::SelectLinked;
+   }
+
+   // Select Linked Layers: the selection becomes every layer linked to it, in stack order; a linked active layer
+   // stays active, else the top one is. No history step (a selection is not an edit). False when nothing is linked.
+   bool SelectLinked(Scene2DNode* doc)
+   {
+      std::vector<int> all = doc->LinkedWith(sSel);
+      if (all.empty())
+         return false;
+      const int active = sSel.empty() ? 0 : sSel.back();
+      if (std::find(all.begin(), all.end(), active) != all.end())
+      {
+         all.erase(std::find(all.begin(), all.end(), active));
+         all.push_back(active);
+      }
+      sSel = all;
+      return true;
+   }
+
+   // Link / Unlink as one history step; a repeat that changes nothing leaves no step.
+   bool LinkSelected(Scene2DNode* doc, int want = -1)
+   {
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint(want == 0 || (want < 0 && LinkedSelection(doc)) ? "Unlink layers" : "Link layers");
+      bool changed = false;
+      const bool linked = doc->LinkLayers(sSel, want, &changed);
+      if (!changed)
+         RollbackUndoTo(undo0);
+      else
+         sDirty = true;
+      return linked;
+   }
+
    std::vector<int> MovingIds(Scene2DNode* doc)
    {
+      // Linked layers move and transform with the selection (Photoshop Link Layers).
+      std::vector<int> picked = sSel;
+      for (int id : doc->LinkedWith(sSel))
+         if (!Selected(id))
+            picked.push_back(id);
       std::vector<int> out;
       for (const Layer& l : doc->Layers())
       {
          if (l.kind == Kind::Group || !Movable(doc, l))
             continue;
-         for (int id : sSel)
+         for (int id : picked)
             if (doc->IsInside(l.id, id))
             {
                out.push_back(l.id);
@@ -869,7 +1080,7 @@ namespace
          const size_t undo0 = gUndoStack.size();
          PushUndoCheckpoint("Nudge selection");
          if (!LiftSelection(doc))
-            gUndoStack.resize(undo0);
+            RollbackUndoTo(undo0);
          else
          {
             if (Layer* f = doc->FindLayer(sSel.front()))
@@ -913,53 +1124,171 @@ namespace
       doc->MoveLayer(a->id, target, below);
    }
 
-   // Align to the document with one layer, to the selection with more (align: 0 left, 1 centre, 2 right, 3 top, 4 middle, 5 bottom).
+   // Align To (Photoshop's Move-tool menu): 0 auto (a pixel selection's box; else the canvas for one layer, the
+   // layers' joint box for more), 1 the canvas, 2 the key object (the active layer stays, the others line up on it).
+   int sAlignTo = 0;
+   enum DistKind { kDistLeft, kDistHCentre, kDistRight, kDistTop, kDistVCentre, kDistBottom, kDistHSpace, kDistVSpace };
+   const int kBarDistribute[2] = { kDistHCentre, kDistVCentre };
+   float sDistSpacing = 0.0f;   // Distribute Spacing with a key object: this gap in px; otherwise the gaps even out
+
+   // What Align and Distribute measure: a shape layer's drawn shapes (Photoshop aligns on content, not the
+   // canvas-sized layer box); any other layer its box.
+   bool ContentBounds(Scene2DNode* doc, int id, float lo[2], float hi[2])
+   {
+      const Layer* l = doc->FindLayer(id);
+      if (l == nullptr)
+         return false;
+      if (l->kind != Kind::Vector || l->shapes.empty())
+         return doc->Bounds(id, lo, hi);
+      lo[0] = lo[1] = std::numeric_limits<float>::max();
+      hi[0] = hi[1] = -std::numeric_limits<float>::max();
+      bool any = false;
+      for (const Scene2DNode::Shape& sh : l->shapes)
+      {
+         float a[2], b[2];
+         if (!Scene2DNode::ShapeBounds(sh, a, b))
+            continue;
+         const float bx[4] = { a[0], b[0], b[0], a[0] }, by[4] = { a[1], a[1], b[1], b[1] };
+         for (int k = 0; k < 4; k++)
+         {
+            float x = 0, y = 0;
+            doc->BoxToDoc(*l, bx[k], by[k], x, y);
+            lo[0] = std::min(lo[0], x), lo[1] = std::min(lo[1], y);
+            hi[0] = std::max(hi[0], x), hi[1] = std::max(hi[1], y);
+         }
+         any = true;
+      }
+      return any || doc->Bounds(id, lo, hi);
+   }
+
+   // The box Align lines up on, and the layer that must not move (key object), 0 for none.
+   bool AlignTarget(Scene2DNode* doc, float lo[2], float hi[2], int& key)
+   {
+      key = 0;
+      lo[0] = lo[1] = 0.0f;
+      hi[0] = (float)doc->Doc().w, hi[1] = (float)doc->Doc().h;
+      if (sAlignTo == 1)
+         return true;
+      if (sAlignTo == 2 && sSel.size() > 1)
+      {
+         key = sSel.back();
+         return ContentBounds(doc, key, lo, hi);
+      }
+      if (doc->HasSelection() && doc->SelectionBounds(lo, hi))
+         return true;
+      if (sSel.size() > 1)
+      {
+         lo[0] = lo[1] = std::numeric_limits<float>::max();
+         hi[0] = hi[1] = -std::numeric_limits<float>::max();
+         for (int id : sSel)
+         {
+            float a[2], b[2];
+            if (ContentBounds(doc, id, a, b))
+               lo[0] = std::min(lo[0], a[0]), lo[1] = std::min(lo[1], a[1]), hi[0] = std::max(hi[0], b[0]), hi[1] = std::max(hi[1], b[1]);
+         }
+      }
+      return true;
+   }
+
+   void MoveLayerBy(Scene2DNode* doc, int id, float dx, float dy)
+   {
+      for (Layer& l : doc->Layers())
+         if (l.kind != Kind::Group && Movable(doc, l) && doc->IsInside(l.id, id))
+            l.x += dx, l.y += dy;
+   }
+
+   // align: 0 left, 1 centre, 2 right, 3 top, 4 middle, 5 bottom.
    void Align(Scene2DNode* doc, int how)
    {
       if (sSel.empty())
          return;
-      float lo[2] = { 0, 0 }, hi[2] = { (float)doc->Doc().w, (float)doc->Doc().h };
-      if (sSel.size() > 1)
-         SelBounds(doc, lo, hi);
+      float lo[2], hi[2];
+      int key = 0;
+      if (!AlignTarget(doc, lo, hi, key))
+         return;
       PushUndoCheckpoint("Align in 2D View");
       const int axis = how < 3 ? 0 : 1;
       const int side = how % 3;
       for (int id : sSel)
       {
          float a[2], b[2];
-         if (!doc->Bounds(id, a, b))
+         if (id == key || !ContentBounds(doc, id, a, b))
             continue;
          const float want = side == 0 ? lo[axis] : side == 1 ? (lo[axis] + hi[axis]) * 0.5f : hi[axis];
          const float have = side == 0 ? a[axis] : side == 1 ? (a[axis] + b[axis]) * 0.5f : b[axis];
          const float d = want - have;
-         for (Layer& l : doc->Layers())
-            if (l.kind != Kind::Group && Movable(doc, l) && doc->IsInside(l.id, id))
-               (axis == 0 ? l.x : l.y) += d;
+         MoveLayerBy(doc, id, axis == 0 ? d : 0.0f, axis == 1 ? d : 0.0f);
       }
       Touch();
    }
 
-   // Even spacing: the outer two stay, the centres between them step evenly along the axis.
-   void Distribute(Scene2DNode* doc, int axis)
+   // Distribute (PhotoCraft layer_multi_cmds/align.rs): kinds 0..5 step one edge or centre evenly (left, horizontal
+   // centres, right, top, vertical centres, bottom), the outer two staying; 6 horizontally / 7 vertically make the
+   // gaps between neighbours equal. With a key object, spacing puts sDistSpacing px between neighbours and the key
+   // object stays where it is.
+   void Distribute(Scene2DNode* doc, int kind)
    {
-      std::vector<std::pair<float, int>> order;
+      struct It { int id; float lo, hi; };
+      const bool spacing = kind >= kDistHSpace;
+      const int axis = spacing ? kind - kDistHSpace : kind < kDistTop ? 0 : 1;
+      const int side = spacing ? 0 : kind % kDistTop;
+      std::vector<It> items;
       for (int id : sSel)
       {
          float a[2], b[2];
-         if (doc->Bounds(id, a, b))
-            order.push_back({ (a[axis] + b[axis]) * 0.5f, id });
+         if (ContentBounds(doc, id, a, b))
+            items.push_back({ id, a[axis], b[axis] });
       }
-      if (order.size() < tok::view2d_distribute_limit)
+      const int key = sAlignTo == 2 && !sSel.empty() ? sSel.back() : 0;
+      const bool fixed = spacing && key != 0;
+      if (items.size() < (fixed ? 2u : (size_t)tok::view2d_distribute_limit))
          return;
-      std::sort(order.begin(), order.end());
-      PushUndoCheckpoint("Distribute in 2D View");
-      const float first = order.front().first, step = (order.back().first - first) / (float)(order.size() - 1);
-      for (size_t i = 1; i + 1 < order.size(); i++)
+      auto edge = [&](const It& t) { return side == 0 ? t.lo : side == 1 ? (t.lo + t.hi) * 0.5f : t.hi; };
+      if (spacing)
+         std::stable_sort(items.begin(), items.end(), [](const It& p, const It& q) { return p.lo + p.hi < q.lo + q.hi; });
+      else
+         std::stable_sort(items.begin(), items.end(), [&](const It& p, const It& q) { return edge(p) < edge(q); });
+      const size_t n = items.size();
+      std::vector<float> want(n);
+      if (fixed)
       {
-         const float d = first + step * (float)i - order[i].first;
-         for (Layer& l : doc->Layers())
-            if (l.kind != Kind::Group && Movable(doc, l) && doc->IsInside(l.id, order[i].second))
-               (axis == 0 ? l.x : l.y) += d;
+         // The key object stays; neighbours step out from it with the asked gap.
+         size_t k = 0;
+         while (k < n && items[k].id != key)
+            k++;
+         if (k == n)
+            return;
+         want[k] = items[k].lo;
+         for (size_t i = k + 1; i < n; i++)
+            want[i] = want[i - 1] + (items[i - 1].hi - items[i - 1].lo) + sDistSpacing;
+         for (size_t i = k; i-- > 0;)
+            want[i] = want[i + 1] - sDistSpacing - (items[i].hi - items[i].lo);
+      }
+      else if (spacing)
+      {
+         float total = 0.0f;
+         for (const It& t : items)
+            total += t.hi - t.lo;
+         const float gap = (items.back().hi - items.front().lo - total) / (float)(n - 1);
+         float cur = items.front().lo;
+         for (size_t i = 0; i < n; i++)
+         {
+            want[i] = cur;
+            cur += (items[i].hi - items[i].lo) + gap;
+         }
+      }
+      else
+      {
+         const float first = edge(items.front()), last = edge(items.back());
+         for (size_t i = 0; i < n; i++)
+            want[i] = first + (last - first) * (float)i / (float)(n - 1);
+      }
+      PushUndoCheckpoint("Distribute in 2D View");
+      for (size_t i = 0; i < n; i++)
+      {
+         const float d = want[i] - (spacing ? items[i].lo : edge(items[i]));
+         if (d != 0.0f)
+            MoveLayerBy(doc, items[i].id, axis == 0 ? d : 0.0f, axis == 1 ? d : 0.0f);
       }
       Touch();
    }
@@ -1036,6 +1365,8 @@ namespace
       // A marquee masks the new fill to it, as it does a new adjustment (Photoshop).
       if (doc->HasSelection() && !doc->quickMask && doc->MaskFromSelection(id))
          doc->Deselect();   // the selection went into the mask: it is dropped (Photoshop, PhotoCraft #1250)
+      else if (Scene2DNode::sDefaultFillMasks)
+         doc->AddPixelMask(id);   // Use Default Masks on Fill Layers: an all-shown mask to paint into
       SelectOnly(id);
    }
 
@@ -1788,6 +2119,7 @@ namespace
       case S::kAdjVibrance: return "Vibrance";
       case S::kAdjNoise: return "Amount";
       case S::kAdjTexture: return "Strength";
+      case S::kAdjLensBlur: return "Radius";
       default: return "Amount";
       }
    }
@@ -2018,6 +2350,33 @@ namespace
          return false;
       return true;
    }
+   // The colour an adjustment's eyedropper reads: the picture under that adjustment (Photoshop samples the input, so a
+   // second pick on the same spot lands on the same point), an N x N average. False off the document.
+   bool PickUnderAdj(Scene2DNode* doc, int key, float x, float y, float rgb[3], int size)
+   {
+      int id = 0, eff = -1;
+      KeySource(key, id, eff);
+      std::vector<uint8_t> px;
+      if (doc == nullptr || !doc->PictureUnder(id, eff, 0, px))
+         return false;
+      const int W = doc->Doc().w, H = doc->Doc().h, cx = (int)std::floor(x), cy = (int)std::floor(y);
+      if (px.size() != (size_t)W * H * params::view2d::rgba_bytes || cx < 0 || cy < 0 || cx >= W || cy >= H)
+         return false;
+      const int r = std::max(0, size / params::view2d::sample_half);
+      double sum[3] = { 0, 0, 0 };
+      int n = 0;
+      for (int yy = std::max(0, cy - r); yy <= std::min(H - 1, cy + r); yy++)
+         for (int xx = std::max(0, cx - r); xx <= std::min(W - 1, cx + r); xx++)
+         {
+            const uint8_t* p = &px[((size_t)yy * W + xx) * 4];
+            for (int c = 0; c < 3; c++)
+               sum[c] += p[c] / 255.0;
+            n++;
+         }
+      for (int c = 0; c < 3; c++)
+         rgb[c] = (float)(sum[c] / std::max(1, n));
+      return n > 0;
+   }
    // The y of a curve at x, and the point at x (added when none is near).
    float CurveAt(const std::vector<float>& c, float x)
    {
@@ -2237,11 +2596,43 @@ namespace
       }
       if (t == S::kAdjHue)
       {
-         int rng = std::clamp((int)std::lround(p[2]), 0, 6);
-         if (ComboRow(T("Range"), &rng, { T("Master"), T("Reds"), T("Yellows"), T("Greens"), T("Cyans"), T("Blues"), T("Magentas") }))
-            p[2] = (float)rng;
-         SliderRow(T("Saturation"), &p[0], -1.0f, 1.0f, "%.2f");
-         SliderRow(T("Lightness"), &p[1], -1.0f, 1.0f, "%.2f");
+         // Photoshop's Hue/Saturation: the master edits plus six colour ranges at once, each with its own hue,
+         // saturation, lightness and four range sliders. A document from before keeps its one-range layer.
+         const std::vector<std::string> names = { T("Master"), T("Reds"), T("Yellows"), T("Greens"), T("Cyans"), T("Blues"), T("Magentas") };
+         int legacy = std::clamp((int)std::lround(p[2]), 0, 6);
+         if (legacy != 0)
+         {
+            if (ComboRow(T("Range"), &legacy, names))
+               p[2] = (float)legacy;
+            SliderRow(T("Saturation"), &p[0], -1.0f, 1.0f, "%.2f");
+            SliderRow(T("Lightness"), &p[1], -1.0f, 1.0f, "%.2f");
+         }
+         else
+         {
+            static std::map<int, int> sHueEdit;
+            int& ed = sHueEdit[key];
+            ComboRow(T("Edit"), &ed, names);
+            ed = std::clamp(ed, 0, 6);
+            if (ed == 0)
+            {
+               SliderRow(T("Saturation"), &p[0], -1.0f, 1.0f, "%.2f");
+               SliderRow(T("Lightness"), &p[1], -1.0f, 1.0f, "%.2f");
+            }
+            else
+            {
+               float* r = p + S::kHueRangeBase + (ed - 1) * S::kHueRangeStride;
+               SliderRow(T("Hue"), &r[0], params::view2d::kHueShiftLo, params::view2d::kHueShiftHi, "%.0f");
+               SliderRow(T("Saturation"), &r[1], -1.0f, 1.0f, "%.2f");
+               SliderRow(T("Lightness"), &r[2], -1.0f, 1.0f, "%.2f");
+               static const char* kBound[S::kHueBoundCount] = { "Fade from", "Full from", "Full to", "Fade to" };
+               float* bounds = r + S::kHueBoundAt;
+               bool moved = false;
+               for (int k = 0; k < S::kHueBoundCount; k++)
+                  moved |= SliderRow(T(kBound[k]), &bounds[k], params::view2d::kHueBoundLo, params::view2d::kHueBoundHi, "%.0f");
+               if (moved)
+                  S::CanonicalHueBounds(bounds);
+            }
+         }
       }
       if (t == S::kAdjHalftone)
       {
@@ -2416,18 +2807,71 @@ namespace
          if (BoolRow(T("Invert"), &inv))
             p[7] = inv ? 1.0f : 0.0f;
       }
+      if (t == S::kAdjLensBlur)
+      {
+         SliderRow(T("Focus"), &p[0], params::view2d::lens_focus_lo, params::view2d::lens_focus_hi, "%.2f");
+         SliderRow(T("Focal range"), &p[1], params::view2d::lens_focus_lo, params::view2d::lens_focus_hi, "%.2f");
+         int iris = std::clamp((int)std::lround(p[2]), 0, 1);
+         if (ComboRow(T("Iris"), &iris, { T("Disc"), T("Hexagon") }))
+            p[2] = (float)iris;
+         if (const Scene2DNode::Layer* me = doc != nullptr ? doc->FindLayer(key) : nullptr; me != nullptr && me->kind == Scene2DNode::Kind::Adjust)
+         {
+            const int st = doc->LensDepthState(key);
+            FieldLabel(T("Depth"));
+            if (st < 0)
+               ImGui::TextDisabled("%s", T("Even blur: no depth model"));
+            else if (ActionButton::Draw((std::string(T(st == 0 ? "Analysing..." : "Re-analyse")) + "##v2dlensdepth").c_str(),
+                                        ImVec2(sFieldW, 0.0f), ActionButton::Kind::Plain) && st == 1)
+            {
+               doc->LensDepthReset(key);
+               Touch();
+            }
+         }
+      }
       if (t == S::kAdjLookup)
       {
          FieldLabel(T("Lookup"));
          const std::string shown = x.adjFile.empty() ? std::string(T("None")) : x.adjFile.substr(x.adjFile.find_last_of("/\\") + 1);
          if (ActionButton::Draw((shown + "##v2dcube" + std::to_string(key)).c_str(), ImVec2(sFieldW, 0.0f), ActionButton::Kind::Plain))
          {
-            const std::vector<std::string> got = Platform::OpenFilesDialog(T("Colour lookup"), { "cube" });
+            const std::vector<std::string> got = Platform::OpenFilesDialog(T("Colour lookup"), { "cube", "3dl" });
             if (!got.empty())
             {
                PushUndoCheckpoint("Colour lookup");
                x.adjFile = got[0];
                Touch();
+            }
+         }
+         // The other lookups in the same folder, one click away (the folder is read when the row draws).
+         if (!x.adjFile.empty())
+         {
+            const size_t cut = x.adjFile.find_last_of("/\\");
+            const std::string dir = cut == std::string::npos ? std::string() : x.adjFile.substr(0, cut);
+            static std::string sLutDir;
+            static std::vector<std::pair<std::string, std::string>> sLuts;
+            static double sLutAt = -1.0;
+            if (dir != sLutDir || ImGui::GetTime() - sLutAt > params::view2d::kFolderLutRescanSec)
+            {
+               sLutDir = dir;
+               sLuts = Scene2DNode::FolderLuts(dir);
+               sLutAt = ImGui::GetTime();
+            }
+            if (sLuts.size() > 1)
+            {
+               std::vector<std::string> names;
+               int at = -1;
+               for (size_t k = 0; k < sLuts.size(); k++)
+               {
+                  names.push_back(sLuts[k].first);
+                  at = sLuts[k].second == x.adjFile ? (int)k : at;
+               }
+               int pick = std::max(at, 0);
+               if (ComboRow(T("Folder"), &pick, names) && pick != at)
+               {
+                  PushUndoCheckpoint("Colour lookup");
+                  x.adjFile = sLuts[(size_t)pick].second;
+                  Touch();
+               }
             }
          }
       }
@@ -2608,13 +3052,17 @@ namespace
    // ---- keys ------------------------------------------------------------
 
    void HandlePixelKeys(Scene2DNode* doc, bool cmd, bool shift);
+   void StepPreset(int dir);
 
    bool HandleVectorKeys(Scene2DNode* doc);
 
    bool PaintRefused(Scene2DNode* doc);
+   void CamEnd(bool ok);
    bool EnsurePixels(Scene2DNode* doc);
    bool SelectionActsOnPixels(Scene2DNode* doc);
+   bool TrimByCornerColour(Scene2DNode* doc, bool bottomRight);
    int PaintTarget(Scene2DNode* doc, int& target, bool make);
+   void RunRemove(Scene2DNode* doc);
 
    // A selection edit is an undo step: the selection is saved in the document text.
    void SelStep(const char* label)
@@ -2624,6 +3072,10 @@ namespace
    }
 
    bool sFillAsk = false;          // Shift+F5: open the Fill dialog
+   bool sTraceAsk = false;         // Layer > Trace to Vector: open its settings
+   bool ApplyCrop(Scene2DNode* doc);
+   Scene2DNode::TraceOpts sTrace;
+   void DrawTraceDialog(Scene2DNode* doc);
    int sFillWith = 0;              // 0 foreground, 1 background, 2 black, 3 white, 4 50% grey
    float sFillOpacity = 1.0f;
 
@@ -2633,6 +3085,19 @@ namespace
    {
       if (doc->quickMask || PaintRefused(doc))
          return false;
+      // The filter mask targeted: Clear hides the effects in the selection (black), a fill lays the colour's grey.
+      if (const Layer* fa = Active(doc); sEditFxMask && fa != nullptr && fa->HasFilterMask())
+      {
+         const float* c = how == 1 ? sFg : how == 2 ? sBg : nullptr;
+         const float g = how == 0 || how == 3 ? 0.0f : how == 4 ? 1.0f : c != nullptr ? (c[0] + c[1] + c[2]) / 3.0f : 0.5f;
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint(how == 0 ? "Clear" : "Fill");
+         const bool ok = doc->FillFilterMask(fa->id, g);
+         if (!ok)
+            RollbackUndoTo(undo0);
+         Touch();
+         return ok;
+      }
       if (how == 0)
          TargetSelection(doc);
       const Layer* a = Active(doc);
@@ -2640,9 +3105,9 @@ namespace
       if (how == 0 && a != nullptr && a->kind != Kind::Paint && a->kind != Kind::Group && SelectionActsOnPixels(doc))
       {
          PushUndoCheckpoint("Clear");
-         doc->InvertSelection();
-         doc->MaskFromSelection(a->id);
-         doc->InvertSelection();
+         // The selection as the mask, inverted: past the canvas the layer stays shown.
+         if (doc->MaskFromSelection(a->id))
+            doc->InvertPixelMask(a->id);
          Touch();
          return true;
       }
@@ -2727,9 +3192,8 @@ namespace
          else
          {
             // The cut area hidden on the live layer: a mask that shows everything but the selection.
-            doc->InvertSelection();
-            doc->MaskFromSelection(src);
-            doc->InvertSelection();
+            if (doc->MaskFromSelection(src))
+               doc->InvertPixelMask(src);
          }
       }
       return nid;
@@ -2854,7 +3318,7 @@ namespace
          PushUndoCheckpoint("Free transform");
          if (!LiftSelection(doc))
          {
-            gUndoStack.resize(undo0);
+            RollbackUndoTo(undo0);
             return;
          }
       }
@@ -2865,7 +3329,7 @@ namespace
       {
          DropFloat(doc);
          if (lift)
-            gUndoStack.resize(undo0);
+            RollbackUndoTo(undo0);
          return;
       }
       sFreeT.doc = doc;
@@ -2890,8 +3354,8 @@ namespace
             if (Layer* l = doc->FindLayer(b.id))
                *l = b;
          DropFloat(doc);   // back where it was lifted: the layer gets its own pixels back
-         while (sFreeT.undo0 != (size_t)-1 && gUndoStack.size() > sFreeT.undo0)
-            gUndoStack.pop_back();
+         if (sFreeT.undo0 != (size_t)-1)
+            RollbackUndoTo(sFreeT.undo0);
          Touch();
       }
       else
@@ -2913,12 +3377,15 @@ namespace
          if (Layer* l = doc->FindLayer(sOp.l0.id))
             if (std::none_of(sOp.before.begin(), sOp.before.end(), [&](const Layer& b) { return b.id == l->id; }))
                *l = sOp.l0;
-         while (sOp.undo0 != (size_t)-1 && gUndoStack.size() > sOp.undo0)
-            gUndoStack.pop_back();
+         if (sOp.undo0 != (size_t)-1)
+            RollbackUndoTo(sOp.undo0);
          Touch();
       }
       else if (k == 5)
+      {
          std::copy(sOp.cropWas, sOp.cropWas + 4, sCrop);
+         std::copy(std::begin(sOp.quadWas), std::end(sOp.quadWas), sCropQuad);
+      }
       else if (k == 19)
          sZoom = sOp.zoom0, sPan = sOp.pan0;
       else if (k == 22)
@@ -2931,9 +3398,14 @@ namespace
       return true;
    }
 
-   // A crop box under 2 px on a side is no box (a click without a drag).
+   // A crop box under 2 px on a side is no box (a click without a drag); a Perspective quad must be convex.
    bool CropBoxOk()
    {
+      if (sCropPersp)
+      {
+         int w = 0, h = 0;
+         return Scene2DNode::PerspectiveCropSize(CropQuadF(), 0, 0, 0, 0, w, h);
+      }
       return std::fabs(sCrop[2] - sCrop[0]) >= 2.0f && std::fabs(sCrop[3] - sCrop[1]) >= 2.0f;
    }
 
@@ -3002,6 +3474,15 @@ namespace
          }
       if (cmd && key(ImGuiKey_LeftBracket)) Restack(doc, shift ? 2 : 0);
       if (cmd && key(ImGuiKey_RightBracket)) Restack(doc, shift ? 3 : 1);
+      // Cmd+Shift+. / , step a type layer's size (2 px; with Alt, 10 px).
+      if (cmd && shift && (key(ImGuiKey_Period) || key(ImGuiKey_Comma)))
+         if (Layer* a = Active(doc); a != nullptr && a->kind == Kind::Text)
+         {
+            const float step = params::view2d::type_size_step * (alt ? params::view2d::type_size_more : 1.0f);
+            PushUndoCheckpoint("Type size");
+            doc->StepTypeSize(a->id, std::string::npos, std::string::npos, key(ImGuiKey_Period) ? step : -step);
+            Touch();
+         }
       if (cmd && key(ImGuiKey_A) && onCanvas && PixelTool(sTool))
       {
          SelStep("Select all");
@@ -3074,8 +3555,10 @@ namespace
          if (key(ImGuiKey_B)) cycle({ kBrush, kMixer, kColourReplace });
          if (key(ImGuiKey_E)) cycle({ kEraser, kBgErase, kFloodErase });
          if (key(ImGuiKey_G)) cycle({ kFill, kGradient });
-         if (key(ImGuiKey_S)) cycle({ kClone, kUndoBrush });
-         if (key(ImGuiKey_J)) cycle({ kHeal, kBlemish, kPatch, kInpaint, kRedEye });
+         if (key(ImGuiKey_S)) cycle({ kClone, kPatternStamp, kUndoBrush });
+         if (key(ImGuiKey_J)) cycle({ kHeal, kBlemish, kPatch, kCAMove, kInpaint, kRedEye });
+         if (sTool == kInpaint && !sRemoveQueue.empty() && (key(ImGuiKey_Enter) || key(ImGuiKey_KeypadEnter)))
+            RunRemove(doc);
          if (key(ImGuiKey_R)) cycle({ kBlur, kSharpen, kMedian });
          if (key(ImGuiKey_O)) cycle({ kDodge, kBurn, kSponge });
          if (key(ImGuiKey_I)) cycle({ kPick, kStylePick, kMeasure });
@@ -3086,6 +3569,8 @@ namespace
          if (key(ImGuiKey_A)) sTool = kNode;
          if (key(ImGuiKey_U)) sTool = kShape;
          if (key(ImGuiKey_T)) sTool = kText;
+         if (key(ImGuiKey_Comma)) StepPreset(-1);
+         if (key(ImGuiKey_Period)) StepPreset(1);
       }
       if (key(ImGuiKey_Escape) && sOp.kind != 0 && CancelOp(doc))
          return;
@@ -3105,6 +3590,21 @@ namespace
          if (key(ImGuiKey_Escape))
          {
             EndFreeTransform(doc, false);
+            return;
+         }
+      }
+      if (sCam.doc != nullptr && (sCam.doc != doc || sTool != kCAMove))
+         CamEnd(sCam.doc == doc);   // another tool keeps the held drop; another document drops it
+      if (sCam.doc == doc && sOp.kind == 0)
+      {
+         if (key(ImGuiKey_Enter) || key(ImGuiKey_KeypadEnter))
+         {
+            CamEnd(true);
+            return;
+         }
+         if (key(ImGuiKey_Escape))
+         {
+            CamEnd(false);
             return;
          }
       }
@@ -3145,8 +3645,13 @@ namespace
       {
          if ((key(ImGuiKey_Enter) || key(ImGuiKey_KeypadEnter)) && CropBoxOk())
          {
+            const size_t undo0 = gUndoStack.size();
             PushUndoCheckpoint("Crop document");
-            doc->CropTo(sCrop[0], sCrop[1], sCrop[2], sCrop[3]);
+            if (!ApplyCrop(doc))
+            {
+               RollbackUndoTo(undo0);
+               return;
+            }
             sCropOn = false;
             sTool = kMove;
             sNeedFit = true;
@@ -3186,6 +3691,18 @@ namespace
          if (rep(ImGuiKey_RightArrow)) Nudge(doc, step, 0);
          if (rep(ImGuiKey_UpArrow)) Nudge(doc, 0, -step);
          if (rep(ImGuiKey_DownArrow)) Nudge(doc, 0, step);
+      }
+      // A selection tool's arrows move the outline only (Photoshop), past the canvas edge too.
+      int ex0 = 0, ey0 = 0, ex1 = 0, ey1 = 0;
+      if (!cmd && (sTool == kMarquee || sTool == kLasso) && doc->SelectionExtent(ex0, ey0, ex1, ey1))
+      {
+         const float nx = rep(ImGuiKey_LeftArrow) ? -step : rep(ImGuiKey_RightArrow) ? step : 0.0f;
+         const float ny = rep(ImGuiKey_UpArrow) ? -step : rep(ImGuiKey_DownArrow) ? step : 0.0f;
+         if (nx != 0.0f || ny != 0.0f)
+         {
+            SelStep("Nudge selection outline");
+            doc->ShiftSelection(nx, ny);
+         }
       }
    }
 
@@ -3235,7 +3752,17 @@ namespace
 
    // ---- paint tools -------------------------------------------------------
 
+   // Pencil Auto Erase: the pixel under the stroke's start is the foreground colour, to the 8-bit level.
+   bool PencilOnForeground(const float k[3], const float fg[3])
+   {
+      for (int c = 0; c < 3; c++)
+         if (std::lround(k[c] * 255.0f) != std::lround(fg[c] * 255.0f))
+            return false;
+      return true;
+   }
+
    // The brush and eraser settings kept between runs: "<b|e> <field> <values>" lines in the app's support folder.
+   bool MixerState3(const float* a, const float* b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]; }
    std::string BrushFile() { return AppPaths::AppSupportDir() + "/2dview-brushes.txt"; }
    template <class F> void BrushFields(BrushEngine::Brush& b, F f)
    {
@@ -3244,7 +3771,8 @@ namespace
       i("tip", b.tip); f("size", &b.size, 1); f("hardness", &b.hardness, 1); f("opacity", &b.opacity, 1);
       f("flow", &b.flow, 1); f("spacing", &b.spacing, 1); f("jitter", &b.jitter, 1); f("angle", &b.angle, 1);
       f("roundness", &b.roundness, 1); f("smoothing", &b.smoothing, 1); i("stabiliser", b.stabiliser);
-      bo("pencil", b.pencil); bo("pressureSize", b.pressureSize); bo("pressureOpacity", b.pressureOpacity);
+      bo("pencil", b.pencil); bo("autoErase", b.autoErase); bo("pressureSize", b.pressureSize); bo("pressureOpacity", b.pressureOpacity);
+      f("sizeCurveMid", &b.sizeCurveMid, 1); f("opacityCurveMid", &b.opacityCurveMid, 1); i("fadeSize", b.fadeSize); i("fadeOpacity", b.fadeOpacity);
       i("mode", b.mode); bo("lockAlpha", b.lockAlpha); bo("follow", b.follow); f("taperIn", &b.taperIn, 1);
       f("taperOut", &b.taperOut, 1); f("sizeJitter", &b.sizeJitter, 1); f("opacityJitter", &b.opacityJitter, 1);
       f("hueJitter", &b.hueJitter, 1); f("satJitter", &b.satJitter, 1); f("valJitter", &b.valJitter, 1);
@@ -3257,13 +3785,18 @@ namespace
       // Retouch and dab settings (the wiring audit found them unsaved: a preset lost them on reload).
       f("sourceRotate", &b.sourceRotate, 1); f("sourceScale", &b.sourceScale, 1); bo("sourceFlipX", b.sourceFlipX);
       bo("sourceFlipY", b.sourceFlipY); i("sourceBlend", b.sourceBlend); bo("protectHue", b.protectHue);
-      i("sharpMode", b.sharpMode); i("spongeMode", b.spongeMode); f("keyTolerance", &b.keyTolerance, 1);
-      bo("wetEdges", b.wetEdges); bo("autoClean", b.autoClean); f("accumulation", &b.accumulation, 1);
+      i("sharpMode", b.sharpMode); i("smudgeMode", b.smudgeMode); i("spongeMode", b.spongeMode); f("keyTolerance", &b.keyTolerance, 1); bo("protectFg", b.protectFg); bo("bgContiguous", b.bgContiguous);
+      bo("wetEdges", b.wetEdges); bo("autoClean", b.autoClean); bo("autoLoad", b.autoLoad); f("accumulation", &b.accumulation, 1);
       f("accumJitter", &b.accumJitter, 1); f("hardJitter", &b.hardJitter, 1); f("angleJitter", &b.angleJitter, 1);
       f("roundJitter", &b.roundJitter, 1); f("scatterY", &b.scatterY, 1);
       bo("oneEuro", b.oneEuro); bo("catchUp", b.catchUp); f("pressureCurve", &b.pressureCurve, 1);
       bo("tiltSize", b.tiltSize); bo("tiltAngle", b.tiltAngle); bo("tiltRound", b.tiltRound);
-      f("airbrushRate", &b.airbrushRate, 1);
+      bo("projection", b.projection); bo("pose", b.pose); bo("posePressureOn", b.posePressureOn); bo("poseTiltXOn", b.poseTiltXOn);
+      bo("poseTiltYOn", b.poseTiltYOn); bo("poseRotOn", b.poseRotOn); f("posePressure", &b.posePressure, 1); f("poseTiltX", &b.poseTiltX, 1);
+      f("poseTiltY", &b.poseTiltY, 1); f("poseRot", &b.poseRot, 1);
+      f("airbrushRate", &b.airbrushRate, 1); f("patternScale", &b.patternScale, 1); bo("patternAligned", b.patternAligned);
+      bo("impressionist", b.impressionist); bo("protectTexture", b.protectTexture);
+      bo("wrap", b.wrap); f("wetJitter", &b.wetJitter, 1); f("refillJitter", &b.refillJitter, 1); bo("spacingOff", b.spacingOff);
    }
    std::string BrushText()
    {
@@ -3326,6 +3859,379 @@ namespace
       std::ofstream(AppPaths::FsPath(BrushFile())) << now;
    }
 
+   // Saved brush presets (Photoshop's New Brush Preset): the user's own, kept between runs in the support folder as
+   // "preset <b|e> <name>" lines, each followed by its "<field> <values>" lines (the same fields as the tool settings).
+   // What a saved preset brings back when picked (Photoshop's New Brush Preset boxes): Capture Brush Size, Include
+   // Tool Settings (mode, opacity, flow, pressure buttons) and Include Color. Without the first two the tool keeps its own.
+   struct UserPreset { std::string name; BrushEngine::Brush brush; bool erase = false; bool capSize = true, capTool = true, capColour = false; };
+   std::vector<UserPreset> sUserPresets;
+   bool sSaveCapSize = true, sSaveCapTool = true, sSaveCapColour = false;   // the boxes for the next Save
+   int sUserPick = -1, sUserPickErase = -1;   // the saved preset the brush / eraser came from
+   bool sUserLoaded = false;
+   std::string UserPresetFile() { return AppPaths::AppSupportDir() + "/2dview-brush-presets.txt"; }
+   std::string UserPresetText()
+   {
+      std::ostringstream o;
+      for (UserPreset& u : sUserPresets)
+      {
+         o << "preset " << (u.erase ? 'e' : 'b') << " " << u.name << "\n";
+         o << "captures " << (int)u.capSize << " " << (int)u.capTool << " " << (int)u.capColour << "\n";
+         if (u.capColour)
+            o << "colour " << u.brush.color[0] << " " << u.brush.color[1] << " " << u.brush.color[2] << "\n";   // the captured foreground
+         std::vector<uint8_t> mask;
+         int side = 0;
+         if (u.brush.sampledTip > 0 && BrushEngine::SampledTipPixels(u.brush.sampledTip, mask, side))
+            o << "tip " << side << " " << Base64::Encode(mask.data(), mask.size()) << "\n";   // Define Brush Preset's picture
+         BrushFields(u.brush, [&](const char* n, float* v, int c)
+         {
+            o << n;
+            for (int k = 0; k < c; k++)
+               o << " " << v[k];
+            o << "\n";
+         });
+      }
+      return o.str();
+   }
+   void ParseUserPresets(const std::string& text)
+   {
+      sUserPresets.clear();
+      std::istringstream in(text);
+      std::string line;
+      while (std::getline(in, line))
+      {
+         std::istringstream ls(line);
+         std::string field;
+         if (!(ls >> field))
+            continue;
+         if (field == "preset")
+         {
+            char who = 0;
+            ls >> who;
+            std::string name;
+            std::getline(ls >> std::ws, name);
+            if (name.empty())
+               continue;
+            UserPreset u;
+            u.name = name;
+            u.erase = who == 'e';
+            u.brush = u.erase ? sEraser : sBrush;
+            u.brush.sampledTip = 0;
+            sUserPresets.push_back(u);
+            continue;
+         }
+         if (sUserPresets.empty())
+            continue;
+         // "tip <side> <base64>" is Define Brush Preset's picture; "tip <n>" (one number) is the brush's tip shape,
+         // read with the other fields below. Both lines share the name, so only the two-token form is the picture.
+         std::string rest;
+         std::getline(ls, rest);
+         std::istringstream ps(rest);
+         int side = 0;
+         std::string b64;
+         if (field == "tip" && ps >> side >> b64)
+         {
+            std::vector<uint8_t> mask;
+            if (side > 0 && Base64::Decode(b64, mask) && mask.size() == (size_t)side * side)
+            {
+               // Back to a picture AddSampledTip reads: black, the mask as alpha.
+               std::vector<uint8_t> rgba((size_t)side * side * 4, 0);
+               for (size_t i = 0; i < mask.size(); i++)
+                  rgba[i * 4 + 3] = mask[i];
+               sUserPresets.back().brush.sampledTip = BrushEngine::AddSampledTip(rgba, side, side);
+            }
+            continue;
+         }
+         std::vector<float> vals;
+         std::istringstream vs(rest);
+         for (float v; vs >> v;)
+            vals.push_back(v);
+         if (field == "captures" && vals.size() >= (size_t)params::view2d::capture_fields)
+         {
+            UserPreset& u = sUserPresets.back();
+            u.capSize = vals[0] > tok::view2d_v_limit;
+            u.capTool = vals[1] > tok::view2d_v_limit;
+            u.capColour = vals[2] > tok::view2d_v_limit;
+            continue;
+         }
+         if (field == "colour" && vals.size() >= (size_t)params::view2d::colour_fields)
+         {
+            std::copy(vals.begin(), vals.begin() + params::view2d::colour_fields, sUserPresets.back().brush.color);
+            continue;
+         }
+         BrushFields(sUserPresets.back().brush, [&](const char* n, float* v, int c)
+         {
+            if (field == n && (int)vals.size() >= c)
+               std::copy(vals.begin(), vals.begin() + c, v);
+         });
+      }
+      for (UserPreset& u : sUserPresets)
+         if (u.erase)
+            u.brush.mode = BrushEngine::kErase;
+   }
+   void LoadUserPresets()
+   {
+      if (sUserLoaded)
+         return;
+      sUserLoaded = true;
+      if (std::getenv("INFINITE_VIEW2DTEST") != nullptr)
+         return;   // the self-test keeps the user's presets untouched
+      std::ifstream in(AppPaths::FsPath(UserPresetFile()));
+      std::ostringstream all;
+      all << in.rdbuf();
+      ParseUserPresets(all.str());
+   }
+   void SaveUserPresets()
+   {
+      if (std::getenv("INFINITE_VIEW2DTEST") != nullptr)
+         return;
+      std::error_code ec;
+      std::filesystem::create_directories(AppPaths::AppSupportDir(), ec);
+      std::ofstream(AppPaths::FsPath(UserPresetFile())) << UserPresetText();
+   }
+   // Save appends at the end; Update overwrites the picked one in place; Delete removes it.
+   int SaveUserPreset(const BrushEngine::Brush& b, bool erase)
+   {
+      LoadUserPresets();
+      int n = 1;
+      for (const UserPreset& u : sUserPresets)
+         n += u.erase == erase ? 1 : 0;
+      UserPreset u { std::string(erase ? "Eraser " : "Brush ") + std::to_string(n), b, erase };
+      u.capSize = sSaveCapSize;
+      u.capTool = sSaveCapTool;
+      u.capColour = sSaveCapColour;
+      if (u.capColour)
+         std::copy(sFg, sFg + 3, u.brush.color);
+      sUserPresets.push_back(u);
+      SaveUserPresets();
+      return (int)sUserPresets.size() - 1;
+   }
+   // Rename a saved preset (PhotoCraft brush.presets.rename): no name another preset has, built-in or saved, ignoring case;
+   // a case-only rename of itself is fine. False leaves it as it was.
+   bool RenameUserPreset(int i, std::string name)
+   {
+      LoadUserPresets();
+      const auto ws = [](char c) { return c == ' ' || c == '\t'; };
+      while (!name.empty() && ws(name.back()))
+         name.pop_back();
+      while (!name.empty() && ws(name.front()))
+         name.erase(name.begin());
+      if (i < 0 || i >= (int)sUserPresets.size() || name.empty())
+         return false;
+      const auto same = [&](const std::string& a) {
+         return a.size() == name.size() && std::equal(a.begin(), a.end(), name.begin(), [](char x, char y) {
+            return std::tolower((unsigned char)x) == std::tolower((unsigned char)y); });
+      };
+      for (const BrushEngine::Preset& bp : BrushEngine::Presets())
+         if (same(bp.name))
+            return false;
+      for (int j = 0; j < (int)sUserPresets.size(); j++)
+         if (j != i && same(sUserPresets[(size_t)j].name))
+            return false;
+      sUserPresets[(size_t)i].name = name;
+      SaveUserPresets();
+      return true;
+   }
+   // Rename Preset: a built-in preset renamed becomes a saved one under the new name (PhotoCraft: it is the user's then).
+   struct PresetRenameAsk { bool open = false; int user = -1; BrushEngine::Brush brush; bool erase = false; std::string name; };
+   PresetRenameAsk sPresetRename;
+   int RenamePreset(int user, const BrushEngine::Brush& b, bool erase, const std::string& name)
+   {
+      const bool copy = user < 0;
+      if (copy)
+         user = SaveUserPreset(b, erase);
+      if (RenameUserPreset(user, name))
+         return user;
+      if (copy)
+      {
+         sUserPresets.erase(sUserPresets.begin() + user);
+         SaveUserPresets();
+      }
+      return -1;
+   }
+   void PresetRenameDialog()
+   {
+      if (sPresetRename.open)
+      {
+         ImGui::OpenPopup("##v2dpresetrename");
+         sPresetRename.open = false;
+      }
+      if (!MenuParts::BeginPopup("##v2dpresetrename"))
+         return;
+      static char sBuf[sizeof sRenameBuf] = {};
+      static bool sTaken = false;
+      if (ImGui::IsWindowAppearing())
+      {
+         std::snprintf(sBuf, sizeof sBuf, "%s", sPresetRename.name.c_str());
+         sTaken = false;
+         UiInteract::FocusHere();
+      }
+      ImGui::TextUnformatted(T("Rename Preset"));
+      const bool enter = FieldWell::InputText("##v2dpresetname", sBuf, sizeof sBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+      if (sTaken)
+         ImGui::TextDisabled("%s", T("Another preset has that name"));
+      const bool ok = ActionButton::Draw(T("OK"), ImVec2(0.0f, 0.0f), ActionButton::Kind::Plain);
+      if (ok || enter)
+      {
+         const int got = RenamePreset(sPresetRename.user, sPresetRename.brush, sPresetRename.erase, sBuf);
+         sTaken = got < 0;
+         if (got >= 0)
+         {
+            (sPresetRename.erase ? sUserPickErase : sUserPick) = got;
+            ImGui::CloseCurrentPopup();
+         }
+      }
+      MenuParts::EndPopup();
+   }
+   // A saved preset onto the tool: what it did not capture stays the tool's own; a captured colour becomes the foreground.
+   void PickUserPreset(int i, BrushEngine::Brush& b)
+   {
+      const UserPreset& u = sUserPresets[(size_t)i];
+      const BrushEngine::Brush was = b;
+      b = BrushEngine::WithProtectedTexture(u.brush, b);
+      if (!u.capSize)
+         b.size = was.size;
+      if (!u.capTool)
+      {
+         b.mode = was.mode;
+         b.opacity = was.opacity;
+         b.flow = was.flow;
+         b.pressureSize = was.pressureSize;
+         b.pressureOpacity = was.pressureOpacity;
+      }
+      if (u.capColour)
+         std::copy(u.brush.color, u.brush.color + 3, sFg);
+   }
+   // Previous / next brush (Photoshop's , and .): walks the tool's presets, built-in then saved, and wraps.
+   void StepPreset(int dir)
+   {
+      if (sTool != kBrush && sTool != kEraser)
+         return;
+      LoadUserPresets();
+      const bool erase = sTool == kEraser;
+      const auto& presets = BrushEngine::Presets();
+      std::vector<int> walk;   // >= 0 built-in index, < 0 saved index as -(i + 1)
+      for (int i = 0; i < (int)presets.size(); i++)
+         if ((presets[i].brush.mode == BrushEngine::kErase) == erase)
+            walk.push_back(i);
+      for (int i = 0; i < (int)sUserPresets.size(); i++)
+         if (sUserPresets[i].erase == erase)
+            walk.push_back(-(i + 1));
+      if (walk.empty())
+         return;
+      int& preset = erase ? sEraserPreset : sBrushPreset;
+      int& user = erase ? sUserPickErase : sUserPick;
+      const int now = user >= 0 ? -(user + 1) : preset;
+      auto at = std::find(walk.begin(), walk.end(), now);
+      const int k = at == walk.end() ? 0 : (int)(at - walk.begin());
+      const int next = walk[(size_t)((k + dir + (int)walk.size()) % (int)walk.size())];
+      BrushEngine::Brush& b = erase ? sEraser : sBrush;
+      const float keepSize = b.size;
+      if (next >= 0)
+      {
+         preset = next;
+         user = -1;
+         b = BrushEngine::WithProtectedTexture(presets[(size_t)next].brush, b);
+         b.size = keepSize;   // Photoshop keeps the size when stepping brushes
+      }
+      else
+      {
+         user = -next - 1;
+         preset = -1;
+         PickUserPreset(user, b);
+      }
+      if (erase)
+         b.mode = BrushEngine::kErase;
+   }
+
+   // Patterns (Photoshop's Pattern presets): the built-in tiles, then those made with Define Pattern this session.
+   struct PatternTile { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba; uint64_t key = 0; };
+   std::vector<PatternTile> sPatterns;
+   int sPatternPick = 0;
+   uint64_t sPatternKeys = 0;
+   std::vector<PatternTile>& Patterns()
+   {
+      if (sPatterns.empty())
+         for (int i = 0; i < (int)Scene2DNode::PatternNames().size(); i++)
+         {
+            PatternTile t;
+            t.name = Scene2DNode::PatternNames()[(size_t)i];
+            Scene2DNode::BuiltinPattern(i, t.rgba, t.w, t.h);
+            t.key = ++sPatternKeys;
+            sPatterns.push_back(std::move(t));
+         }
+      return sPatterns;
+   }
+   // Define Pattern: the picture inside the selection's bounds (the whole canvas with none) becomes a pattern.
+   bool DefinePattern(Scene2DNode* doc)
+   {
+      const int W = doc->Doc().w, H = doc->Doc().h;
+      int x0 = 0, y0 = 0, x1 = W, y1 = H;
+      float lo[2], hi[2];
+      if (doc->HasSelection() && doc->SelectionBounds(lo, hi))
+      {
+         x0 = std::max(0, (int)std::floor(lo[0]));
+         y0 = std::max(0, (int)std::floor(lo[1]));
+         x1 = std::min(W, (int)std::ceil(hi[0]));
+         y1 = std::min(H, (int)std::ceil(hi[1]));
+      }
+      if (x1 <= x0 || y1 <= y0)
+         return false;
+      static int frame = 1 << 26;
+      PatternTile t;
+      float k = 1.0f;
+      if (!doc->AgentLook(0, x0, y0, x1, y1, Scene2DNode::kAgentLookMax, ++frame, t.rgba, t.w, t.h, k))
+         return false;
+      Patterns();
+      t.name = std::string(T("Pattern")) + " " + std::to_string(sPatterns.size() + 1);
+      t.key = ++sPatternKeys;
+      sPatterns.push_back(std::move(t));
+      sPatternPick = (int)sPatterns.size() - 1;
+      return true;
+   }
+   // Edit > Define Brush Preset: the selection (or the whole picture) becomes a brush tip, saved as a preset and picked.
+   // Dark, opaque pixels paint most, as Photoshop's; the brush takes the sample's size and 25% spacing.
+   bool DefineBrushPreset(Scene2DNode* doc)
+   {
+      const int W = doc->Doc().w, H = doc->Doc().h;
+      int x0 = 0, y0 = 0, x1 = W, y1 = H;
+      float lo[2], hi[2];
+      if (doc->HasSelection() && doc->SelectionBounds(lo, hi))
+      {
+         x0 = std::max(0, (int)std::floor(lo[0]));
+         y0 = std::max(0, (int)std::floor(lo[1]));
+         x1 = std::min(W, (int)std::ceil(hi[0]));
+         y1 = std::min(H, (int)std::ceil(hi[1]));
+      }
+      if (x1 <= x0 || y1 <= y0)
+         return false;
+      static int frame = (1 << 26) + (1 << 24);
+      std::vector<uint8_t> img;
+      int w = 0, h = 0;
+      float k = 1.0f;
+      if (!doc->AgentLook(0, x0, y0, x1, y1, params::view2d::kTipSampleMax, ++frame, img, w, h, k))
+         return false;
+      const int tip = BrushEngine::AddSampledTip(img, w, h);
+      if (tip <= 0)
+         return false;
+      BrushEngine::Brush b = sBrush;
+      b.sampledTip = tip;
+      b.size = std::clamp((float)std::max(x1 - x0, y1 - y0), 1.0f, params::view2d::kTipSizeMax);
+      b.spacing = params::view2d::kTipSpacing;
+      b.angle = 0.0f;
+      b.roundness = 1.0f;
+      b.mode = BrushEngine::kNormal;
+      sBrush = b;
+      sUserPick = SaveUserPreset(b, false);
+      return true;
+   }
+   void UsePattern(Scene2DNode* doc)
+   {
+      std::vector<PatternTile>& pats = Patterns();
+      sPatternPick = std::clamp(sPatternPick, 0, (int)pats.size() - 1);
+      const PatternTile& t = pats[(size_t)sPatternPick];
+      doc->SetPattern(t.rgba, t.w, t.h, t.key);
+   }
+
    void InitBrushes()
    {
       if (sBrushInit)
@@ -3362,6 +4268,44 @@ namespace
    }();
    ImVec2 sCloneSrc(0, 0), sCloneOffset(0, 0), sCloneAnchor(0, 0);
    bool sHaveCloneSrc = false, sCloneOffsetSet = false;
+   // The document and layer the source was Alt-clicked on: painting in another document clones from them.
+   uint64_t sCloneDocUid = 0;
+   int sCloneLayer = 0;
+
+   const char* ShapeDrawName(int shapeKind, bool tool);   // defined with the history names below
+   // stb_image is built with STBI_NO_STDIO: read the file, then decode from memory (RGBA; free with stbi_image_free).
+   unsigned char* LoadPngFile(const std::string& path, int* w, int* h, int* c)
+   {
+      std::ifstream in(AppPaths::FsPath(path), std::ios::binary);
+      const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      return bytes.empty() ? nullptr : stbi_load_from_memory((const unsigned char*)bytes.data(), (int)bytes.size(), w, h, c, 4);
+   }
+   // Hands the paint engine the source document's pixels when the source lies in another document; false when that
+   // document or its layer is gone (the stroke is refused).
+   bool CloneExternal(Scene2DNode* doc, bool sampleAll)
+   {
+      doc->SetCloneExternal({}, 0, 0);
+      if (sCloneDocUid == 0 || sCloneDocUid == sDocUid)
+         return true;
+      GraphNode* g = FindNodeByUid(sCloneDocUid);
+      Scene2DNode* src = g != nullptr ? dynamic_cast<Scene2DNode*>(g->node.get()) : nullptr;
+      if (src == nullptr)
+         return false;
+      std::vector<int> set;
+      if (sampleAll)
+      {
+         for (const Layer& l : src->Layers())
+            if (l.parent == 0)
+               set.push_back(l.id);
+      }
+      else if (src->FindLayer(sCloneLayer) != nullptr)
+         set.push_back(sCloneLayer);
+      std::vector<uint8_t> px;
+      if (set.empty() || !src->RenderSet(set, 0, px))
+         return false;
+      doc->SetCloneExternal(px, src->Doc().w, src->Doc().h);
+      return true;
+   }
    // Paint mixer: the brush with wet paint; selection brush: paints the selection.
    BrushEngine::Brush sMixer = []()
    {
@@ -3386,7 +4330,9 @@ namespace
    // Mesh warp: the layer, its pixels when the warp began, and the grid as moved.
    int sMeshId = 0, sMeshPoint = -1;
    std::vector<std::string> sMeshFrom, sMeshStored;
-   float sMeshPts[32] = {}, sMeshPts0[32] = {};
+   std::vector<std::string> sMeshMaskFrom, sMeshMaskStored;   // its pixel mask's tiles, kept the same way
+   Scene2DNode::WarpGrid sMeshG, sMeshG0;   // the grid as pulled, and where its points sat when the warp began
+   int sMeshSplit = -1;            // a Split / Remove Split armed for the next click (Scene2DNode::WarpSplit), -1 none
    ImVec2 sMeshGrab;               // the held point minus the mouse at the press: the point moves by the drag, not to it
 
    BrushEngine::Brush& ToolBrush()
@@ -3404,6 +4350,7 @@ namespace
          case kSponge: sRetouch.mode = BrushEngine::kSpongeMode; break;
          case kMedian: sRetouch.mode = BrushEngine::kMedian; break;
          case kUndoBrush: sRetouch.mode = BrushEngine::kUndo; break;
+         case kPatternStamp: sRetouch.mode = BrushEngine::kPatternStamp; break;
          case kColourReplace: sRetouch.mode = BrushEngine::kColourReplace; break;
          case kBgErase: sRetouch.mode = BrushEngine::kBgErase; break;
          case kRedEye: sRetouch.mode = BrushEngine::kRedEye; break;
@@ -3440,6 +4387,33 @@ namespace
    // What a paint tool paints on: 2 the quick mask, 1 the active layer's pixel
    // mask, 0 a paint layer (one is made above the active layer when it is not).
    // Returns the layer id, 0 when nothing can be painted.
+   // Applies the waiting Remove strokes as one job and one undo step named "Remove Tool"; when nothing changes (an
+   // empty layer, a hole the selection hides) there is no step. The active layer stays active, so each new
+   // "Remove Tool Edits" layer lands right above it.
+   void RunRemove(Scene2DNode* doc)
+   {
+      std::vector<Scene2DNode::RemoveStroke> strokes;
+      strokes.swap(sRemoveQueue);
+      Layer* a = Active(doc);
+      if (strokes.empty() || a == nullptr || a->kind != Kind::Paint)
+         return;
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Remove Tool");
+      if (doc->Remove(a->id, strokes, sAllLayers, sRemoveNewLayer, sRemoveAi) == 0)
+      {
+         RollbackUndoTo(undo0);
+         return;
+      }
+      Touch();
+   }
+
+   // A mask (pixel or filter) is what the brush and the edit commands act on.
+   bool MaskEditing() { return sEditMask || sEditFxMask; }
+   bool MaskTargeted(const Layer* a)
+   {
+      return a != nullptr && ((sEditMask && a->HasPixelMask()) || (sEditFxMask && a->HasFilterMask()));
+   }
+
    int PaintTarget(Scene2DNode* doc, int& target, bool make)
    {
       if (doc->quickMask)
@@ -3451,6 +4425,11 @@ namespace
       if (sEditMask && a != nullptr && a->HasPixelMask())
       {
          target = 1;
+         return a->id;
+      }
+      if (sEditFxMask && a != nullptr && a->HasFilterMask())
+      {
+         target = 3;
          return a->id;
       }
       target = 0;
@@ -3486,9 +4465,9 @@ namespace
       if (doc->quickMask)
          return false;
       const Layer* a = Active(doc);
-      if (a == nullptr || (a->kind != Kind::Paint && !(sEditMask && a->HasPixelMask())))
+      if (a == nullptr || (a->kind != Kind::Paint && !MaskTargeted(a)))
          return false;
-      return !doc->Shown(*a) || (!sEditMask && (LockOf(doc, *a) & (Scene2DNode::kLockPixels | Scene2DNode::kLockAll)) != 0);
+      return !doc->Shown(*a) || (!MaskEditing() && (LockOf(doc, *a) & (Scene2DNode::kLockPixels | Scene2DNode::kLockAll)) != 0);
    }
 
    int sRasterAsk = 0;             // the text or vector layer a pixel tool was tried on
@@ -3509,6 +4488,53 @@ namespace
          under = c;
       }
       return 0;
+   }
+
+   // Apply to Layer Below (Photoshop's Image > Adjustments on pixels): the adjustment layer's settings baked into the
+   // paint layer under it, inside the selection when there is one, and the adjustment layer removed; one undo step.
+   bool ApplyAdjustmentBelow(Scene2DNode* doc, int adjId)
+   {
+      const Layer* a = doc != nullptr ? doc->FindLayer(adjId) : nullptr;
+      const int under = LayerUnder(doc, adjId);
+      const Layer* u = doc != nullptr ? doc->FindLayer(under) : nullptr;
+      if (a == nullptr || a->kind != Kind::Adjust || u == nullptr || u->kind != Kind::Paint)
+         return false;
+      const Layer settings = *a;
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Apply adjustment");
+      std::string err;
+      if (!doc->ApplyAdjustment(under, settings, &err))
+      {
+         RollbackUndoTo(undo0);
+         return false;
+      }
+      doc->RemoveLayer(adjId);
+      doc->Commit();
+      sSel.assign(1, under);
+      Touch();
+      return true;
+   }
+
+   // Image > Adjustments > Match Color: the paint layer's colours moved to another document's picture (null = its own
+   // statistics, which with no options is a no-op); one undo step, rolled back when the match is refused.
+   bool MatchColorFrom(Scene2DNode* doc, int layerId, Scene2DNode* src, float fade = 0.0f, bool neutralize = false)
+   {
+      if (doc == nullptr)
+         return false;
+      std::vector<uint8_t> px;
+      int w = 0, h = 0;
+      if (src != nullptr && (!src->ReadOutput(px, w, h) || px.empty()))
+         return false;
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Match Color");
+      std::string err;
+      if (!doc->MatchColor(layerId, src != nullptr ? px.data() : nullptr, (size_t)w * h, 100.0f, 100.0f, fade, neutralize, &err))
+      {
+         RollbackUndoTo(undo0);
+         return false;
+      }
+      Touch();
+      return true;
    }
 
    void RasterizeLayer(Scene2DNode* doc, int id)
@@ -3622,6 +4648,7 @@ namespace
       ImGui::SetCursorScreenPos(keep);
    }
 
+   bool FillFromHistory(Scene2DNode* doc, float opacity);
    // Shift+F5: what to fill with and how strongly; one click on a row fills (the selection, else the layer).
    void DrawFillDialog(Scene2DNode* doc)
    {
@@ -3644,6 +4671,236 @@ namespace
             sFillWith = i;
             ClearOrFill(doc, i + 1, sFillOpacity);
          }
+      const Layer* fa = Active(doc);
+      if (MenuParts::Item(T("History"), nullptr, false, fa != nullptr && fa->kind == Kind::Paint))
+         FillFromHistory(doc, sFillOpacity);
+      MenuParts::EndPopup();
+   }
+
+   // Fill > History: the active paint layer, inside the selection, goes back to the History source.
+   bool FillFromHistory(Scene2DNode* doc, float opacity)
+   {
+      const Layer* a = Active(doc);
+      if (a == nullptr || a->kind != Kind::Paint || doc->quickMask || PaintRefused(doc))
+         return false;
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Fill from History");
+      const bool ok = doc->FillFromHistory(a->id, opacity);
+      if (!ok)
+         RollbackUndoTo(undo0);
+      Touch();
+      return ok;
+   }
+
+   uint64_t UidOf(const Scene2DNode* doc)
+   {
+      for (const GraphNode& gn : gNodes)
+         if (gn.node.get() == doc)
+            return gn.uid;
+      return 0;
+   }
+
+   // History Options > Make Layer Visibility Changes Undoable off: a layer's eye changes the document but is no
+   // step, and stepping through History keeps it. Each such eye is kept here (document uid -> layer -> shown) and laid
+   // back over whatever state Undo or Redo brings back; a snapshot gone to takes its own eyes.
+   std::map<uint64_t, std::map<int, bool>> sUnrecordedVis;
+
+   // The eye of one layer, as a step or not as History Options say. label: the step's name when it is one.
+   void SetLayerVisible(Scene2DNode* doc, Layer* l, bool on, const char* label)
+   {
+      if (l == nullptr || l->visible == on)
+         return;
+      const uint64_t uid = UidOf(doc);
+      if (gHistoryOptions.visibilityUndoable)
+      {
+         if (label != nullptr)
+            PushUndoCheckpoint(label);
+         sUnrecordedVis[uid].erase(l->id);
+      }
+      else
+      {
+         sUnrecordedVis[uid][l->id] = on;
+         gPatchDirty = true;   // the document changed, History did not
+      }
+      l->visible = on;
+      doc->Commit();
+   }
+
+   // The name a document's first snapshot takes: its patch file, as Photoshop names it after the file.
+   std::string DocName()
+   {
+      return gPatchPath.empty() ? std::string(T("Untitled")) : std::filesystem::path(gPatchPath).stem().string();
+   }
+
+   // History Options > Automatically Create First Snapshot: once, when the document is first shown.
+   void EnsureFirstSnapshot(Scene2DNode* doc)
+   {
+      if (doc == nullptr || doc->FirstSnapshotDone())
+         return;
+      doc->MarkFirstSnapshotDone();
+      if (gHistoryOptions.firstSnapshot)
+         doc->SetHistorySource(doc->AddSnapshot(DocName()));   // the History Brush starts from the opened document
+   }
+
+   // Go To a snapshot: one undoable step, none when the document already is the snapshot.
+   bool GoToSnapshot(Scene2DNode* doc, int i)
+   {
+      if (i < 0 || i >= (int)doc->Snapshots().size())
+         return false;
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Go to snapshot");
+      const std::string was = doc->DocText();
+      const bool ok = doc->RestoreSnapshot(i);
+      if (!ok || doc->DocText() == was)
+         RollbackUndoTo(undo0);
+      else
+         sUnrecordedVis.erase(UidOf(doc));   // the snapshot's own eyes now; Undo brings the hidden ones back
+      Touch();
+      return ok;
+   }
+
+   // New Snapshot: asks for a name first when History Options say so (or Alt is held, as in Photoshop).
+   std::string sSnapName;
+   bool sSnapNameOpen = false, sSnapReplace = false;
+
+   // New Snapshot: straight away, or through the name dialog. True when it was added at once.
+   bool BeginNewSnapshot(Scene2DNode* doc, bool alt)
+   {
+      if (gHistoryOptions.newSnapshotDialog != alt)   // Alt flips it, as Photoshop's Alt-click on the button does
+      {
+         sSnapName = std::string(T("Snapshot")) + " " + std::to_string(doc->Snapshots().size() + 1);
+         sSnapNameOpen = true;
+         return false;
+      }
+      doc->AddSnapshot("");
+      return true;
+   }
+
+   // History snapshots (Photoshop's History panel top): the document at a moment, for this session.
+   void SnapshotsMenu(Scene2DNode* doc)
+   {
+      if (!MenuParts::SubMenu(T("Snapshots")))
+         return;
+      if (MenuParts::Item(T("New Snapshot")))
+         BeginNewSnapshot(doc, ImGui::GetIO().KeyAlt);
+      static int sSnapFrame = 1 << 30;
+      if (MenuParts::Item(T("New Snapshot of Merged Layers")))
+         doc->AddSnapshotFrom("", Scene2DNode::SnapFrom::Merged, 0, ++sSnapFrame);
+      const Layer* sa = Active(doc);
+      if (MenuParts::Item(T("New Snapshot of Current Layer"), nullptr, false, sa != nullptr))
+         doc->AddSnapshotFrom("", Scene2DNode::SnapFrom::Layer, sa->id, ++sSnapFrame);
+      const auto& snaps = doc->Snapshots();
+      if (!snaps.empty())
+         MenuParts::Separator();
+      int go = -1, src = -2, del = -1;
+      for (int i = 0; i < (int)snaps.size(); i++)
+      {
+         ImGui::PushID(i);
+         if (MenuParts::SubMenu(snaps[(size_t)i].name.c_str()))
+         {
+            if (MenuParts::Item(T("Go To")))
+               go = i;
+            if (MenuParts::Item(T("History Source"), nullptr, doc->HistorySource() == i))
+               src = doc->HistorySource() == i ? -1 : i;
+            if (MenuParts::Item(T("Delete")))
+               del = i;
+            ImGui::EndMenu();
+         }
+         ImGui::PopID();
+      }
+      ImGui::EndMenu();
+      if (go >= 0)
+         GoToSnapshot(doc, go);
+      if (src >= -1)
+         doc->SetHistorySource(src);
+      if (del >= 0)
+         doc->DeleteSnapshot(del);
+   }
+
+   // The New Snapshot dialog: a name, and Replace for a snapshot already of that name.
+   // Layer > New > Group from Layers: Photoshop's dialog (name, colour, mode, opacity), one step; the group starts closed.
+   bool sGroupAsk = false;
+   Scene2DNode::GroupOptions sGroupOpts;
+   // A layer style dropped on a layer row: one history step when it moves or copies, none when it is refused.
+   bool TransferFx(Scene2DNode* doc, int from, int to, int effect, bool copy)
+   {
+      if (!doc->CanTransferEffects(from, to, effect, copy))
+         return false;
+      PushUndoCheckpoint(copy ? "Copy layer style" : "Move layer style");
+      doc->TransferEffects(from, to, effect, copy);
+      Touch();
+      return true;
+   }
+   int GroupFromLayers(Scene2DNode* doc, const Scene2DNode::GroupOptions& o)
+   {
+      if (sSel.empty() || !doc->CanGroup(sSel))
+         return 0;   // past the nesting cap: refused with no history step
+      PushUndoCheckpoint("Group from Layers");
+      const int g = doc->GroupLayersWith(sSel, o);
+      if (g != 0)
+         SelectOnly(g);
+      Touch();
+      return g;
+   }
+   void GroupOptionsDialog(Scene2DNode* doc)
+   {
+      if (sGroupAsk)
+      {
+         ImGui::OpenPopup("##v2dgroupopts");
+         sGroupAsk = false;
+      }
+      if (!MenuParts::BeginPopup("##v2dgroupopts"))
+         return;
+      static char sBuf[sizeof sRenameBuf] = {};
+      if (ImGui::IsWindowAppearing())
+      {
+         std::snprintf(sBuf, sizeof sBuf, "%s", sGroupOpts.name.c_str());
+         UiInteract::FocusHere();
+      }
+      ImGui::TextUnformatted(T("Group from Layers"));
+      const bool enter = FieldWell::InputText("##v2dgroupname", sBuf, sizeof sBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+      ComboRow(T("Color"), &sGroupOpts.label, { T("None"), T("Red"), T("Orange"), T("Yellow"), T("Green"), T("Blue"), T("Violet"), T("Grey") });
+      int mode = sGroupOpts.blend == Scene2DNode::kPassThrough ? 0 : 1;
+      if (ComboRow(T("Mode"), &mode, { T("Pass Through"), T("Normal") }))
+         sGroupOpts.blend = mode == 0 ? Scene2DNode::kPassThrough : 0;
+      float pct = sGroupOpts.opacity * tok::view2d_pct_ratio;
+      ImGui::SetNextItemWidth(tok::view2d_field_w);
+      if (FieldWell::Slider("##v2dgroupop", &pct, params::view2d::pct_lo, params::view2d::pct_hi, "%.0f%%"))
+         sGroupOpts.opacity = std::clamp(pct / tok::view2d_pct_ratio, 0.0f, 1.0f);
+      const bool ok = ActionButton::Draw(T("OK"), ImVec2(0.0f, 0.0f), ActionButton::Kind::Plain);
+      if ((ok || enter) && doc != nullptr)
+      {
+         sGroupOpts.name = sBuf;
+         GroupFromLayers(doc, sGroupOpts);
+         ImGui::CloseCurrentPopup();
+      }
+      MenuParts::EndPopup();
+   }
+
+   void SnapshotNameDialog(Scene2DNode* doc)
+   {
+      if (sSnapNameOpen)
+      {
+         ImGui::OpenPopup("##v2dsnapname");
+         sSnapNameOpen = false;
+      }
+      if (!MenuParts::BeginPopup("##v2dsnapname"))
+         return;
+      static char sBuf[sizeof sRenameBuf] = {};
+      if (ImGui::IsWindowAppearing())
+      {
+         std::snprintf(sBuf, sizeof sBuf, "%s", sSnapName.c_str());
+         UiInteract::FocusHere();
+      }
+      ImGui::TextUnformatted(T("New Snapshot"));
+      const bool enter = FieldWell::InputText("##v2dsnapnamefield", sBuf, sizeof sBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+      MenuParts::Check(T("Replace existing"), &sSnapReplace);
+      const bool ok = ActionButton::Draw(T("Save"), ImVec2(0.0f, 0.0f), ActionButton::Kind::Plain);
+      if ((ok || enter) && doc != nullptr)
+      {
+         doc->AddSnapshot(sBuf, sSnapReplace);
+         ImGui::CloseCurrentPopup();
+      }
       MenuParts::EndPopup();
    }
 
@@ -3652,6 +4909,27 @@ namespace
    {
       if (!MenuParts::SubMenu(T("Selection")))
          return;
+      if (MenuParts::Item(T("Reselect"), nullptr, false, !doc->HasSelection()))
+      {
+         SelStep("Reselect");
+         doc->Reselect();
+      }
+      if (MenuParts::Item(T("Edit in Quick Mask Mode"), "Q", doc->quickMask)) ToggleQuickMask(doc);
+      if (MenuParts::Item(T("Deselect Layers"), nullptr, false, !sSel.empty())) sSel.clear();
+      if (MenuParts::Item(T("Find Layers"), nullptr, sLayerFindOn))
+      {
+         sLayerFindOn = !sLayerFindOn;
+         sLayerFind[0] = 0;
+         sTab = 0;
+         sSideOpen = true;
+      }
+      if (MenuParts::Item(T("Isolate Layers"), nullptr, !sIsolated.empty(), !sSel.empty() || !sIsolated.empty()))
+      {
+         sIsolated = sIsolated.empty() ? sSel : std::vector<int>();
+         sTab = 0;
+         sSideOpen = true;
+      }
+      MenuParts::Separator();
       if (MenuParts::Item(T("Save Selection"), nullptr, false, doc->HasSelection()))
       {
          const std::vector<std::string> have = doc->SavedSelections();
@@ -3684,6 +4962,135 @@ namespace
             }
             ImGui::EndMenu();
          }
+      ImGui::EndMenu();
+   }
+
+   // Paths kept with the document (Photoshop's Paths panel): the Work Path from the selection or a vector layer,
+   // saved under a name, turned back into a selection, filled or stroked on a paint layer, or made a shape layer.
+   std::string FreePathName(Scene2DNode* doc)
+   {
+      for (int n = 1;; n++)
+      {
+         const std::string c = std::string(T("Path")) + " " + std::to_string(n);
+         if (doc->FindPath(c) == nullptr)
+            return c;
+      }
+   }
+
+   void PathsMenu(Scene2DNode* doc)
+   {
+      if (!MenuParts::SubMenu(T("Paths")))
+         return;
+      Layer* a = Active(doc);
+      if (MenuParts::Item(T("Make Work Path"), nullptr, false, doc->HasSelection()))
+      {
+         PushUndoCheckpoint("Make work path");
+         doc->MakeWorkPathFromSelection();
+         Touch();
+      }
+      if (MenuParts::Item(T("Work Path from Layer"), nullptr, false, a != nullptr && a->kind == Kind::Vector))
+      {
+         PushUndoCheckpoint("Make work path");
+         doc->MakeWorkPathFromLayer(a->id);
+         Touch();
+      }
+      if (MenuParts::Item(T("Type in Shape"), nullptr, false, a != nullptr && a->kind == Kind::Vector))
+      {
+         PushUndoCheckpoint("Type on path");
+         int err = 0;
+         const int tid = doc->AddTypeInShape(a->id, T("Type in a shape"), a->id, &err);
+         if (tid > 0)
+            SelectOnly(tid);
+         Touch();
+      }
+      if (MenuParts::Item(T("Work Path from Text"), nullptr, false, a != nullptr && a->kind == Kind::Text))
+      {
+         PushUndoCheckpoint("Make work path");
+         doc->MakeWorkPathFromText(a->id);
+         Touch();
+      }
+      std::vector<std::string> names;
+      for (const Scene2DNode::DocPath& p : doc->Paths())
+         names.push_back(p.name);
+      if (!names.empty())
+         MenuParts::Separator();
+      const bool paint = a != nullptr && a->kind == Kind::Paint;
+      for (const std::string& name : names)
+      {
+         const bool work = name == Scene2DNode::kWorkPath;
+         const bool clip = doc->ClippingPath() == name;
+         if (!MenuParts::SubMenu(name.c_str()))
+            continue;
+         static const char* kHow[4] = { "Make Selection", "Add to Selection", "Subtract from Selection", "Intersect with Selection" };
+         for (int op = 0; op < 4; op++)
+            if (MenuParts::Item(T(kHow[op])))
+            {
+               SelStep("Make selection");
+               doc->PathToSelection(name, op, 0.0f, true);
+            }
+         MenuParts::Separator();
+         if (MenuParts::Item(T("Fill Path"), nullptr, false, paint))
+         {
+            PushUndoCheckpoint("Fill path");
+            doc->FillPath(name, a->id, sFg, sFillOpacity, 0.0f);
+            Touch();
+         }
+         for (int sim = 0; sim < 2; sim++)
+            if (MenuParts::Item(T(sim ? "Stroke Path (Simulate Pressure)" : "Stroke Path"), nullptr, false, paint && !doc->Painting()))
+            {
+               BrushEngine::Brush b = ToolBrush();
+               std::copy(sFg, sFg + 3, b.color);
+               PushUndoCheckpoint("Stroke path");
+               doc->StrokePath(name, a->id, b, sim != 0);
+               Touch();
+            }
+         for (int inside = 0; inside < 2; inside++)
+            if (MenuParts::Item(T(inside ? "Type in Path" : "Type on Path")))
+            {
+               PushUndoCheckpoint("Type on path");
+               int err = 0;
+               const int tid = doc->AddTypeOnPath(name, T("Type on a path"), inside != 0, a != nullptr ? a->id : 0, &err);
+               if (tid > 0)
+                  SelectOnly(tid);
+               Touch();
+            }
+         if (a != nullptr && a->kind == Kind::Text &&
+             MenuParts::Item(T("Attach Text"), nullptr, false, doc->FindPath(name) != nullptr))
+         {
+            PushUndoCheckpoint("Type on path");
+            doc->AttachTextToPath(a->id, name, false);
+            Touch();
+         }
+         if (MenuParts::Item(T("Convert to Shape")))
+         {
+            const float col[4] = { sFg[0], sFg[1], sFg[2], 1.0f };
+            PushUndoCheckpoint("Convert path to shape");
+            const int vid = doc->PathToShapeLayer(name, a != nullptr ? a->id : 0, col);
+            if (vid > 0)
+               SelectOnly(vid);
+            Touch();
+         }
+         MenuParts::Separator();
+         if (work && MenuParts::Item(T("Save Path")))
+         {
+            PushUndoCheckpoint("Save path");
+            doc->RenamePath(name, FreePathName(doc));
+            Touch();
+         }
+         if (!work && MenuParts::Item(T("Clipping Path"), nullptr, clip))
+         {
+            PushUndoCheckpoint("Clipping path");
+            doc->SetClippingPath(clip ? std::string() : name);
+            Touch();
+         }
+         if (MenuParts::Item(T("Delete Path")))
+         {
+            PushUndoCheckpoint("Delete path");
+            doc->DeletePath(name);
+            Touch();
+         }
+         ImGui::EndMenu();
+      }
       ImGui::EndMenu();
    }
 
@@ -3740,7 +5147,16 @@ namespace
    // (Photoshop; PhotoCraft erase_locked). The Background Eraser still erases.
    BrushEngine::Brush EraseLocked(Scene2DNode* doc, int id, int target, BrushEngine::Brush b)
    {
+      // Every layer stroke passes here first: the History Brush's Art style applies to its strokes only.
+      Scene2DNode::ArtOptions art = sArt;
+      art.on = sArt.on && sTool == kUndoBrush;
+      doc->SetArtHistory(art);
       const Layer* l = doc->FindLayer(id);
+      if (target == 0 && sTool == kEraser && sEraseHistory && b.mode == BrushEngine::kErase && l != nullptr && l->kind == Kind::Paint)
+      {
+         b.mode = BrushEngine::kUndo;
+         return b;
+      }
       if (target == 0 && sTool == kEraser && b.mode == BrushEngine::kErase && l != nullptr &&
           (b.lockAlpha || (LockOf(doc, *l) & Scene2DNode::kLockAlpha) != 0))
       {
@@ -3760,6 +5176,109 @@ namespace
       return true;
    }
 
+   Scene2DNode::CamParams CamParamsNow(float dx, float dy)
+   {
+      Scene2DNode::CamParams p;
+      p.dx = dx;
+      p.dy = dy;
+      p.extend = sCamExtend;
+      p.structure = (int)std::lround(std::clamp(sCamStructure, params::view2d::cam_structure_lo, params::view2d::cam_structure_hi));
+      p.color = (int)std::lround(std::clamp(sCamColor, params::view2d::cam_color_lo, params::view2d::cam_color_hi));
+      p.sampleAll = sCamAll;
+      return p;
+   }
+
+   // A content-aware move (or the Patch tool's content-aware mend) on the layer or mask being painted, one undo step
+   // with the selection; refused with the reason as a notice and no step.
+   bool CamApply(Scene2DNode* doc, Scene2DNode::CamParams p)
+   {
+      int target = 0;
+      const int id = PaintTarget(doc, target, false);
+      std::string err = "Content-aware move works on a pixel layer or a mask";
+      if (id > 0 && target != 2)
+      {
+         p.target = target;
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint(p.patch ? "Patch selection" : p.extend ? "Content-Aware Extend" : "Content-Aware Move");
+         if (doc->ContentAwareMove(id, p, &err))
+         {
+            Touch();
+            return true;
+         }
+         RollbackUndoTo(undo0);
+      }
+      Notices::Post(Notices::Level::Warning, "view2d.camove", T("Can't move the selection"), T(err.c_str()));
+      return false;
+   }
+
+   void CamDropPreview()
+   {
+      if (sCam.tex != 0)
+         glDeleteTextures(1, &sCam.tex);
+      sCam = CamPending();
+   }
+
+   // The held drop let go: applied (ok) or dropped.
+   void CamEnd(bool ok)
+   {
+      Scene2DNode* doc = sCam.doc;
+      const Scene2DNode::CamParams p = sCam.p;
+      CamDropPreview();
+      if (ok && doc != nullptr)
+         CamApply(doc, p);
+   }
+
+   // The held drop's preview: a coarse solve as soon as the settings change, the exact one once they rest.
+   void CamPreviewTick(Scene2DNode* doc)
+   {
+      if (sCam.doc != doc)
+         return;
+      const Scene2DNode::CamParams& p = sCam.p;
+      const Scene2DNode::CamParams& o = sCam.shown;
+      const double now = ImGui::GetTime();
+      const bool changed = !sCam.haveShown || p.dx != o.dx || p.dy != o.dy || p.extend != o.extend || p.structure != o.structure ||
+                           p.color != o.color || p.scaleX != o.scaleX || p.scaleY != o.scaleY || p.rotate != o.rotate;
+      if (changed)
+      {
+         sCam.shown = p;
+         sCam.haveShown = true;
+         sCam.changedAt = now;
+         sCam.exact = false;
+      }
+      else if (sCam.exact || now - sCam.changedAt < tok::motion_s_history_step)
+         return;
+      int target = 0;
+      const int id = PaintTarget(doc, target, false);
+      if (id <= 0 || target == 2)
+         return;
+      Scene2DNode::CamParams q = p;
+      q.target = target;
+      std::vector<uint8_t> rgba;
+      int w = 0, h = 0;
+      float r[4];
+      if (!doc->ContentAwarePreview(id, q, changed ? params::view2d::cam_preview_px : 0, rgba, w, h, r))
+      {
+         if (sCam.tex != 0)
+            glDeleteTextures(1, &sCam.tex);
+         sCam.tex = 0;
+         sCam.exact = true;
+         return;
+      }
+      sCam.exact = !changed;
+      if (sCam.tex == 0)
+         glGenTextures(1, &sCam.tex);
+      glBindTexture(GL_TEXTURE_2D, sCam.tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+      glBindTexture(GL_TEXTURE_2D, 0);
+      sCam.tw = w;
+      sCam.th = h;
+      std::copy(r, r + 4, sCam.r);
+   }
+
    void BeginStroke(Scene2DNode* doc, ImVec2 at, bool line)
    {
       // Healing with no Alt-click source yet mends from around the stroke (spot healing); the clone stamp still
@@ -3772,7 +5291,7 @@ namespace
          return;   // Alt-click sets the source first
       }
       // A 3D object under the brush takes the paint on its surface (by UV) instead of a flat layer.
-      if (Layer* a = Active(doc); a != nullptr && sSurfacePaint && !sEditMask && (sTool == kBrush || sTool == kEraser) &&
+      if (Layer* a = Active(doc); a != nullptr && sSurfacePaint && !MaskEditing() && (sTool == kBrush || sTool == kEraser) &&
                                   doc->CanSurfacePaint(a->id))
       {
          Scene2DNode::SurfacePoint sp;
@@ -3790,6 +5309,33 @@ namespace
                return;
             }
          }
+      }
+      if (sTool == kInpaint && !doc->quickMask && !MaskEditing())
+      {
+         // Remove: the stroke is kept as points; the fill runs on release (or on Apply when strokes wait).
+         Scene2DNode::RemoveStroke st;
+         st.size = ToolBrush().size;
+         st.Add(at.x, at.y);
+         sRemoveQueue.push_back(st);
+         sOp = Op();
+         sOp.kind = 30;
+         sOp.docStart = at;
+         return;
+      }
+      if (sTool == kSelBrush && sSelBrushEdges && !doc->quickMask)
+      {
+         // Quick Select: each dab is the brush disc grown to the edges round it (Alt takes away).
+         Layer* al = Active(doc);
+         SelStep("Quick Selection");
+         if (!doc->QuickSelectBegin(sAllLayers, al != nullptr ? al->id : 0))
+            return;
+         doc->QuickSelectDab(at.x, at.y, sSelBrush.size * 0.5f, ImGui::GetIO().KeyAlt != sSelBrushSub);
+         sQuickLast = at;
+         sOp = Op();
+         sOp.kind = 29;
+         sOp.docStart = at;
+         Touch();
+         return;
       }
       if (sTool == kSelBrush)
       {
@@ -3819,7 +5365,7 @@ namespace
       if (!painter && !doc->quickMask)
       {
          Layer* a = Active(doc);
-         if (a != nullptr && a->kind == Kind::Group && !sEditMask)
+         if (a != nullptr && a->kind == Kind::Group && !MaskEditing())
          {
             std::vector<int> targets;
             for (const Layer& l : doc->Layers())
@@ -3854,11 +5400,17 @@ namespace
                b.sourceAnchor[0] = sCloneAnchor.x;
                b.sourceAnchor[1] = sCloneAnchor.y;
                b.sampleAll = sCloneAll;
+               if (!CloneExternal(doc, b.sampleAll))
+                  return;
             }
             const ImVec2 from = line && sHaveLast ? sLastPaint : at;
             const float pen = PenNow(doc);
             if (!doc->BeginPaint(targets[0], 0, EraseLocked(doc, targets[0], 0, b), from.x, from.y, pen))
+            {
+               if (!doc->HistoryRefusal().empty())
+                  Notices::Post(Notices::Level::Warning, "view2d.history", T("Can't paint from History"), doc->HistoryRefusal().c_str());
                return;
+            }
             sOp = Op();
             sOp.kind = 7;
             sOp.docStart = at;
@@ -3877,7 +5429,7 @@ namespace
          }
          const bool live = a != nullptr && (a->kind == Kind::Node || a->kind == Kind::Text || a->kind == Kind::Vector) &&
                            !(a->kind == Kind::Node && a->HasSkin());
-         if (live && !sEditMask && sTool == kEraser)
+         if (live && !MaskEditing() && sTool == kEraser)
          {
             PushUndoCheckpoint("Erase");
             if (!a->HasPixelMask())
@@ -3892,15 +5444,15 @@ namespace
             sOp.docStart = at;
             return;
          }
-         if (live && !sEditMask && sTool == kClone)
+         if (live && !MaskEditing() && sTool == kClone)
             cloneAbove = true;
-         else if (live && !sEditMask)
+         else if (live && !MaskEditing())
          {
             PushUndoCheckpoint("Rasterise a copy");
             RasterCopy(doc, a->id);
          }
          a = Active(doc);
-         if (!cloneAbove && (a == nullptr || (a->kind != Kind::Paint && !(sEditMask && a->HasPixelMask()))))
+         if (!cloneAbove && (a == nullptr || (a->kind != Kind::Paint && !MaskTargeted(a))))
             return;
       }
       PushUndoCheckpoint(sTool == kEraser ? "Erase" : RetouchTool(sTool) ? "Retouch" : "Paint");
@@ -3974,21 +5526,89 @@ namespace
          b.sourceAnchor[0] = sCloneAnchor.x;
          b.sourceAnchor[1] = sCloneAnchor.y;
          b.sampleAll = sCloneAll || cloneAbove;   // a new layer above has nothing of its own to clone
+         if (!CloneExternal(doc, b.sampleAll))
+            return;
       }
+      // Blur, Sharpen and Smudge with All layers (Photoshop's Sample All Layers): they read the whole picture.
+      if (b.mode == BrushEngine::kBlur || b.mode == BrushEngine::kSharpen || b.mode == BrushEngine::kSmudge)
+         b.sampleAll = sAllLayers;
       std::copy(sFg, sFg + 3, b.color);
       if (sTool == kBrush && sBrushHue != 0.0f)
          HueTurn(b.color, sBrushHue);
+      // Pencil Auto Erase: a stroke that starts on the foreground colour paints the background colour.
+      if (sTool == kBrush && b.pencil && b.autoErase && target == 0)
+      {
+         const ImVec2 o = line && sHaveLast ? sLastPaint : at;
+         float k[3] = { 0, 0, 0 };
+         if (doc->Pick(o.x, o.y, k, 1, id) && PencilOnForeground(k, sFg))
+            std::copy(sBg, sBg + 3, b.color);
+      }
+      if (sTool == kPatternStamp)
+         UsePattern(doc);
       b = EraseLocked(doc, id, target, b);
       const ImVec2 from = line && sHaveLast ? sLastPaint : at;
       if (!doc->BeginPaint(id, target, b, from.x, from.y, PenNow(doc)))
+      {
+         if (!doc->HistoryRefusal().empty())
+            Notices::Post(Notices::Level::Warning, "view2d.history", T("Can't paint from History"), doc->HistoryRefusal().c_str());
          return;
+      }
       if (painter && !BrushEngine::LiquifyMode(b.mode))
          NoteColourUsed(sFg);
       sOp = Op();
       sOp.kind = 7;
       sOp.docStart = at;
+      sOp.snapOk = sShapeSnap && (sTool == kBrush || sTool == kEraser) && target != 2 && !cloning && !(line && sHaveLast);
+      sOp.path = { at.x, at.y };
       if (line && sHaveLast)
          doc->PaintTo(at.x, at.y, PenNow(doc));
+   }
+
+   // Shape Snap (Procreate's QuickShape): the stroke held still at its end is redrawn as the line, arc, ellipse,
+   // rectangle, triangle, polygon or star it looks like; held on, it becomes the exact one (circle, square, 15°).
+   bool SnapNow(Scene2DNode* doc, bool exact)
+   {
+      Scene2DNode::Shape s;
+      if (Scene2DNode::SnapStroke(sOp.path, exact, s) == Scene2DNode::kSnapNone)
+         return false;
+      std::vector<std::vector<float>> lines;
+      Scene2DNode::Outline(s, lines);
+      if (lines.empty())
+         return false;
+      std::vector<float> xy = lines[0];   // RepaintStroke refuses under two points
+      if (s.type != Scene2DNode::Shape::kLine && (s.closed || s.type != Scene2DNode::Shape::kPath))
+      {
+         xy.push_back(xy[0]);
+         xy.push_back(xy[1]);
+      }
+      if (!doc->RepaintStroke(xy))
+         return false;
+      Touch();
+      return true;
+   }
+
+   void ShapeSnapTrack(Scene2DNode* doc)
+   {
+      if (!sOp.snapOk)
+         return;
+      const size_t n = sOp.path.size();
+      const float moved = std::hypot(sMouseDoc.x - sOp.path[n - 2], sMouseDoc.y - sOp.path[n - 1]) * sZoom;
+      if (moved >= tok::drag_threshold_fine)
+      {
+         // Moving again after a snap keeps the shape (the stroke is done); before one, the point is recorded.
+         if (sOp.snapStage == 0)
+         {
+            sOp.path.push_back(sMouseDoc.x);
+            sOp.path.push_back(sMouseDoc.y);
+         }
+         sOp.still = 0.0f;
+         return;
+      }
+      sOp.still += ImGui::GetIO().DeltaTime;
+      if (sOp.snapStage == 0 && sOp.still >= tok::motion_s_snap_hold)
+         sOp.snapStage = SnapNow(doc, false) ? 1 : -1;
+      else if (sOp.snapStage == 1 && sOp.still >= tok::motion_s_snap_hold + tok::motion_s_snap_hold)
+         sOp.snapStage = SnapNow(doc, true) ? 2 : 1;
    }
 
    void EndStroke(Scene2DNode* doc)
@@ -4014,6 +5634,14 @@ namespace
       sHaveLast = true;
    }
 
+   bool BucketNow(Scene2DNode* doc, int id, ImVec2 at, bool sampleAll)
+   {
+      if (!sFillPattern)
+         return doc->Bucket(id, at.x, at.y, sFg, 1.0f, sTolerance, sContiguous, sampleAll);
+      UsePattern(doc);
+      return doc->BucketPattern(id, at.x, at.y, 1.0f, sTolerance, sContiguous, sampleAll, 1.0f);
+   }
+
    void FillAt(Scene2DNode* doc, ImVec2 at)
    {
       if (PaintRefused(doc))
@@ -4021,7 +5649,7 @@ namespace
       const size_t undo0 = gUndoStack.size();
       PushUndoCheckpoint("Fill");
       // The matrix: on a shape the bucket sets its fill, on text its colour (the live layer stays live).
-      if (Layer* a = Active(doc); a != nullptr && !doc->quickMask && !sEditMask)
+      if (Layer* a = Active(doc); a != nullptr && !doc->quickMask && !MaskEditing())
       {
          if (a->kind == Kind::Text)
          {
@@ -4053,25 +5681,33 @@ namespace
                   return;
                }
             }
+            // Between the items: the region their lines close round the click becomes a filled path (Live Paint).
+            const float col[4] = { sFg[0], sFg[1], sFg[2], 1.0f };
+            if (doc->VectorFill(a->id, at.x, at.y, sVecFillGap, col))
+            {
+               Touch();
+               NoteColourUsed(sFg);
+               return;
+            }
          }
       }
       // A node, text or vector layer (or none) has no pixels to flood: the region is found in the picture and
       // filled on a new paint layer above (Affinity's Source: current and below). Nothing landed, no layer.
       const Layer* was = Active(doc);
-      const bool fresh = !doc->quickMask && !(sEditMask && was != nullptr && was->HasPixelMask()) &&
+      const bool fresh = !doc->quickMask && !MaskTargeted(was) &&
                          (was == nullptr || was->kind != Kind::Paint);
       const int wasId = was != nullptr ? was->id : 0;   // the layer list may move when a layer is added
       int target = 0;
       const int id = PaintTarget(doc, target, true);
       if (fresh && id > 0 && target == 0)
       {
-         if (doc->Bucket(id, at.x, at.y, sFg, 1.0f, sTolerance, sContiguous, true))
+         if (BucketNow(doc, id, at, true))
             NoteColourUsed(sFg);
          else
          {
             doc->RemoveLayer(id);
             SelectOnly(wasId);
-            gUndoStack.resize(undo0);   // nothing landed: no step
+            RollbackUndoTo(undo0);   // nothing landed: no step
          }
          Touch();
          return;
@@ -4084,10 +5720,10 @@ namespace
          Touch();
       }
       else if (id > 0 && target == 0)
-         landed = doc->Bucket(id, at.x, at.y, sFg, 1.0f, sTolerance, sContiguous, sAllLayers);
+         landed = BucketNow(doc, id, at, sAllLayers);
       if (!landed)
       {
-         gUndoStack.resize(undo0);   // off the layer, or hidden by the selection: no step
+         RollbackUndoTo(undo0);   // off the layer, or hidden by the selection: no step
          return;
       }
       NoteColourUsed(sFg);
@@ -4109,7 +5745,7 @@ namespace
          Touch();
       }
       else if (id > 0 && target == 0)
-         doc->Gradient(id, a.x, a.y, b.x, b.y, ca, cb, sFillKind, sGradOpacity, sGradExtend, sGradDither);
+         doc->Gradient(id, a.x, a.y, b.x, b.y, ca, cb, sFillKind, sGradOpacity, sGradExtend, sGradDither, sGradMethod);
    }
 
    void ClosePoly(Scene2DNode* doc)
@@ -4327,6 +5963,20 @@ namespace
       Touch();
    }
 
+   void ToggleMaskView(Scene2DNode* doc)
+   {
+      if (Layer* a = Active(doc); a != nullptr && a->HasPixelMask())
+         sMaskView = sMaskView == a->id ? 0 : a->id;
+   }
+
+   int MaskViewLayer(Scene2DNode* doc)
+   {
+      const Layer* al = sMaskView != 0 ? Active(doc) : nullptr;
+      if (al == nullptr || al->id != sMaskView || !al->HasPixelMask())
+         sMaskView = 0;
+      return sMaskView;
+   }
+
    // Keys for the pixel tools. Returns true when it used the key.
    void HandlePixelKeys(Scene2DNode* doc, bool cmd, bool shift)
    {
@@ -4356,6 +6006,13 @@ namespace
          SelStep("Deselect");
          doc->Deselect();
       }
+      // Backslash: the active layer's pixel mask as a red overlay over the picture, and back.
+      if (!cmd && !shift && key(ImGuiKey_Backslash))
+         ToggleMaskView(doc);
+      // Invert with the mask targeted inverts the mask (Photoshop's Image > Adjustments > Invert on a mask).
+      if (cmd && !shift && key(ImGuiKey_I) && sEditMask)
+         if (Layer* a = Active(doc); a != nullptr && a->HasPixelMask())
+            sPending.what = Pending::InvertMask;
       if (cmd && shift && key(ImGuiKey_I))
       {
          SelStep("Invert selection");
@@ -4383,6 +6040,7 @@ namespace
    void TransformSubMenu(Scene2DNode* doc);
    void CropToSelection(Scene2DNode* doc);
    void TrimDocument(Scene2DNode* doc);
+   bool TrimByCornerColour(Scene2DNode* doc, bool bottomRight);
    void SelectLayerPixels(Scene2DNode* doc, int id, int op);
 
    bool DrawScreenAnts(ImDrawList* dl, Scene2DNode* doc)
@@ -4439,7 +6097,7 @@ namespace
          return false;
       const ImU32 white = tok::U32(tok::canvas_ink), black = tok::U32(tok::canvas_shade);
       constexpr float kDash = tok::view2d_dash;
-      const float march = std::fmod((float)ImGui::GetTime() * tok::motion_rate_ants, kDash * 2.0f);  // ui-audit-ok: count (dash period: two dashes)
+      const float march = std::fmod((float)AnimNow() * tok::motion_rate_ants, kDash * 2.0f);  // ui-audit-ok: count (dash period: two dashes)
       for (const Seg& sg : segs)
       {
          const ImVec2 a = ToScreen(doc, sg.ax, sg.ay), b = ToScreen(doc, sg.bx, sg.by);
@@ -4754,7 +6412,7 @@ namespace
          PushUndoCheckpoint(vertical ? "Flip vertical" : "Flip horizontal");
          lift = LiftSelection(doc);
          if (!lift)
-            gUndoStack.resize(undo0);   // nothing lifted: the whole layer turns, under its own step
+            RollbackUndoTo(undo0);   // nothing lifted: the whole layer turns, under its own step
       }
       float lo[2], hi[2];
       if (!PivotBounds(doc, lo, hi))
@@ -4800,7 +6458,7 @@ namespace
          PushUndoCheckpoint("Rotate selection");
          lift = LiftSelection(doc);
          if (!lift)
-            gUndoStack.resize(undo0);   // nothing lifted: the whole layer turns, under its own step
+            RollbackUndoTo(undo0);   // nothing lifted: the whole layer turns, under its own step
       }
       float lo[2], hi[2];
       if (!PivotBounds(doc, lo, hi))
@@ -4917,14 +6575,14 @@ namespace
    // as it was when this warp began, so a second drag does not resample the first.
    // The mesh's rest grid fitted to what the layer draws (its ink box plus a margin), so the handles sit on the picture,
    // not on the page corners. Kept per layer and tiles, since finding the box reads the layer back.
-   bool MeshRestFit(Scene2DNode* doc, const Layer& l, float out[32])
+   bool MeshRestFit(Scene2DNode* doc, const Layer& l, Scene2DNode::WarpGrid& out)
    {
       static int cId = 0;
       static std::vector<std::string> cTiles;
-      static float cPts[32];
+      static Scene2DNode::WarpGrid cGrid;
       if (l.kind == Kind::Paint && cId == l.id && cTiles == l.tiles)
       {
-         std::copy(cPts, cPts + 32, out);
+         out = cGrid;
          return true;
       }
       if (l.kind != Kind::Paint)
@@ -4944,15 +6602,12 @@ namespace
          return doc->MeshRest(l.id, out);
       // On the ink's bounds, as Photoshop's warp grid sits on the layer's bounds.
       const float bx0 = (float)x0, by0 = (float)y0, bx1 = (float)(x1 + 1), by1 = (float)(y1 + 1);
-      for (int j = 0; j < 4; j++)
-         for (int i = 0; i < 4; i++)
-         {
-            out[(j * 4 + i) * 2] = bx0 + (bx1 - bx0) * i / 3.0f;
-            out[(j * 4 + i) * 2 + 1] = by0 + (by1 - by0) * j / 3.0f;
-         }
+      const float c[8] = { bx0, by0, bx1, by0, bx1, by1, bx0, by1 };
+      out = Scene2DNode::WarpGrid();
+      Scene2DNode::WarpGridRest(out, c);
       cId = l.id;
       cTiles = l.tiles;
-      std::copy(out, out + 32, cPts);
+      cGrid = out;
       return true;
    }
 
@@ -4962,9 +6617,9 @@ namespace
       const Layer* al = Active(doc);
       if (al == nullptr || sMeshId != al->id)
          return false;
-      for (int k = 0; k < 16; k++)
+      for (int k = 0; k < sMeshG.Count(); k++)
       {
-         const ImVec2 q = ToScreen(doc, sMeshPts[k * 2], sMeshPts[k * 2 + 1]);
+         const ImVec2 q = ToScreen(doc, sMeshG.pts[k * 2], sMeshG.pts[k * 2 + 1]);
          if (std::hypot(q.x - mouse.x, q.y - mouse.y) < tok::view2d_near_mesh_handle_limit)
             return true;
       }
@@ -4984,20 +6639,32 @@ namespace
       Layer* al = Active(doc);
       if (al == nullptr || PaintRefused(doc))
          return;
-      if (sMeshId != al->id || (al->tiles != sMeshFrom && al->tiles != sMeshStored))
+      if (sMeshId != al->id || (al->tiles != sMeshFrom && al->tiles != sMeshStored) ||
+          (al->mtiles != sMeshMaskFrom && al->mtiles != sMeshMaskStored))
       {
-         if (!MeshRestFit(doc, *al, sMeshPts))
+         if (!MeshRestFit(doc, *al, sMeshG))
             return;
-         std::copy(sMeshPts, sMeshPts + 32, sMeshPts0);
+         sMeshG0 = sMeshG;
          sMeshId = al->id;
          sMeshFrom = al->tiles;
          sMeshStored = al->tiles;
+         sMeshMaskFrom = sMeshMaskStored = al->mtiles;
       }
       sMeshPoint = -1;
-      float bd = 10.0f;
-      for (int k = 0; k < 16; k++)
+      // An armed split lands where the click sits on the grid (Photoshop's Split Warp, then a click).
+      if (sMeshSplit >= 0)
       {
-         const ImVec2 q = ToScreen(doc, sMeshPts[k * 2], sMeshPts[k * 2 + 1]);
+         float st[2] = { 0.5f, 0.5f };
+         if (Scene2DNode::WarpGridParam(sMeshG, sMouseDoc.x, sMouseDoc.y, st[0], st[1]))
+            Scene2DNode::SplitWarpGrid(sMeshG, sMeshG0, st[0], st[1], sMeshSplit);
+         sMeshSplit = -1;
+         Touch();
+         return;
+      }
+      float bd = 10.0f;
+      for (int k = 0; k < sMeshG.Count(); k++)
+      {
+         const ImVec2 q = ToScreen(doc, sMeshG.pts[k * 2], sMeshG.pts[k * 2 + 1]);
          const float dd = std::hypot(q.x - mouse.x, q.y - mouse.y);
          if (dd < bd) { bd = dd; sMeshPoint = k; }
       }
@@ -5005,21 +6672,21 @@ namespace
       {
          // Inside the grid but off a handle: the nearest point follows the drag, so pulling on the picture bends it.
          float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
-         for (int k = 0; k < 16; k++)
+         for (int k = 0; k < sMeshG.Count(); k++)
          {
-            lo[0] = std::min(lo[0], sMeshPts[k * 2]); hi[0] = std::max(hi[0], sMeshPts[k * 2]);
-            lo[1] = std::min(lo[1], sMeshPts[k * 2 + 1]); hi[1] = std::max(hi[1], sMeshPts[k * 2 + 1]);
+            lo[0] = std::min(lo[0], sMeshG.pts[k * 2]); hi[0] = std::max(hi[0], sMeshG.pts[k * 2]);
+            lo[1] = std::min(lo[1], sMeshG.pts[k * 2 + 1]); hi[1] = std::max(hi[1], sMeshG.pts[k * 2 + 1]);
          }
          if (sMouseDoc.x < lo[0] || sMouseDoc.y < lo[1] || sMouseDoc.x > hi[0] || sMouseDoc.y > hi[1])
             return;
          float best = 1e30f;
-         for (int k = 0; k < 16; k++)
+         for (int k = 0; k < sMeshG.Count(); k++)
          {
-            const float dd = std::hypot(sMeshPts[k * 2] - sMouseDoc.x, sMeshPts[k * 2 + 1] - sMouseDoc.y);
+            const float dd = std::hypot(sMeshG.pts[k * 2] - sMouseDoc.x, sMeshG.pts[k * 2 + 1] - sMouseDoc.y);
             if (dd < best) { best = dd; sMeshPoint = k; }
          }
       }
-      sMeshGrab = ImVec2(sMeshPts[sMeshPoint * 2] - sMouseDoc.x, sMeshPts[sMeshPoint * 2 + 1] - sMouseDoc.y);
+      sMeshGrab = ImVec2(sMeshG.pts[sMeshPoint * 2] - sMouseDoc.x, sMeshG.pts[sMeshPoint * 2 + 1] - sMouseDoc.y);
       PushUndoCheckpoint("Mesh warp");
       sOp = Op();
       sOp.kind = 27;
@@ -5029,19 +6696,22 @@ namespace
 
    void MeshDrag(Scene2DNode* doc)
    {
-      if (sMeshPoint < 0 || sMeshPoint >= 16)
+      if (sMeshPoint < 0 || sMeshPoint >= sMeshG.Count())
          return;
-      sMeshPts[sMeshPoint * 2] = sMouseDoc.x + sMeshGrab.x;
-      sMeshPts[sMeshPoint * 2 + 1] = sMouseDoc.y + sMeshGrab.y;
-      if (doc->MeshWarp(sMeshId, sMeshFrom, sMeshPts, false, sMeshNearest, sMeshPts0))
+      sMeshG.pts[sMeshPoint * 2] = sMouseDoc.x + sMeshGrab.x;
+      sMeshG.pts[sMeshPoint * 2 + 1] = sMouseDoc.y + sMeshGrab.y;
+      if (doc->MeshWarp(sMeshId, sMeshFrom, sMeshG, false, sMeshNearest, &sMeshG0, &sMeshMaskFrom))
          Touch();
    }
 
    void MeshRelease(Scene2DNode* doc)
    {
-      if (sMeshPoint >= 0 && doc->MeshWarp(sMeshId, sMeshFrom, sMeshPts, true, sMeshNearest, sMeshPts0))
+      if (sMeshPoint >= 0 && doc->MeshWarp(sMeshId, sMeshFrom, sMeshG, true, sMeshNearest, &sMeshG0, &sMeshMaskFrom))
          if (const Layer* l = doc->FindLayer(sMeshId))
+         {
             sMeshStored = l->tiles;
+            sMeshMaskStored = l->mtiles;
+         }
       sMeshPoint = -1;
       Touch();
    }
@@ -5073,6 +6743,24 @@ namespace
             AddDocRect(dl, doc, lo[0] + dx, lo[1] + dy, hi[0] + dx, hi[1] + dy, shade, 2.5f);
             AddDocRect(dl, doc, lo[0] + dx, lo[1] + dy, hi[0] + dx, hi[1] + dy, ink, 1.0f);
          }
+      }
+      if (sCam.doc == doc)
+      {
+         CamPreviewTick(doc);
+         if (sCam.tex != 0)
+         {
+            const ImVec2 a0 = ToScreen(doc, sCam.r[0], sCam.r[1]), a1 = ToScreen(doc, sCam.r[2], sCam.r[3]);
+            dl->AddImage((ImTextureID)(intptr_t)sCam.tex, a0, a1);
+            dl->AddRect(a0, a1, shade, 0.0f, 0, tok::view2d_line_stroke_sm + tok::view2d_tool_overlays_gap);
+            dl->AddRect(a0, a1, ink, 0.0f, 0, tok::view2d_line_stroke_sm);
+         }
+      }
+      if (doc->AiSelectWaiting())
+      {
+         const char* t = T("Analysing picture");
+         const ImVec2 at(ImGui::GetIO().MousePos.x + tok::space_3_5, ImGui::GetIO().MousePos.y + tok::space_3_5);
+         dl->AddText(ImVec2(at.x + 1, at.y + 1), shade, t);
+         dl->AddText(at, ink, t);
       }
       if (sTool == kClone && ImGui::GetTime() - sCloneAsk < tok::motion_s_hint)
       {
@@ -5110,21 +6798,24 @@ namespace
       if (sTool == kMeshWarp)
          if (const Layer* al = Active(doc))
          {
-            float pts[32];
+            Scene2DNode::WarpGrid g;
             const bool live = sMeshId == al->id && (al->tiles == sMeshFrom || al->tiles == sMeshStored);
             if (live)
-               std::copy(sMeshPts, sMeshPts + 32, pts);
-            if (live || MeshRestFit(doc, *al, pts))
+               g = sMeshG;
+            if (live || MeshRestFit(doc, *al, g))
             {
-               auto P = [&](int i, int j) { return ToScreen(doc, pts[(j * 4 + i) * 2], pts[(j * 4 + i) * 2 + 1]); };
-               for (int j = 0; j < 4; j++)
-                  for (int i = 0; i < 3; i++)
+               const int nx = g.Nx(), ny = g.Ny();
+               auto P = [&](int i, int j) { return ToScreen(doc, g.pts[(j * nx + i) * 2], g.pts[(j * nx + i) * 2 + 1]); };
+               for (int j = 0; j < ny; j++)
+                  for (int i = 0; i < nx; i++)
                   {
-                     line(P(i, j), P(i + 1, j));
-                     line(P(j, i), P(j, i + 1));
+                     if (i + 1 < nx)
+                        line(P(i, j), P(i + 1, j));
+                     if (j + 1 < ny)
+                        line(P(i, j), P(i, j + 1));
                   }
-               for (int k = 0; k < 16; k++)
-                  dot(P(k % 4, k / 4), 3.5f, live && k == sMeshPoint);
+               for (int k = 0; k < nx * ny; k++)
+                  dot(P(k % nx, k / nx), 3.5f, live && k == sMeshPoint);
             }
          }
       if (sTool == kPerspective)
@@ -5506,6 +7197,29 @@ namespace
       Touch();
    }
 
+   // Marquee drag inside the selection: the outline moves by whole pixels, one undo step, Shift keeps it level.
+   // g0[0..1] is the offset applied so far; the node keeps what passes the canvas edge.
+   void DragOutline(Scene2DNode* doc, ImVec2 mouse)
+   {
+      if (!sOp.made && std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) < tok::view2d_canvas_limit_sm)
+         return;
+      const ImVec2 dd = DocDelta(mouse.x - sOp.start.x, mouse.y - sOp.start.y);
+      float dx = std::round(dd.x), dy = std::round(dd.y);
+      if (ImGui::GetIO().KeyShift)
+         (std::fabs(dx) > std::fabs(dy) ? dy : dx) = 0.0f;
+      if (dx == sOp.g0[0] && dy == sOp.g0[1])
+         return;
+      if (!sOp.made)
+      {
+         SelStep("Move selection outline");
+         sOp.made = true;
+      }
+      doc->ShiftSelection(dx - sOp.g0[0], dy - sOp.g0[1]);
+      sOp.g0[0] = dx;
+      sOp.g0[1] = dy;
+      Touch();
+   }
+
    void MoveSelection(Scene2DNode* doc, ImVec2 mouse)
    {
       const ImVec2 dd = DocDelta(mouse.x - sOp.start.x, mouse.y - sOp.start.y);
@@ -5632,7 +7346,7 @@ namespace
    int HoverGuide(Scene2DNode* doc, ImVec2 mouse, int& axis)
    {
       const Scene2DNode::Document& d = doc->Doc();
-      if (!d.guidesOn)
+      if (!d.guidesOn || d.guidesLocked || !sExtras)
          return -1;
       const ImVec2 md = ToDoc(doc, mouse);
       for (int i = 0; i < (int)d.guidesX.size(); i++)
@@ -5699,32 +7413,167 @@ namespace
       sCrop[3] = std::round(cy + h * 0.5f);
    }
 
+   // The crop box's turn: a document point of the unturned box to where it shows, and back.
+   ImVec2 CropTurn(float x, float y, float deg)
+   {
+      const float cx = (sCrop[0] + sCrop[2]) * 0.5f, cy = (sCrop[1] + sCrop[3]) * 0.5f;
+      const float r = deg * kPi / tok::view2d_r_ratio, cs = std::cos(r), sn = std::sin(r);
+      return ImVec2(cx + (x - cx) * cs - (y - cy) * sn, cy + (x - cx) * sn + (y - cy) * cs);
+   }
+   ImVec2 CropScreen(Scene2DNode* doc, float x, float y)
+   {
+      const ImVec2 q = CropTurn(x, y, sCropAngle);
+      return ToScreen(doc, q.x, q.y);
+   }
+
+   std::string sCropNote;   // why the last Perspective Crop could not apply
+
+   bool ApplyCrop(Scene2DNode* doc)
+   {
+      if (sCropPersp)
+      {
+         const bool ok = doc->PerspectiveCrop(CropQuadF());
+         sCropNote = ok ? "" : "A layer reaches past the horizon, or is a 3D card";
+         if (ok)
+            sCropPersp = false;
+         return ok;
+      }
+      const float x0 = std::min(sCrop[0], sCrop[2]), x1 = std::max(sCrop[0], sCrop[2]);
+      const float y0 = std::min(sCrop[1], sCrop[3]), y1 = std::max(sCrop[1], sCrop[3]);
+      if (sCropFill && !sSel.empty())
+         doc->CropContentAware(sSel.back(), x0, y0, x1, y1, std::fabs(sCropAngle) < 1e-3f ? 0.0f : sCropAngle, sCropDelete);
+      else if (std::fabs(sCropAngle) < 1e-3f)
+         doc->CropTo(x0, y0, x1, y1, sCropDelete);
+      else
+         doc->CropRotated((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, x1 - x0, y1 - y0, sCropAngle, sCropDelete);
+      // The target size and resolution resample the cropped picture in the same step.
+      if (sCropTarget[0] >= 1.0f || sCropTarget[1] >= 1.0f || sCropTarget[2] >= 1.0f)
+         doc->ImageSizeDpi((int)std::lround(sCropTarget[0]), (int)std::lround(sCropTarget[1]), sCropTarget[2], false);
+      sCropAngle = 0.0f;
+      sCropStraighten = false;
+      return true;
+   }
+
+   // Perspective on: the quad starts as the box, turned as it shows.
+   void StartCropQuad()
+   {
+      const float x0 = std::min(sCrop[0], sCrop[2]), x1 = std::max(sCrop[0], sCrop[2]);
+      const float y0 = std::min(sCrop[1], sCrop[3]), y1 = std::max(sCrop[1], sCrop[3]);
+      const ImVec2 c[4] = { ImVec2(x0, y0), ImVec2(x1, y0), ImVec2(x1, y1), ImVec2(x0, y1) };
+      for (int i = 0; i < (int)std::size(c); i++)
+      {
+         const ImVec2 p = CropTurn(c[i].x, c[i].y, sCropAngle);
+         sCropQuad[i] = ImVec2(std::round(p.x), std::round(p.y));
+      }
+      sCropAngle = 0.0f;
+      sCropStraighten = false;
+   }
+
+   // A point of the quad at box fractions (s, t), bilinear.
+   ImVec2 QuadAt(float s, float t)
+   {
+      const ImVec2* q = sCropQuad;
+      const ImVec2 top(q[0].x + (q[1].x - q[0].x) * s, q[0].y + (q[1].y - q[0].y) * s);
+      const ImVec2 bot(q[3].x + (q[2].x - q[3].x) * s, q[3].y + (q[2].y - q[3].y) * s);
+      return ImVec2(top.x + (bot.x - top.x) * t, top.y + (bot.y - top.y) * t);
+   }
+
+   bool InsideQuad(ImVec2 p)
+   {
+      int sign = 0;
+      const int n = (int)std::size(sCropQuad);
+      for (int i = 0; i < n; i++)
+      {
+         const ImVec2 a = sCropQuad[i], b = sCropQuad[(i + 1) % n];
+         const float c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+         const int sg = c > 0 ? 1 : (c < 0 ? -1 : 0);
+         if (sg != 0 && sign != 0 && sg != sign)
+            return false;
+         if (sg != 0)
+            sign = sg;
+      }
+      return true;
+   }
+
+   // Straighten: the drawn line becomes level (or upright, when it is nearer upright), and the box turns with it.
+   float StraightenAngle(float ax, float ay, float bx, float by)
+   {
+      float deg = std::atan2(by - ay, bx - ax) * tok::view2d_r_ratio / kPi;
+      deg = std::remainder(deg, 90.0f);   // -45 .. 45: level or upright, whichever is nearer
+      return deg;
+   }
+
    // ui-content-begin: 2D canvas: the document and its on-canvas guides, handles and cursors
    void DrawCropOverlay(ImDrawList* dl, Scene2DNode* doc)
    {
-      // Document-space box, so it turns with the view; the dim is four document-space bands around it.
+      // Document-space box (or Perspective quad), so it turns with the view; the dim is four bands around it.
       const float x0 = std::min(sCrop[0], sCrop[2]), x1 = std::max(sCrop[0], sCrop[2]);
       const float y0 = std::min(sCrop[1], sCrop[3]), y1 = std::max(sCrop[1], sCrop[3]);
+      // A box fraction (s, t) to the screen: the turned box, or the quad.
+      auto at = [&](float s, float t) {
+         if (sCropPersp)
+         {
+            const ImVec2 q = QuadAt(s, t);
+            return ToScreen(doc, q.x, q.y);
+         }
+         return CropScreen(doc, x0 + (x1 - x0) * s, y0 + (y1 - y0) * t);
+      };
       // Darken dims what falls outside; Reveal off hides it.
       const ImU32 dim = !sCropReveal ? Hex(kPasteboard) : tok::U32(tok::view2d_dim_shade, sCropDarken ? tok::view2d_crop_overlay_dim_2_alpha : 0);
+      const ImVec2 box[4] = { at(0, 0), at(1, 0), at(1, 1), at(0, 1) };
+      const int n = (int)std::size(box);
+      ImVec2 bands[4][4];
       const float far = 1e6f;
-      const float band[4][4] = { { -far, -far, far, y0 }, { -far, y1, far, far }, { -far, y0, x0, y1 }, { x1, y0, far, y1 } };
-      ImVec2 q[4];
-      for (const auto& b : band)
+      if (sCropPersp)
       {
-         DocRect(doc, b[0], b[1], b[2], b[3], q);
-         dl->AddQuadFilled(q[0], q[1], q[2], q[3], dim);
+         // Each edge pushed far out from the quad's centre.
+         ImVec2 c(0, 0);
+         for (const ImVec2& p : box)
+            c = ImVec2(c.x + p.x / n, c.y + p.y / n);
+         auto out = [&](ImVec2 p) {
+            const float d = std::max(std::hypot(p.x - c.x, p.y - c.y), tok::stroke_scale_1);
+            return ImVec2(p.x + (p.x - c.x) / d * far, p.y + (p.y - c.y) / d * far);
+         };
+         for (int i = 0; i < n; i++)
+         {
+            const ImVec2 a = box[i], b = box[(i + 1) % n];
+            bands[i][0] = a;
+            bands[i][1] = b;
+            bands[i][2] = out(b);
+            bands[i][3] = out(a);
+         }
       }
-      AddDocRect(dl, doc, x0, y0, x1, y1, tok::U32(tok::canvas_ink, tok::view2d_doc_rect_alpha));
+      else
+      {
+         const float band[4][4] = { { -far, -far, far, y0 }, { -far, y1, far, far }, { -far, y0, x0, y1 }, { x1, y0, far, y1 } };
+         // The bands and the box turn with the box (Straighten).
+         for (int i = 0; i < n; i++)
+         {
+            const float* b = band[i];
+            bands[i][0] = CropScreen(doc, b[0], b[1]);
+            bands[i][1] = CropScreen(doc, b[2], b[1]);
+            bands[i][2] = CropScreen(doc, b[2], b[3]);
+            bands[i][3] = CropScreen(doc, b[0], b[3]);
+         }
+      }
+      for (const auto& b : bands)
+         dl->AddQuadFilled(b[0], b[1], b[2], b[3], dim);
+      const ImU32 edge = tok::U32(tok::canvas_ink, tok::view2d_doc_rect_alpha);
+      dl->AddPolyline(box, n, edge, ImDrawFlags_Closed, tok::stroke_scale_1);
       for (int i = 1; i < 3 && sCropThirds; i++)
       {
-         const float x = x0 + (x1 - x0) * i / tok::view2d_x_ratio, y = y0 + (y1 - y0) * i / tok::view2d_y_ratio;
-         dl->AddLine(ToScreen(doc, x, y0), ToScreen(doc, x, y1), tok::U32(tok::canvas_ink, tok::view2d_line_alpha_sm));
-         dl->AddLine(ToScreen(doc, x0, y), ToScreen(doc, x1, y), tok::U32(tok::canvas_ink, tok::view2d_line_alpha_sm));
+         const float f = i / tok::view2d_x_ratio, g = i / tok::view2d_y_ratio;
+         dl->AddLine(at(f, 0), at(f, 1), tok::U32(tok::canvas_ink, tok::view2d_line_alpha_sm));
+         dl->AddLine(at(0, g), at(1, g), tok::U32(tok::canvas_ink, tok::view2d_line_alpha_sm));
       }
-      for (int i = 0; i < 8; i++)
+      // The Straighten line being drawn.
+      if (sOp.kind == 5 && sOp.cropHandle == kCropStraightenDrag)
+         dl->AddLine(ToScreen(doc, sOp.docStart.x, sOp.docStart.y), ToScreen(doc, sMouseDoc.x, sMouseDoc.y), tok::U32(tok::canvas_ink), tok::stroke_scale_1);
+      // Handles: the box's eight, or the quad's four corners.
+      const int handles = sCropPersp ? n : (int)std::size(kHandleAt);
+      for (int i = 0; i < handles; i++)
       {
-         const ImVec2 p = ToScreen(doc, x0 + (x1 - x0) * kHandleAt[i][0], y0 + (y1 - y0) * kHandleAt[i][1]);
+         const ImVec2 p = sCropPersp ? box[i] : at(kHandleAt[i][0], kHandleAt[i][1]);
          dl->AddRectFilled(ImVec2(p.x - tok::space_1, p.y - tok::space_1), ImVec2(p.x + tok::space_1, p.y + tok::space_1), tok::U32(tok::canvas_ink));
       }
    }
@@ -5732,22 +7581,46 @@ namespace
 
    int HoverCropHandle(Scene2DNode* doc, ImVec2 mouse)
    {
+      if (sCropPersp)
+      {
+         for (int i = 0; i < (int)std::size(sCropQuad); i++)
+         {
+            const ImVec2 p = ToScreen(doc, sCropQuad[i].x, sCropQuad[i].y);
+            if (std::fabs(mouse.x - p.x) <= kHandle && std::fabs(mouse.y - p.y) <= kHandle)
+               return i;
+         }
+         return InsideQuad(ToDoc(doc, mouse)) ? tok::view2d_hover_crop : -1;
+      }
       const float x0 = std::min(sCrop[0], sCrop[2]), x1 = std::max(sCrop[0], sCrop[2]);
       const float y0 = std::min(sCrop[1], sCrop[3]), y1 = std::max(sCrop[1], sCrop[3]);
       for (int i = 0; i < 8; i++)
       {
-         const ImVec2 p = ToScreen(doc, x0 + (x1 - x0) * kHandleAt[i][0], y0 + (y1 - y0) * kHandleAt[i][1]);
+         const ImVec2 p = CropScreen(doc, x0 + (x1 - x0) * kHandleAt[i][0], y0 + (y1 - y0) * kHandleAt[i][1]);
          if (std::fabs(mouse.x - p.x) <= kHandle && std::fabs(mouse.y - p.y) <= kHandle)
             return i;
       }
-      const ImVec2 md = ToDoc(doc, mouse);
+      const ImVec2 m0 = ToDoc(doc, mouse), md = CropTurn(m0.x, m0.y, -sCropAngle);
       return md.x > x0 && md.x < x1 && md.y > y0 && md.y < y1 ? tok::view2d_hover_crop : -1;
    }
 
    void DragCrop(Scene2DNode* doc, ImVec2 mouse)
    {
-      const ImVec2 dd = DocDelta(mouse.x - sOp.start.x, mouse.y - sOp.start.y);
-      const float dx = dd.x, dy = dd.y;
+      if (sOp.cropHandle == kCropStraightenDrag)
+         return;   // the line is drawn from the press to the mouse; it lands on release
+      if (sCropPersp)
+      {
+         // A corner goes where the mouse goes; inside, the whole quad moves.
+         const ImVec2 dq = DocDelta(mouse.x - sOp.start.x, mouse.y - sOp.start.y);
+         std::copy(std::begin(sOp.quadWas), std::end(sOp.quadWas), sCropQuad);
+         for (int i = 0; i < (int)std::size(sCropQuad); i++)
+            if (sOp.cropHandle == tok::view2d_hover_crop || sOp.cropHandle == i)
+               sCropQuad[i] = ImVec2(std::round(sCropQuad[i].x + dq.x), std::round(sCropQuad[i].y + dq.y));
+         return;
+      }
+      // The drag in the turned box's own frame.
+      const ImVec2 d0 = DocDelta(mouse.x - sOp.start.x, mouse.y - sOp.start.y);
+      const float r = -sCropAngle * kPi / tok::view2d_r_ratio;
+      const float dx = d0.x * std::cos(r) - d0.y * std::sin(r), dy = d0.x * std::sin(r) + d0.y * std::cos(r);
       float c[4];
       std::copy(sOp.crop0, sOp.crop0 + 4, c);
       // Normalise so 0,1 is the low corner.
@@ -5799,8 +7672,94 @@ namespace
 
    using Shape = Scene2DNode::Shape;
    Shape sStyle;                   // what the next drawn item gets
+   bool sShapePathMode = false;    // Photoshop's Path tool mode: a drawn shape goes into the Work Path, no layer
    bool sLockScale = true;         // Transform tab: W and H % move together
-   int sShapeKind = 0;             // 0 rectangle, 1 rounded, 2 ellipse, 3 polygon, 4 star, 5 line
+   int sShapeKind = 0;             // 0 rectangle, 1 rounded, 2 ellipse, 3 polygon, 4 star, 5 line, 6 triangle
+   const char* const kKinds[] = { "Rectangle", "Rounded", "Ellipse", "Polygon", "Star", "Line", "Triangle" };
+   constexpr int kShapeKinds = (int)std::size(kKinds);
+   // Edit > Define Custom Shape (Photoshop's custom shapes): a picked path kept, fitted to its box (pts 0..1), between
+   // runs in the support folder; the Shape tool lists them after the built-in kinds (sShapeKind = kShapeKinds + i).
+   struct CustomShape { std::string name; std::vector<float> pts; bool closed = true; };
+   std::vector<CustomShape> sCustomShapes;
+   bool sCustomLoaded = false;
+   std::string CustomShapeFile() { return AppPaths::AppSupportDir() + "/2dview-custom-shapes.txt"; }
+   std::vector<CustomShape>& CustomShapes()
+   {
+      if (sCustomLoaded)
+         return sCustomShapes;
+      sCustomLoaded = true;
+      if (std::getenv("INFINITE_VIEW2DTEST") != nullptr)
+         return sCustomShapes;   // the self-test keeps the user's shapes untouched
+      std::ifstream in(AppPaths::FsPath(CustomShapeFile()));
+      std::string line;
+      while (std::getline(in, line))
+      {
+         std::istringstream ls(line);
+         std::string field;
+         ls >> field;
+         if (field == "shape")
+         {
+            CustomShape c;
+            int closed = 1;
+            ls >> closed;
+            std::getline(ls >> std::ws, c.name);
+            c.closed = closed != 0;
+            sCustomShapes.push_back(c);
+         }
+         else if (field == "pts" && !sCustomShapes.empty())
+            for (float v; ls >> v;)
+               sCustomShapes.back().pts.push_back(v);
+      }
+      sCustomShapes.erase(std::remove_if(sCustomShapes.begin(), sCustomShapes.end(), [](const CustomShape& c)
+                                         { return c.pts.size() < (size_t)(params::view2d::kShapeMinAnchors * params::view2d::kShapeAnchorFloats) || c.pts.size() % params::view2d::kShapeAnchorFloats != 0; }),
+                          sCustomShapes.end());
+      return sCustomShapes;
+   }
+   void SaveCustomShapes()
+   {
+      if (std::getenv("INFINITE_VIEW2DTEST") != nullptr)
+         return;
+      std::error_code ec;
+      std::filesystem::create_directories(AppPaths::AppSupportDir(), ec);
+      std::ofstream out(AppPaths::FsPath(CustomShapeFile()));
+      for (const CustomShape& c : sCustomShapes)
+      {
+         out << "shape " << (c.closed ? 1 : 0) << " " << c.name << "\npts";
+         for (float v : c.pts)
+            out << " " << v;
+         out << "\n";
+      }
+   }
+   // A path item into the library, fitted to its box (anchors and handles); its index, -1 when it is no path.
+   int DefineCustomShape(const Scene2DNode::Shape& s)
+   {
+      if (s.type != Scene2DNode::Shape::kPath || s.Anchors() < 2)
+         return -1;
+      float lo[2] = { FLT_MAX, FLT_MAX }, hi[2] = { -FLT_MAX, -FLT_MAX };
+      for (size_t i = 0; i < s.pts.size(); i++)
+      {
+         lo[i % 2] = std::min(lo[i % 2], s.pts[i]);
+         hi[i % 2] = std::max(hi[i % 2], s.pts[i]);
+      }
+      const float w = std::max(hi[0] - lo[0], params::view2d::kShapeMinSpan), h = std::max(hi[1] - lo[1], params::view2d::kShapeMinSpan);
+      CustomShape c;
+      c.closed = s.closed;
+      for (size_t i = 0; i < s.pts.size(); i++)
+         c.pts.push_back((s.pts[i] - lo[i % 2]) / (i % 2 == 0 ? w : h));
+      std::vector<CustomShape>& lib = CustomShapes();
+      c.name = std::string(T("Shape")) + " " + std::to_string(lib.size() + 1);
+      lib.push_back(std::move(c));
+      SaveCustomShapes();
+      return (int)lib.size() - 1;
+   }
+   // A custom shape drawn into the box (x0, y0) .. (x1, y1).
+   void FitCustomShape(const CustomShape& c, Scene2DNode::Shape& s)
+   {
+      s.pts.resize(c.pts.size());
+      for (size_t i = 0; i < c.pts.size(); i++)
+         s.pts[i] = i % 2 == 0 ? s.x0 + c.pts[i] * (s.x1 - s.x0) : s.y0 + c.pts[i] * (s.y1 - s.y0);
+   }
+   int CustomKind() { const int i = sShapeKind - kShapeKinds; return i >= 0 && i < (int)CustomShapes().size() ? i : -1; }
    int sVecTarget = 0;             // 0 the layer's items, 1 its vector mask
    int sItem = -1, sItemLayer = 0; // the picked item and the layer it is in
    int sPenItem = -1;              // the open path the pen adds to
@@ -5814,9 +7773,14 @@ namespace
    float sTextC[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
    bool sTextFocus = false;
    std::string sTextBuf;           // grows with the text
+   size_t sTextSelLo = std::string::npos;   // the editor's caret / selection start last frame (bytes), for styled runs
+   size_t sTextSelA = 0, sTextSelB = 0;     // the editor's selection (bytes); empty = none
    bool sTextStep = false;         // editing an existing text: the undo step waits for the first keystroke
    bool sTextNew = false;          // the text layer was made by this edit
    size_t sTextUndo0 = 0;          // the undo depth before "New text", dropped again when nothing is typed
+   bool sTypeMask = false;         // Type Mask: the typed text becomes the selection when the edit ends
+   bool sTypeVertical = false;     // Vertical Type: new type layers stack their letters in columns
+   int sTypeMaskOp = 0;            // how it combines (Scene2DNode::SelOp, from the click's modifiers)
    ImVec2 sEditMn(0, 0), sEditMx(0, 0);
 
    bool VectorTool(int t) { return t == kPen || t == kNode || t == kShape; }
@@ -5837,6 +7801,40 @@ namespace
       if (items == nullptr || a->id != sItemLayer || sItem < 0 || sItem >= (int)items->size())
          return nullptr;
       return &(*items)[sItem];
+   }
+
+   // Path mode: the item just drawn leaves its layer (and the layer, when that leaves it empty) and joins the Work
+   // Path in document px, inside the drag's one history step (named by the tool, "Triangle Tool").
+   bool ShapeItemToWorkPath(Scene2DNode* doc)
+   {
+      Layer* l = doc->FindLayer(sItemLayer);
+      std::vector<Shape>* items = Items(l);
+      if (items == nullptr || sItem < 0 || sItem >= (int)items->size())
+         return false;
+      Shape s = (*items)[(size_t)sItem];
+      items->erase(items->begin() + sItem);
+      const bool empty = items->empty() && l->kind == Kind::Vector;
+      float m[6];
+      doc->LayerMatrix(*l, m);
+      if (empty)
+      {
+         doc->RemoveLayer(l->id);
+         sSel.clear();
+      }
+      sItem = -1;
+      doc->Commit();
+      if (!Scene2DNode::ShapeToPath(s) || !Scene2DNode::TransformShape(s, m))
+         return false;
+      s.op = Shape::kAdd;
+      std::vector<Shape> subs;
+      if (const Scene2DNode::DocPath* wp = doc->FindPath(Scene2DNode::kWorkPath))
+         subs = wp->subs;
+      subs.push_back(s);
+      const bool ok = doc->SetWorkPath(std::move(subs));
+      fprintf(stderr, "PROBE shape path mode: %s, work path %zu subpaths\n", ok ? "added" : "refused",
+              doc->FindPath(Scene2DNode::kWorkPath) != nullptr ? doc->FindPath(Scene2DNode::kWorkPath)->subs.size() : (size_t)0);
+      Touch();
+      return ok;
    }
 
    // Where drawing goes: the active vector layer (or the mask being drawn), else a new vector layer over it.
@@ -5925,19 +7923,24 @@ namespace
       {
          if (std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) < tok::view2d_drag_shape_limit)
             return;
-         PushUndoCheckpoint("Draw shape");
+         PushUndoCheckpoint(ShapeDrawName(sShapeKind, true));
          Layer* l = DrawTarget(doc);
          std::vector<Shape>* items = Items(l);
          if (items == nullptr)
             return;
-         static const int kTypes[6] = { Shape::kRect, Shape::kRect, Shape::kEllipse, Shape::kPolygon, Shape::kStar, Shape::kLine };
+         static const int kTypes[kShapeKinds] = { Shape::kRect, Shape::kRect, Shape::kEllipse, Shape::kPolygon, Shape::kStar, Shape::kLine,
+                                                  Shape::kTriangle };
          TakeForeground();
          Shape s = sStyle;
-         s.type = kTypes[std::clamp(sShapeKind, 0, 5)];
-         s.radius = sShapeKind == 1 ? std::max(1.0f, sStyle.radius) : 0.0f;
+         s.type = CustomKind() >= 0 ? Shape::kPath : kTypes[std::clamp(sShapeKind, 0, kShapeKinds - 1)];
+         // Rounded always rounds; polygon, star and triangle take the bar's Radius; the rest have none.
+         s.radius = sShapeKind == 1 ? std::max(1.0f, sStyle.radius) : s.type == Shape::kPolygon || s.type == Shape::kStar || s.type == Shape::kTriangle
+                                                                       ? sStyle.radius : 0.0f;
          s.pts.clear();
          s.svg.clear();
-         s.closed = false;
+         s.closed = CustomKind() >= 0 && CustomShapes()[(size_t)CustomKind()].closed;
+         if (CustomKind() >= 0)
+            s.radius = 0.0f;
          items->push_back(s);
          sItem = (int)items->size() - 1;
          sItemLayer = l->id;
@@ -5969,6 +7972,8 @@ namespace
       s->y0 = centre ? a.y - dy : a.y;
       s->x1 = a.x + dx;
       s->y1 = a.y + dy;
+      if (CustomKind() >= 0 && s->type == Shape::kPath)
+         FitCustomShape(CustomShapes()[(size_t)CustomKind()], *s);
       Touch();
    }
 
@@ -6373,14 +8378,30 @@ namespace
    {
       Layer* l = doc->FindLayer(sTextEdit);
       sTextEdit = 0;
+      if (l != nullptr && l->kind == Kind::Text && sTextNew && sTypeMask)
+      {
+         // Type Mask: the session's text layer becomes the selection, all in its one step.
+         const int id = l->id;
+         std::string err;
+         if (doc->TypeMaskSelect(id, sTypeMaskOp, &err))
+         {
+            PruneSelection(doc);
+            // Steps the edit pushed after "Type Mask" fold into it (its snapshot is the state before the session).
+            while (gUndoStack.size() > sTextUndo0 + 1)
+               gUndoStack.pop_back();
+            if (gUndoStack.size() == sTextUndo0 + 1)
+               gUndoStack.back().label = "Type Mask";
+         }
+         sTextNew = sTextStep = false;
+         return;
+      }
       if (l != nullptr && l->kind == Kind::Text && l->text.empty())
       {
          doc->RemoveLayer(l->id);
          PruneSelection(doc);
          // A text box left empty was never made: its undo step goes with it.
          if (sTextNew)
-            while (gUndoStack.size() > sTextUndo0)
-               gUndoStack.pop_back();
+            RollbackUndoTo(sTextUndo0);
       }
       sTextNew = sTextStep = false;
    }
@@ -6395,6 +8416,8 @@ namespace
       sTextEdit = id;
       sTextFocus = true;
       sTextBuf = l->text;
+      sTextSelLo = std::string::npos;
+      sTextSelA = sTextSelB = 0;
       SelectOnly(id);
    }
 
@@ -6402,7 +8425,8 @@ namespace
    {
       if (sTextEdit != 0)
          EndTextEdit(doc);
-      Layer* hit = doc->FindLayer(HitLayer(doc, sMouseDoc));
+      // Type Mask always types new text; a click on a text layer does not edit it.
+      Layer* hit = sTypeMask ? nullptr : doc->FindLayer(HitLayer(doc, sMouseDoc));
       if (hit != nullptr && hit->kind == Kind::Text)
       {
          BeginTextEdit(doc, hit->id);
@@ -6413,13 +8437,14 @@ namespace
       sOp.kind = 15;
       sOp.start = mouse;
       sOp.docStart = sMouseDoc;
+      sTypeMaskOp = SelOpFor(ImGui::GetIO());
    }
 
    // A click places point text; a drag sets a box the text wraps in.
    void TextRelease(Scene2DNode* doc, ImVec2 mouse)
    {
       const size_t undo0 = gUndoStack.size();
-      PushUndoCheckpoint("New text");
+      PushUndoCheckpoint(Scene2DNode::NewTypeLayerName(sTypeMask, sTypeVertical));
       TakeForeground();
       const bool box = std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) > tok::view2d_box_limit;
       const float x = box ? std::min(sOp.docStart.x, sMouseDoc.x) : sOp.docStart.x;
@@ -6437,6 +8462,7 @@ namespace
          l->italic = sItalic;
          l->underline = sUnder;
          l->caps = sCaps;
+         l->vertical = sTypeVertical && !sTypeMask;
          std::copy(sTextC, sTextC + 4, l->textC);
          doc->Commit();
       }
@@ -6467,6 +8493,17 @@ namespace
       return (float)w;
    }
 
+   // History names (PhotoCraft triangle_history_names): a Triangle tool drag is "Triangle Tool"; other drags, and a
+   // triangle made without the tool, keep "Draw shape". A radius change on a live triangle is "Change Rounded Triangle";
+   // any other shape's radius edit (a three-point star, a three-sided polygon) stays the card's own "Edit Shape" step.
+   const char* ShapeDrawName(int shapeKind, bool tool)
+   {
+      return tool && shapeKind == 6 ? "Triangle Tool" : "Draw shape";
+   }
+   const char* RadiusEditName(const Shape* picked)
+   {
+      return picked != nullptr && picked->type == Shape::kTriangle ? "Change Rounded Triangle" : nullptr;
+   }
    void UpdateTextMarks(Scene2DNode* doc, const Layer& l, float bw, float bh, int cursor, int selA, int selB)
    {
       char num[160];
@@ -6518,7 +8555,355 @@ namespace
       }
    }
 
+   // Paragraph / Character Styles: a list like the History panel's. Click applies (to the on-canvas selection, else the
+   // whole layer); "+" makes a style from the text; right-click: clear overrides, redefine, duplicate, delete.
+   // "Name+" marks text with local overrides.
+   void TypeStyleList(Scene2DNode* doc, Layer* l, bool para)
+   {
+      const Scene2DNode::TextStyles& ts = doc->TypeStyles();
+      const bool sel = sTextEdit == l->id && sTextSelA < sTextSelB && sTextSelB <= l->text.size();
+      const size_t at = sTextEdit == l->id ? std::min(sTextSelA, l->text.size()) : 0;
+      const size_t a = sel ? sTextSelA : 0, b = sel ? sTextSelB : 0;
+      const std::vector<Scene2DNode::TextRun> runs = Scene2DNode::CharRuns(*l);
+      const uint32_t cur = para ? l->paraStyle : runs[Scene2DNode::RunAt(runs, at)].st.charStyle;
+      const std::string label = doc->StyleLabel(l->id, at, para);
+      std::string err;
+      auto refused = [&](size_t undo0)
+      {
+         RollbackUndoTo(undo0);   // a refused style command is no step
+         if (!err.empty())
+            Notices::Post(Notices::Level::Warning, "view2d.typestyle", T("Can't change the style"), T(err.c_str()));
+      };
+      if (TextChip(para ? L("New style##v2dpstnew") : L("New style##v2dcstnew"), false, T("A style from the text at the caret"), sFieldW))
+      {
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint(para ? "New paragraph style" : "New character style");
+         uint32_t id = 0;
+         if (para ? doc->NewParaStyle(l->id, at, id, &err) : doc->NewCharStyle(l->id, at, id, &err))
+            Touch();
+         else
+            refused(undo0);
+      }
+      const float rowH = MenuParts::kRow - ImGui::GetStyle().ItemSpacing.y;
+      std::vector<std::pair<uint32_t, std::string>> rows;
+      rows.push_back({ 0, para ? ts.basic.name : std::string(Scene2DNode::kNoCharStyle) });
+      if (para)
+         for (const Scene2DNode::ParaStyleDef& d : ts.paragraph)
+            rows.push_back({ d.id, d.name });
+      else
+         for (const Scene2DNode::CharStyleDef& d : ts.character)
+            rows.push_back({ d.id, d.name });
+      enum { kNone, kApply, kClear, kRedefine, kDuplicate, kDelete } act = kNone;
+      uint32_t pick = 0;
+      for (const auto& [id, name] : rows)
+      {
+         ImGui::PushID((int)id);
+         const bool here = id == cur;
+         const std::string text = here && !label.empty() && label.back() == '+' ? name + "+" : name;
+         if (ListRow::Row("##tsrow", text.c_str(), here, false, rowH))
+         {
+            act = kApply;
+            pick = id;
+         }
+         if (MenuParts::BeginContextItem("##tsmenu"))
+         {
+            if (MenuParts::Item(T("Apply, Clearing Overrides")))
+               act = kClear, pick = id;
+            if ((para || id != 0) && MenuParts::Item(T("Redefine from Text")))
+               act = kRedefine, pick = id;
+            if (id != 0 && MenuParts::Item(T("Duplicate")))
+               act = kDuplicate, pick = id;
+            if (id != 0)
+            {
+               MenuParts::Separator();
+               if (MenuParts::DangerItem(T("Delete")))
+                  act = kDelete, pick = id;
+            }
+            MenuParts::EndPopup();
+         }
+         ImGui::PopID();
+      }
+      if (act == kNone)
+         return;
+      static const char* kSteps[] = { "", "Apply style", "Apply style", "Redefine style", "Duplicate style", "Delete style" };
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint(kSteps[act]);
+      uint32_t made = 0;
+      bool ok = false;
+      switch (act)
+      {
+      case kApply:
+      case kClear:
+         ok = para ? doc->ApplyParaStyle(l->id, pick, act == kClear) : doc->ApplyCharStyle(l->id, a, b, pick, act == kClear);
+         break;
+      case kRedefine: ok = doc->RedefineStyle(para, pick, l->id, at); break;
+      case kDuplicate: ok = doc->DuplicateStyle(para, pick, made, &err); break;
+      case kDelete: ok = doc->DeleteStyle(para, pick); break;
+      default: break;
+      }
+      if (ok)
+         Touch();
+      else
+         refused(undo0);
+   }
+
    // Typing happens in a field under the text; the picture above updates as you type.
+   // Type menu (Photoshop's): OpenType, Numerals, Stylistic Sets, size keys, glyphs, Lorem Ipsum, fonts, spelling.
+   // The range is the editor's selection while typing, else the whole text.
+   std::set<std::string> sSpellIgnore;
+   void TypeRange(const Layer* l, size_t& a, size_t& b)
+   {
+      a = b = std::string::npos;
+      if (l != nullptr && sTextEdit == l->id && sTextSelA < sTextSelB && sTextSelB <= l->text.size())
+      {
+         a = sTextSelA;
+         b = sTextSelB;
+      }
+   }
+   // The Type menu's submenus and their parents (Photoshop Type > OpenType > Numerals / Stylistic Sets): the menu is
+   // drawn from these names, and the self-test reads the paths back.
+   const char* const kTypeSubs[][2] = { { "Type", "" }, { "OpenType", "Type" }, { "Numerals", "OpenType" }, { "Stylistic Sets", "OpenType" }, { "Anti-Alias", "Type" } };
+   std::string TypeMenuPath(const char* leaf)
+   {
+      std::string path;
+      for (int hops = 0; hops < 8 && leaf != nullptr && *leaf != 0; hops++)
+      {
+         const char* parent = nullptr;
+         for (const auto& sub : kTypeSubs)
+            if (std::strcmp(sub[0], leaf) == 0)
+               parent = sub[1];
+         if (parent == nullptr)
+            return "";
+         path = path.empty() ? std::string(leaf) : std::string(leaf) + " > " + path;
+         leaf = parent;
+      }
+      return path;
+   }
+   void TypeMenu(Scene2DNode* doc)
+   {
+      using SN = Scene2DNode;
+      const bool any = doc->HasTextLayer();
+      if (!MenuParts::SubMenu(T(kTypeSubs[0][0]), any))
+         return;
+      Layer* a = Active(doc);
+      const bool text = a != nullptr && a->kind == Kind::Text;
+      std::vector<int> ids;
+      for (int id : sSel)
+         if (const Layer* l = doc->FindLayer(id); l != nullptr && l->kind == Kind::Text)
+            ids.push_back(id);
+      if (ids.empty() && text)
+         ids.push_back(a->id);
+      size_t ra = std::string::npos, rb = std::string::npos;
+      TypeRange(a, ra, rb);
+      SN::RunStyle first;
+      if (text)
+      {
+         const std::vector<SN::TextRun> runs = SN::CharRuns(*a);
+         first = runs[SN::RunAt(runs, ra == std::string::npos ? 0 : ra)].st;
+      }
+      // Warp Text: the warp style and its bend live with the type settings on the Layer tab.
+      if (MenuParts::Item(T("Warp Text..."), nullptr, false, text))
+      {
+         sSel = { a->id };
+         sTab = 1;
+         sSideOpen = true;
+      }
+      // Anti-Alias: how the selected type layers' letter edges are shaded (one setting per layer).
+      if (MenuParts::SubMenu(T(kTypeSubs[4][0]), !ids.empty()))
+      {
+         static const char* const kTypeAA[] = { "None", "Sharp", "Crisp", "Strong", "Smooth" };
+         static const int kTypeAAMode[] = { SN::kTypeAANone, SN::kTypeAASharp, SN::kTypeAACrisp, SN::kTypeAAStrong, SN::kTypeAASmooth };
+         const int now = text ? a->typeAA : -1;
+         for (int i = 0; i < SN::kTypeAACount; i++)
+            if (MenuParts::Choice(T(kTypeAA[i]), now == kTypeAAMode[i]))
+            {
+               PushUndoCheckpoint(T("Anti-Alias"));
+               for (int id : ids)
+                  if (Layer* l = doc->FindLayer(id))
+                     l->typeAA = kTypeAAMode[i];
+               Touch();
+            }
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T(kTypeSubs[1][0]), !ids.empty()))
+      {
+         static const char* kTags[9][2] = { { "liga", "Standard Ligatures" }, { "dlig", "Discretionary Ligatures" },
+                                            { "calt", "Contextual Alternates" }, { "frac", "Fractions" }, { "swsh", "Swash" },
+                                            { "salt", "Stylistic Alternates" }, { "ordn", "Ordinals" }, { "titl", "Titling Alternates" },
+                                            { "ornm", "Ornaments" } };
+         for (const auto& t : kTags)
+            if (MenuParts::Item(T(t[1]), nullptr, SN::FeatureOn(first, t[0])))
+            {
+               PushUndoCheckpoint(t[1]);
+               doc->SetTypeFeature(ids, t[0], -1, ra, rb);
+               Touch();
+            }
+         if (MenuParts::SubMenu(T(kTypeSubs[2][0])))
+         {
+            for (int n = 0; n < (int)SN::Numerals::Count; n++)
+               if (MenuParts::Item(T(SN::NumeralsLabel((SN::Numerals)n)), nullptr, SN::NumeralsOf(first) == (SN::Numerals)n))
+               {
+                  PushUndoCheckpoint(SN::NumeralsLabel((SN::Numerals)n));
+                  doc->SetNumerals(ids, (SN::Numerals)n, ra, rb);
+                  Touch();
+               }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T(kTypeSubs[3][0])))
+         {
+            for (int n = 1; n <= 20; n++)
+            {
+               char tag[8], label[32];
+               std::snprintf(tag, sizeof tag, params::view2d::stylistic_set_tag, n);
+               std::snprintf(label, sizeof label, "%s %d", T("Set"), n);
+               if (MenuParts::Item(label, nullptr, SN::FeatureOn(first, tag)))
+               {
+                  PushUndoCheckpoint(label);
+                  doc->SetTypeFeature(ids, tag, -1, ra, rb);
+                  Touch();
+               }
+            }
+            ImGui::EndMenu();
+         }
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("Kerning"), text))
+      {
+         static const char* kModes[3] = { "Metrics", "Optical", "Off" };
+         for (int m = 0; m < 3; m++)
+            if (MenuParts::Item(T(kModes[m]), nullptr, first.kernMode == m))
+            {
+               PushUndoCheckpoint("Kerning");
+               doc->SetRangeKerning(a->id, ra, rb, m, 0.0f);
+               Touch();
+            }
+         ImGui::EndMenu();
+      }
+      MenuParts::Separator();
+      if (MenuParts::Item(T("Increase Size"), Sc("Shift+Ctrl+."), false, text))
+      {
+         PushUndoCheckpoint("Increase size");
+         doc->StepTypeSize(a->id, ra, rb, params::view2d::type_size_step);
+         Touch();
+      }
+      if (MenuParts::Item(T("Decrease Size"), Sc("Shift+Ctrl+,"), false, text))
+      {
+         PushUndoCheckpoint("Decrease size");
+         doc->StepTypeSize(a->id, ra, rb, -params::view2d::type_size_step);
+         Touch();
+      }
+      if (MenuParts::SubMenu(T("Insert Glyph"), text))
+      {
+         static const char* kGlyphs[] = { "\xE2\x86\x92", "\xE2\x82\xAC", "\xC2\xA9", "\xC2\xAE", "\xE2\x84\xA2", "\xE2\x80\xA2",
+                                          "\xE2\x80\x94", "\xE2\x80\x93", "\xE2\x80\xA6", "\xC2\xB0", "\xC2\xB1", "\xC3\x97" };
+         for (const char* g : kGlyphs)
+            if (MenuParts::Item(g))
+            {
+               size_t at = sTextEdit == a->id ? sTextSelLo : std::string::npos, to = at;
+               if (sTextEdit == a->id && sTextSelA < sTextSelB)
+                  at = sTextSelA, to = sTextSelB;
+               if (sTextEdit != 0)
+                  EndTextEdit(doc);
+               PushUndoCheckpoint("Insert glyph");
+               doc->InsertTypeText(a->id, at, to, g);
+               Touch();
+            }
+         ImGui::EndMenu();
+      }
+      if (MenuParts::Item(T("Paste Lorem Ipsum")))
+      {
+         const int into = text ? a->id : 0;
+         const size_t at = text && sTextEdit == a->id ? sTextSelLo : std::string::npos;
+         if (sTextEdit != 0)
+            EndTextEdit(doc);
+         PushUndoCheckpoint("Paste Lorem Ipsum");
+         const int id = doc->PasteLoremIpsum(into, at);
+         if (id > 0 && into == 0)
+            SelectOnly(id);
+         Touch();
+      }
+      // Point <-> paragraph text, the ink kept in place (Photoshop Type > Convert to Paragraph / Point Text).
+      const bool plain = text && a->typeMode == 0;
+      if (MenuParts::Item(T("Convert to Paragraph Text"), nullptr, false, plain && a->boxW <= 0.0f))
+      {
+         if (sTextEdit != 0)
+            EndTextEdit(doc);
+         PushUndoCheckpoint("Convert to Paragraph Text");
+         doc->ConvertTextKind(a->id, true);
+         Touch();
+      }
+      if (MenuParts::Item(T("Convert to Point Text"), nullptr, false, plain && a->boxW > 0.0f))
+      {
+         if (sTextEdit != 0)
+            EndTextEdit(doc);
+         PushUndoCheckpoint("Convert to Point Text");
+         doc->ConvertTextKind(a->id, false);
+         Touch();
+      }
+      MenuParts::Separator();
+      const std::vector<std::string> missing = doc->MissingFonts();
+      // The active type layer's font warnings, shown as disabled lines above the fix.
+      if (text)
+         for (const std::string& w : doc->TypeWarnings(a->id))
+            MenuParts::Item(w.c_str(), nullptr, false, false);
+      if (MenuParts::Item(T("Replace All Missing Fonts"), nullptr, false, !missing.empty()))
+      {
+         PushUndoCheckpoint("Replace missing fonts");
+         doc->ReplaceMissingFonts({}, params::view2d::fallback_font);
+         Touch();
+      }
+      if (MenuParts::Item(T("Update All Text Layers")))
+      {
+         PushUndoCheckpoint("Update text layers");
+         doc->UpdateAllTextLayers();
+         Touch();
+      }
+      if (MenuParts::Item(T("Save Default Type Styles"), nullptr, false, text))
+         doc->SaveDefaultTypeStyle(a->id);
+      if (MenuParts::Item(T("Load Default Type Styles"), nullptr, false, text && doc->HasDefaultTypeStyle()))
+      {
+         PushUndoCheckpoint("Load default type styles");
+         doc->LoadDefaultTypeStyle(a->id);
+         Touch();
+      }
+      MenuParts::Separator();
+      if (MenuParts::SubMenu(T("Check Spelling"), any))
+      {
+         const std::vector<SN::Misspelling> bad = doc->CheckSpelling(ids, sSpellIgnore);
+         if (bad.empty())
+            MenuParts::Item(T("No misspelled words"), nullptr, false, false);
+         for (size_t i = 0; i < bad.size() && i < params::view2d::spell_menu_max; i++)
+         {
+            const SN::Misspelling& m = bad[i];
+            if (!MenuParts::SubMenu((m.word + "##v2dsp" + std::to_string(i)).c_str()))
+               continue;
+            for (const std::string& sg : m.suggestions)
+            {
+               if (MenuParts::Item((std::string(T("Change to")) + " " + sg).c_str()))
+               {
+                  PushUndoCheckpoint("Change spelling");
+                  doc->SpellChange(m.layer, m.start, m.end, m.word, sg);
+                  Touch();
+               }
+               if (MenuParts::Item((std::string(T("Change All to")) + " " + sg).c_str()))
+               {
+                  PushUndoCheckpoint("Change all spelling");
+                  doc->SpellChangeAll(ids, m.word, sg);
+                  Touch();
+               }
+            }
+            MenuParts::Separator();
+            if (MenuParts::Item(T("Ignore All")))
+               sSpellIgnore.insert(m.word);
+            if (MenuParts::Item(T("Add to Dictionary")))
+               SN::AddToDictionary(m.word);
+            ImGui::EndMenu();
+         }
+         ImGui::EndMenu();
+      }
+      ImGui::EndMenu();
+   }
+
    void DrawTextEditor(Scene2DNode* doc)
    {
       Layer* l = doc->FindLayer(sTextEdit);
@@ -6563,7 +8948,7 @@ namespace
          if (sTextStep)
             PushUndoCheckpoint("Edit text");   // before the layer takes the new text
          sTextStep = false;
-         l->text = sTextBuf;
+         Scene2DNode::EditRunText(*l, sTextBuf, sTextSelLo);   // the new text takes the style before the caret
          Touch();
          doc->LayerBox(*l, bw, bh);
       }
@@ -6571,10 +8956,16 @@ namespace
       {
          // The caret where the cursor is, and the selection behind the glyphs.
          UpdateTextMarks(doc, *l, bw, bh, st->GetCursorPos(), st->GetSelectionStart(), st->GetSelectionEnd());
+         {
+            const int c0 = st->GetCursorPos(), s0 = st->GetSelectionStart(), s1 = st->GetSelectionEnd();
+            sTextSelA = (size_t)std::max(0, std::min(s0, s1));
+            sTextSelB = (size_t)std::max(0, std::max(s0, s1));
+            sTextSelLo = s0 != s1 ? sTextSelA : (size_t)std::max(0, c0);
+         }
          for (const std::array<float, 4>& r : sTextMarks.sel)
             dl->AddQuadFilled(BoxScreen(doc, *l, r[0], r[1]), BoxScreen(doc, *l, r[2], r[1]), BoxScreen(doc, *l, r[2], r[3]),
                               BoxScreen(doc, *l, r[0], r[3]), Hex(kOutline, tok::view2d_fill_alpha));
-         if (std::fmod(ImGui::GetTime(), (double)tok::motion_s_blink_period) < tok::motion_s_blink_on)
+         if (std::fmod(AnimNow(), (double)tok::motion_s_blink_period) < tok::motion_s_blink_on)
             dl->AddLine(BoxScreen(doc, *l, sTextMarks.caret[0], sTextMarks.caret[1]),
                         BoxScreen(doc, *l, sTextMarks.caret[0], sTextMarks.caret[2]), Hex(kOutline), tok::stroke_caret);
       }
@@ -6612,9 +9003,39 @@ namespace
    }
 
    // ui-content-begin: 2D canvas: the document and its on-canvas guides, handles and cursors
+   void LiveSelDialogs(Scene2DNode* doc);
+   void LiveClose(Scene2DNode* doc, bool keep);
+   bool RangeClick(Scene2DNode* doc, ImVec2 at, bool add, bool sub);
+   void LivePreview(Scene2DNode* doc);
+   void LiveOpen(Scene2DNode* doc, int which);
+   bool V2DepthTick(Scene2DNode* doc);
    void DrawCanvas(Scene2DNode* doc, ImVec2 size)
    {
       ImGuiIO& io = ImGui::GetIO();
+      // An object selection waiting for the picture's analysis lands here once it is ready.
+      AiSelect::Tick(ImGui::GetTime());
+      if (doc->AiSelectPoll())
+      {
+         if (sObjSoftPending)
+            doc->ModifySelection(4, 2);
+         sObjSoftPending = false;
+         Touch();
+      }
+      else if (sObjSoftPending && !doc->AiSelectWaiting())
+         sObjSoftPending = false;   // the analysis failed or found nothing: nothing to soften
+      if (sLiveDlg == 1 && doc->LiveBaseChanged())
+      {
+         LivePreview(doc);   // an object click or Select Subject inside Select and Mask changed what it refines
+         Touch();
+      }
+      if (doc->LensDepthPoll())   // a Lens Blur layer's depth map landed
+         Touch();
+      if (sLiveDlg == 0 && V2DepthTick(doc))   // an agent's Depth Select whose map was still being made
+         Touch();
+      EnsureFirstSnapshot(doc);   // Photoshop keeps the opened state as the first snapshot, named after the document
+      // A live selection dialog whose bar is gone (another tool, another panel layout) is cancelled.
+      if (sLiveDlg != 0 && ImGui::GetFrameCount() - sLiveFrame > 2)
+         LiveClose(doc, false);
       const ImVec2 mn = ImGui::GetCursorScreenPos();
       // Chips drawn over the canvas later in the frame (Rasterize?) must be able to take the hover and the click.
       ImGui::SetNextItemAllowOverlap();
@@ -6649,6 +9070,27 @@ namespace
             if (any && MenuParts::Item(T("Copy Merged"), Sc("Shift+Ctrl+C"))) sPending.what = Pending::CopyMerged;
             if (MenuParts::Item(T("Paste"), Sc("Ctrl+V"))) sPending.what = Pending::Paste;
             if (any && MenuParts::Item(T("Duplicate"), Sc("Ctrl+J"))) sPending.what = Pending::Duplicate;
+            if (any && MenuParts::SubMenu(T("Duplicate To")))
+            {
+               // Photoshop's Duplicate Layer > Destination: another open document, or a new one.
+               const GraphNode* self = DocGraphNode();
+               for (GraphNode& gn : gNodes)
+                  if (&gn != self && dynamic_cast<Scene2DNode*>(gn.node.get()) != nullptr)
+                     if (MenuParts::Item((DocLabel(&gn) + "##v2ddupto" + std::to_string(gn.uid)).c_str()))
+                     {
+                        sPending.what = Pending::DupToDoc;
+                        sPending.uid = gn.uid;
+                     }
+               MenuParts::Separator();
+               if (MenuParts::Item(T("New Document")))
+               {
+                  sPending.what = Pending::DupToDoc;
+                  sPending.uid = 0;
+               }
+               ImGui::EndMenu();
+            }
+            MenuParts::Check(T("Add \"copy\" to Copies"), &Scene2DNode::sCopySuffix);
+            MenuParts::Check(T("Default Masks on Fill Layers"), &Scene2DNode::sDefaultFillMasks);
             if (SelectionActsOnPixels(doc))
                if (MenuParts::Item(T("Layer via Cut"), Sc("Shift+Ctrl+J")))
                {
@@ -6722,6 +9164,7 @@ namespace
                         if (pk->type != Shape::kSvg && MenuParts::SubMenu(T("Deform Shape")))
                         {
                            if (MenuParts::Item(T("Subdivide Path"))) { PushUndoCheckpoint("Subdivide path"); Scene2DNode::SubdividePath(*pk); sTool = kNode; Touch(); }
+                           if (pk->type == Shape::kPath && MenuParts::Item(T("Simplify Path"))) { PushUndoCheckpoint("Simplify path"); Scene2DNode::SimplifyShape(*pk, 1.0f); sTool = kNode; Touch(); }
                            if (MenuParts::Item(T("Wave"))) { PushUndoCheckpoint("Wave deform"); Scene2DNode::DeformShape(*pk, 0, 18.0f, 2.0f); sTool = kNode; Touch(); }
                            if (MenuParts::Item(T("Roughen"))) { PushUndoCheckpoint("Roughen deform"); Scene2DNode::DeformShape(*pk, 1, 10.0f, 2.0f); sTool = kNode; Touch(); }
                            if (MenuParts::Item(T("Twist"))) { PushUndoCheckpoint("Twist deform"); Scene2DNode::DeformShape(*pk, 2, 24.0f, 1.5f); sTool = kNode; Touch(); }
@@ -6757,6 +9200,9 @@ namespace
                {
                   if (!k->HasPixelMask() && MenuParts::Item(T("Add Layer Mask")))
                      sPending.what = doc->HasSelection() ? Pending::MaskFromSel : Pending::AddMask;
+                  if (!k->HasPixelMask() && doc->HasSelection() && MenuParts::Item(T("Hide Selection"))) sPending.what = Pending::HideSel;
+                  if (k->kind == Kind::Paint && MenuParts::Item(T("Mask from Transparency"))) sPending.what = Pending::MaskFromAlpha;
+                  if (MenuParts::Item(T("Mask All Objects"), nullptr, false, !doc->AiSelectWaiting())) sPending.what = Pending::MaskObjects;
                   if (k->HasPixelMask() && MenuParts::Item(T("Delete Layer Mask"))) sPending.what = Pending::RemoveMask;
                }
                MenuParts::Separator();
@@ -6764,6 +9210,7 @@ namespace
             NodeChoiceMenu(T("Add Node as Layer"), doc, Pending::AddNode, 0);
             MenuParts::Separator();
             if (any && MenuParts::Item(T("Group"), Sc("Ctrl+G"))) sPending.what = Pending::Group;
+            LinkItems(doc);
             // Arrange as one submenu, as Photoshop's Layer > Arrange and Affinity's Arrange.
             if (any && MenuParts::SubMenu(T("Arrange")))
             {
@@ -6771,10 +9218,22 @@ namespace
                if (MenuParts::Item(T("Bring Forward"), Sc("Ctrl+]"))) Restack(doc, 1);
                if (MenuParts::Item(T("Send Backward"), Sc("Ctrl+["))) Restack(doc, 0);
                if (MenuParts::Item(T("Send to Back"), Sc("Shift+Ctrl+["))) Restack(doc, 2);
+               if (MenuParts::Item(T("Reverse"), nullptr, false, sSel.size() > 1))
+               {
+                  const size_t undo0 = gUndoStack.size();
+                  PushUndoCheckpoint("Reverse layers");
+                  if (!doc->ReverseLayers(sSel))
+                     RollbackUndoTo(undo0);
+                  Touch();
+               }
                ImGui::EndMenu();
             }
             MenuParts::Separator();
             SelectionMenu(doc);
+            PathsMenu(doc);
+            TypeMenu(doc);
+            SnapshotsMenu(doc);
+            PhotoMenus(doc);
             if (MenuParts::Item(T("Select All Layers"), Sc("Ctrl+A")))
             {
                sSel.clear();
@@ -6783,6 +9242,14 @@ namespace
                      sSel.push_back(l.id);
             }
             if (MenuParts::Item(T("Trim Transparent Edges"))) TrimDocument(doc);
+            if (MenuParts::Item(T("Trim Top Left Colour"))) TrimByCornerColour(doc, false);
+            if (MenuParts::Item(T("Trim Bottom Right Colour"))) TrimByCornerColour(doc, true);
+            if (!sSel.empty() && MenuParts::Item(T("Crop and Straighten Photos")))
+            {
+               PushUndoCheckpoint("Crop and Straighten Photos");
+               if (doc->StraightenPhotos(sSel.back()) == 0)
+                  gUndoStack.pop_back();
+            }
             if (MenuParts::Item(T("Fit on Screen"), Sc("Ctrl+0"))) FitView(doc);
             if (MenuParts::Item(T("Actual Pixels"), Sc("Ctrl+1")))
             {
@@ -6806,6 +9273,10 @@ namespace
       
          }
       }
+      SnapshotNameDialog(doc);   // outside the menu, which has closed by the time it shows
+      PresetRenameDialog();
+      AskDialog(doc);
+      GroupOptionsDialog(doc);
       const ImVec2 mp = ImGui::GetIO().MousePos;
       const bool inEditor = sTextEdit != 0 && mp.x >= sEditMn.x && mp.x <= sEditMx.x && mp.y >= sEditMn.y && mp.y <= sEditMx.y;
       const bool onAsk = sRasterAsk != 0 && mp.x >= sRasterAskMn.x && mp.x <= sRasterAskMx.x && mp.y >= sRasterAskMn.y && mp.y <= sRasterAskMx.y;
@@ -6844,7 +9315,7 @@ namespace
             DrawChecker(dl, a, b);
       }
       const ImVec2 uv[4] = { ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 0), ImVec2(0, 0) };
-      if (const unsigned tex = doc->GetOutputTexture())
+      if (const unsigned tex = ProofTexture(doc, sProof, sGamut, sProofTarget))
       {
          // Magnified past 2x the picture shows its pixels as squares (nearest), then the sampler goes back to smooth
          // for every other user of the texture.
@@ -6878,15 +9349,19 @@ namespace
          }
       }
       // The selection's marching ants, or the red quick mask, over the picture.
-      if ((doc->HasSelection() || doc->quickMask) && !(doc->HasSelection() && DrawScreenAnts(dl, doc)))
-         if (const unsigned ants = doc->SelectionOverlay((float)ImGui::GetTime(), doc->quickMask))
+      // Mask view: it ends when its layer stops being the active one or loses its mask.
+      if (MaskViewLayer(doc) != 0)
+         if (const unsigned mv = doc->MaskViewTexture(sMaskView))
+            Thumb::AddQuad(dl, (ImTextureID)(intptr_t)mv, pq[0], pq[1], pq[2], pq[3], uv[0], uv[1], uv[2], uv[3]);
+      if (sExtras && (doc->HasSelection() || doc->quickMask) && !(doc->HasSelection() && DrawScreenAnts(dl, doc)))
+         if (const unsigned ants = doc->SelectionOverlay((float)AnimNow(), doc->quickMask))
             Thumb::AddQuad(dl, (ImTextureID)(intptr_t)ants, pq[0], pq[1], pq[2], pq[3], uv[0], uv[1], uv[2], uv[3]);
       if (ViewTurned())
          dl->AddPolyline(pq, tok::view2d_line_num_points_md, tok::U32(tok::canvas_shade, tok::view2d_canvas_shade_alpha), ImDrawFlags_Closed, 1.0f);
       else
          dl->AddRect(ImVec2(a.x - tok::space_0_25, a.y - tok::space_0_25), ImVec2(b.x + tok::space_0_25, b.y + tok::space_0_25), tok::U32(tok::canvas_shade, tok::view2d_canvas_shade_alpha));
 
-      if (d.grid && d.gridSize > 0.0f)
+      if (sExtras && d.grid && d.gridSize > 0.0f)
       {
          const float sub = d.gridSize / (float)std::max(1, d.gridSubdiv);
          if (sub * sZoom >= 4.0f)
@@ -6899,12 +9374,24 @@ namespace
                dl->AddLine(ToScreen(doc, 0, y), ToScreen(doc, (float)d.w, y), Hex(kGrid, n % std::max(tok::view2d_grid_shade, d.gridSubdiv) == 0 ? tok::view2d_canvas_line_alpha_lg : tok::view2d_canvas_line_alpha_sm));
          }
       }
-      if (d.guidesOn)
+      if (sExtras && d.guidesOn)
       {
-         for (float g : d.guidesX)
-            dl->AddLine(ToScreen(doc, g, -tok::view2d_to_screen_y), ToScreen(doc, g, tok::view2d_to_screen_y), Hex(kGuide));
-         for (float g : d.guidesY)
-            dl->AddLine(ToScreen(doc, -tok::view2d_to_screen_y, g), ToScreen(doc, tok::view2d_to_screen_y, g), Hex(kGuide));
+         // The selected guide (View > Guides > Edit Selected Guides) draws heavier.
+         auto guideW = [&](bool rowY, int i) { return sGuideSelAxis == (int)rowY && sGuideSel == i ? tok::stroke_scale_2 : tok::stroke_scale_1; };
+         for (int i = 0; i < (int)d.guidesX.size(); i++)
+            dl->AddLine(ToScreen(doc, d.guidesX[i], -tok::view2d_to_screen_y), ToScreen(doc, d.guidesX[i], tok::view2d_to_screen_y), Hex(kGuide), guideW(false, i));
+         for (int i = 0; i < (int)d.guidesY.size(); i++)
+            dl->AddLine(ToScreen(doc, -tok::view2d_to_screen_y, d.guidesY[i]), ToScreen(doc, tok::view2d_to_screen_y, d.guidesY[i]), Hex(kGuide), guideW(true, i));
+      }
+      // View > Show > Target Path: the Work Path's outline.
+      if (const Scene2DNode::DocPath* wp = sExtras && sShowTargetPath ? doc->FindPath(Scene2DNode::kWorkPath) : nullptr)
+      {
+         std::vector<std::vector<float>> lines;
+         std::vector<int> ops;
+         Scene2DNode::PathPolylines(*wp, lines, ops);
+         for (const std::vector<float>& ln : lines)
+            for (size_t k = 0; k + 3 < ln.size(); k += 2)
+               dl->AddLine(ToScreen(doc, ln[k], ln[k + 1]), ToScreen(doc, ln[k + 2], ln[k + 3]), Hex(kGuide));
       }
 
       // Symmetry guides while a painting tool is up: the mirror axes, or the radial spokes, through the centre.
@@ -7213,7 +9700,27 @@ namespace
          sPenN = 0;
       else if (sTool == kBrush && !sSurfaceStroke)
          DrawPredicted(doc, dl);
-      if (hovered && !panTool && BrushTool(sTool) && ((!io.KeyAlt && (sOp.kind == 0 || sOp.kind == 7)) || sOp.kind == 28 ||
+      if (sTool == kInpaint && !sRemoveQueue.empty())
+      {
+         // The Remove strokes, waiting or under way, in a see-through red.
+         dl->PushClipRect(sViewMn, sViewMx, true);
+         const ImU32 ink = Hex(kRemoveInk, tok::view2d_pt_col_color_alpha_mul);
+         for (const Scene2DNode::RemoveStroke& st : sRemoveQueue)
+         {
+            const size_t n = st.Points();
+            if (n == 1)
+               dl->AddCircleFilled(ToScreen(doc, st.X(0), st.Y(0)), st.Radius() * sZoom, ink);
+            ImVec2 last = n > 0 ? ToScreen(doc, st.X(0), st.Y(0)) : ImVec2();
+            for (size_t k = 1; k < n; k++)
+            {
+               const ImVec2 here = ToScreen(doc, st.X(k), st.Y(k));
+               dl->AddLine(last, here, ink, st.size * sZoom);
+               last = here;
+            }
+         }
+         dl->PopClipRect();
+      }
+      if (hovered && !panTool && BrushTool(sTool) && ((!io.KeyAlt && (sOp.kind == 0 || sOp.kind == 7 || sOp.kind == 29 || sOp.kind == 30)) || sOp.kind == 28 ||
                                                       (sizeDragHint && sOp.kind == 0)))
       {
          dl->PushClipRect(sViewMn, sViewMx, true);
@@ -7255,18 +9762,19 @@ namespace
       {
          // Curves / Hue from the picture: the tone (or hue) under the pointer is what the drag moves.
          float c[3] = { 0, 0, 0 };
-         doc->Pick(sMouseDoc.x, sMouseDoc.y, c, 3, 0);
+         const bool under = sAdjPick.point != 0 && PickUnderAdj(doc, sAdjPick.key, sMouseDoc.x, sMouseDoc.y, c, 3);
+         if (!under)
+            doc->Pick(sMouseDoc.x, sMouseDoc.y, c, 3, 0);
          const int key = sAdjPick.key;
          BeginOp(doc, 23, mouse, "Adjust from picture");
          if (!WithAdjKey(doc, key, [&](auto& x)
          {
             if (sAdjPick.point != 0 && (x.adjType == Scene2DNode::kAdjLevels || x.adjType == Scene2DNode::kAdjCurves))
             {
-               float disp[3] = { c[0], c[1], c[2] };
-               if (doc->Doc().linear)
-                  for (float& v : disp)
-                     v = ColorSpace::LinearToSrgb(v);
-               Scene2DNode::PointFromPick(x.adjType, x.adjAmt, x.levels, x.levelsCh, x.adjP, x.curve, x.curveCh, disp, sAdjPick.point);
+               // The picture's working values: Levels and Curves run on them (linear in a linear document), so
+               // the point is set from the same values it will act on.
+               const float disp[3] = { c[0], c[1], c[2] };
+               Scene2DNode::PointFromPick(x.adjType, x.adjAmt, x.levels, x.levelsCh, x.adjP, x.curve, x.curveCh, disp, sAdjPick.point, under);
                Touch();
                sAdjPick = AdjPick();
                sOp = Op();
@@ -7308,12 +9816,17 @@ namespace
          // gradient, clone and shape tools keep the active layer: they add, they do not edit what is there.
          // Click tools find the layer under the click. Stroke tools (brush, retouch) stay on the active layer, as in
          // Photoshop, where only Move auto-selects: a blur stroke that starts beside a word must not jump to the page.
+         // Color Range's eyedropper takes the click before any tool.
+         const bool rangePick = !(inRulerTop || inRulerLeft) && RangeClick(doc, sMouseDoc, io.KeyShift, io.KeyAlt);
          const bool targets = sTool == kWand || sTool == kFill || sTool == kEraser || sTool == kFloodErase || sTool == kBgErase ||
                               sTool == kBlemish || sTool == kObjectSel || sTool == kPerspective ||
                               (sTool == kMeshWarp && !NearMeshHandle(doc, mouse));
-         if (targets && !(inRulerTop || inRulerLeft) && !io.KeyAlt && !sEditMask && !doc->quickMask)
+         if (targets && !rangePick && !(inRulerTop || inRulerLeft) && !io.KeyAlt && !MaskEditing() && !doc->quickMask)
             ToolTargetAt(doc, sMouseDoc);
-         if (inRulerTop || inRulerLeft)
+         if (rangePick)
+         {
+         }
+         else if (inRulerTop || inRulerLeft)
          {
             // A guide pulled from a ruler: the top ruler makes a horizontal one.
             BeginOp(doc, 6, mouse, "Add guide");
@@ -7338,6 +9851,8 @@ namespace
          {
             sCloneSrc = sMouseDoc;
             sHaveCloneSrc = true;
+            sCloneDocUid = sDocUid;
+            sCloneLayer = sSel.empty() ? 0 : sSel.back();
             sCloneOffsetSet = false;
             // The Sample setting stays as picked: Current layer copies that layer even where it is empty, so the
             // preview, the live stroke, the commit and undo all read the same source (Photoshop).
@@ -7387,7 +9902,7 @@ namespace
                Touch();
             }
          }
-         else if (sTool == kPatch && !doc->HasSelection())
+         else if ((sTool == kPatch || sTool == kCAMove) && !doc->HasSelection())
          {
             // Patch with nothing selected draws the area to mend freehand first (Photoshop's and Affinity's patch
             // tool); the next drag moves it onto clean pixels.
@@ -7397,10 +9912,12 @@ namespace
             sOp.path = { sMouseDoc.x, sMouseDoc.y };
             sOp.start = mouse;
          }
-         else if (sTool == kObjectSel || sTool == kPatch || sTool == kMeasure)
+         else if (sTool == kObjectSel || sTool == kPatch || sTool == kCAMove || sTool == kMeasure)
          {
+            if (sCam.doc == doc)
+               CamEnd(true);   // a new drag lands the held one first
             sOp = Op();
-            sOp.kind = sTool == kObjectSel ? 24 : sTool == kPatch ? 25 : 26;
+            sOp.kind = sTool == kObjectSel ? 24 : (sTool == kPatch || sTool == kCAMove) ? 25 : 26;
             sOp.docStart = sMouseDoc;
             sOp.start = mouse;
             sOp.selOp = SelOpFor(io);
@@ -7446,6 +9963,9 @@ namespace
             sOp.docStart = sMouseDoc;
             sOp.start = mouse;
             sOp.selOp = SelOpFor(io);
+            // New, pressed inside the selection: the drag moves the outline only (Photoshop).
+            if (sOp.selOp == Scene2DNode::kSelNew && doc->SelectionAt((int)std::floor(sMouseDoc.x), (int)std::floor(sMouseDoc.y)) > 0.0f)
+               sOp.kind = 31;
          }
          else if (sTool == kLasso && sLassoKind == 1)
          {
@@ -7482,16 +10002,33 @@ namespace
             const int h = HoverCropHandle(doc, mouse);
             sOp = Op();
             sOp.start = mouse;
+            sOp.docStart = sMouseDoc;
             std::copy(sCrop, sCrop + 4, sOp.crop0);
             std::copy(sCrop, sCrop + 4, sOp.cropWas);
-            if (h >= 0)
+            std::copy(std::begin(sCropQuad), std::end(sCropQuad), sOp.quadWas);
+            if (sCropPersp)
+            {
+               // Perspective: corners and the quad drag; a press elsewhere does nothing.
+               if (h >= 0)
+               {
+                  sOp.kind = 5;
+                  sOp.cropHandle = h;
+               }
+            }
+            else if (sCropStraighten)
+            {
+               sOp.kind = 5;
+               sOp.cropHandle = kCropStraightenDrag;
+            }
+            else if (h >= 0)
             {
                sOp.kind = 5;
                sOp.cropHandle = h;
             }
             else
             {
-               // A fresh box from where the drag starts.
+               // A fresh box from where the drag starts, level.
+               sCropAngle = 0.0f;
                sOp.kind = 5;
                sOp.cropHandle = 4;
                sOp.crop0[0] = sOp.crop0[2] = std::round(sMouseDoc.x);
@@ -7565,6 +10102,8 @@ namespace
                BeginOp(doc, 6, mouse, "Move guide");
                sOp.guideAxis = guideAxis;
                sOp.guideIndex = hoverGuide;
+               sGuideSel = hoverGuide;
+               sGuideSelAxis = guideAxis;
             }
             else if (!(io.KeyCtrl || io.KeySuper) && !FreeTransformOn(doc) && doc->HasSelection() &&
                      doc->SelectionAt((int)std::floor(sMouseDoc.x), (int)std::floor(sMouseDoc.y)) > 0.0f && CanLift(doc))
@@ -7575,7 +10114,7 @@ namespace
                if (LiftSelection(doc))
                   BeginOp(doc, 1, mouse, nullptr);
                else
-                  gUndoStack.resize(undo0);
+                  RollbackUndoTo(undo0);
             }
             else
             {
@@ -7643,6 +10182,8 @@ namespace
             WarpActive(doc, mouse);
          else if (sOp.kind == 27)
             MeshDrag(doc);
+         else if (sOp.kind == 31)
+            DragOutline(doc, mouse);
          else if (sOp.kind == 26)
          {
             sMeasureA = sOp.docStart;
@@ -7676,6 +10217,35 @@ namespace
                ZoomAt(doc, std::exp((mouse.x - sOp.start.x) * tok::view2d_exp_reach), sOp.start);
             }
          }
+         else if (sOp.kind == 32)
+         {
+            const float r = sRefineBrushSize * 0.5f, gap = std::max(1.0f, r * 0.5f);
+            const float dx = sMouseDoc.x - sRefineLast.x, dy = sMouseDoc.y - sRefineLast.y, len = std::hypot(dx, dy);
+            for (int k = 1; (float)k * gap <= len; k++)
+            {
+               const float t = (float)k * gap / len;
+               doc->LiveRefineDab(sRefineLast.x + dx * t, sRefineLast.y + dy * t, r, io.KeyAlt);
+            }
+            if (len >= gap)
+               sRefineLast = ImVec2(sRefineLast.x + dx * (std::floor(len / gap) * gap / len), sRefineLast.y + dy * (std::floor(len / gap) * gap / len));
+         }
+         else if (sOp.kind == 30)
+         {
+            if (!sRemoveQueue.empty())
+               sRemoveQueue.back().Add(sMouseDoc.x, sMouseDoc.y);
+         }
+         else if (sOp.kind == 29)
+         {
+            const float r = sSelBrush.size * 0.5f, gap = std::max(1.0f, r * 0.5f);
+            const float dx = sMouseDoc.x - sQuickLast.x, dy = sMouseDoc.y - sQuickLast.y, len = std::hypot(dx, dy);
+            for (int k = 1; (float)k * gap <= len; k++)
+            {
+               const float t = (float)k * gap / len;
+               doc->QuickSelectDab(sQuickLast.x + dx * t, sQuickLast.y + dy * t, r, ImGui::GetIO().KeyAlt != sSelBrushSub);
+            }
+            if (len >= gap)
+               sQuickLast = ImVec2(sQuickLast.x + dx * (std::floor(len / gap) * gap / len), sQuickLast.y + dy * (std::floor(len / gap) * gap / len));
+         }
          else if (sOp.kind == 7)
          {
             if (sSurfaceStroke)
@@ -7685,7 +10255,9 @@ namespace
                if (sTool == kBrush)
                   doc->PaintFollow(sBrush);
                const float pen = PenNow(doc);
-               doc->PaintTo(sMouseDoc.x, sMouseDoc.y, pen);
+               if (sOp.snapStage <= 0)
+                  doc->PaintTo(sMouseDoc.x, sMouseDoc.y, pen);
+               ShapeSnapTrack(doc);
                doc->PaintTick(ImGui::GetIO().DeltaTime);
                if (!sGroupStrokeIds.empty())
                   sGroupStrokePts.push_back({ sMouseDoc.x, sMouseDoc.y, pen });
@@ -7738,7 +10310,7 @@ namespace
                std::copy(c, c + 3, sOp.selOp == 1 ? sBg : sFg);
             else
                doc->Pick(sMouseDoc.x, sMouseDoc.y, sOp.selOp == 1 ? sBg : sFg, sPickSize,
-                         sPickLayer && a != nullptr && a->kind == Kind::Paint ? a->id : 0);
+                         sPickLayer && a != nullptr && a->kind == Kind::Paint ? a->id : 0, sZoom);
          }
          else if (sOp.kind == 6)
          {
@@ -7751,10 +10323,34 @@ namespace
          {
             if (sOp.kind == 7)
                EndStroke(doc);
+            else if (sOp.kind == 29)
+            {
+               doc->QuickSelectEnd(sSelBrushEnhance ? params::view2d::enhance_radius : 0.0f, params::view2d::enhance_smooth);
+               Touch();
+            }
+            else if (sOp.kind == 30 && sRemoveEach)
+               RunRemove(doc);
+            else if (sOp.kind == 32)
+            {
+               LivePreview(doc);   // the brush's edge shows once the stroke ends
+               Touch();
+            }
             else if (sOp.kind == 19 && std::fabs(mouse.x - sOp.start.x) < tok::view2d_canvas_limit_sm)
                ZoomAt(doc, io.KeyAlt ? 0.5f : tok::view2d_zoom_at_ratio, mouse);
+            else if (sOp.kind == 5 && sOp.cropHandle == kCropStraightenDrag)
+            {
+               if (std::hypot(sMouseDoc.x - sOp.docStart.x, sMouseDoc.y - sOp.docStart.y) >= tok::view2d_canvas_limit_sm)
+                  sCropAngle = StraightenAngle(sOp.docStart.x, sOp.docStart.y, sMouseDoc.x, sMouseDoc.y);
+               sCropStraighten = false;
+            }
             else if (sOp.kind == 5 && !CropBoxOk())
-               std::copy(sOp.cropWas, sOp.cropWas + 4, sCrop);   // a click without a drag keeps the box there was
+            {
+               // A click without a drag keeps the box there was; a quad dragged inside out springs back.
+               std::copy(sOp.cropWas, sOp.cropWas + 4, sCrop);
+               std::copy(std::begin(sOp.quadWas), std::end(sOp.quadWas), sCropQuad);
+            }
+            else if (sOp.kind == 12 && sOp.made && sShapePathMode)
+               ShapeItemToWorkPath(doc);
             else if (sOp.kind == 13)
             {
                Layer* pl = Active(doc);
@@ -7764,12 +10360,30 @@ namespace
             }
             else if (sOp.kind == 17)
                MarqueeLayers(doc, sOp.docStart, sMouseDoc, true);   // the press already cleared it unless Shift
-            else if (sOp.kind == 24 && std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) >= tok::view2d_canvas_limit_sm)
+            else if (sOp.kind == 24)
             {
+               // With the "select" pack a click takes the object under it and a drag the thing in the box (SAM);
+               // without it the classic box tool, which needs a drag.
+               const bool dragged = std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) >= tok::view2d_canvas_limit_sm;
                Layer* al = Active(doc);
-               SelStep("Object selection");
-               doc->SelectObject(sOp.docStart.x, sOp.docStart.y, sMouseDoc.x, sMouseDoc.y, sOp.selOp, sAllLayers, al != nullptr ? al->id : 0);
-               if (sObjSoft)
+               const int layerId = al != nullptr ? al->id : 0;
+               const float ex = dragged ? sMouseDoc.x : sOp.docStart.x, ey = dragged ? sMouseDoc.y : sOp.docStart.y;
+               int ai = 0;
+               if (dragged || AiSelect::Available())
+               {
+                  SelStep("Object selection");
+                  ai = doc->SelectObjectAi(sOp.docStart.x, sOp.docStart.y, ex, ey, sOp.selOp, sAllLayers, layerId);
+                  if (ai == 0 && dragged)
+                     doc->SelectObject(sOp.docStart.x, sOp.docStart.y, sMouseDoc.x, sMouseDoc.y, sOp.selOp, sAllLayers, layerId);
+               }
+               else
+               {
+                  // No pack and a click: the shape (or colour patch) under it.
+                  SelStep("Object selection");
+                  ai = doc->SelectObjectPoint(sOp.docStart.x, sOp.docStart.y, sOp.selOp, sAllLayers, layerId) ? 1 : 0;
+               }
+               sObjSoftPending = sObjSoft && ai == 2;
+               if (sObjSoft && ai != 2 && (ai == 1 || dragged))
                   doc->ModifySelection(4, 2);
             }
             else if (sOp.kind == 25 && doc->HasSelection() && std::hypot(mouse.x - sOp.start.x, mouse.y - sOp.start.y) >= tok::view2d_canvas_limit_sm &&
@@ -7778,7 +10392,27 @@ namespace
                // The selection is mended from where it was dragged to.
                LivePixelCopy(doc);
                Layer* al = Active(doc);
-               if (al != nullptr && al->kind == Kind::Paint)
+               const float cdx = sMouseDoc.x - sOp.docStart.x, cdy = sMouseDoc.y - sOp.docStart.y;
+               if (sTool == kCAMove && sCamTransform)
+               {
+                  // Transform On Drop: held, with a preview, until Enter.
+                  CamDropPreview();
+                  sCam.doc = doc;
+                  sCam.p = CamParamsNow(cdx, cdy);
+               }
+               else if (sTool == kCAMove)
+                  CamApply(doc, CamParamsNow(cdx, cdy));
+               else if (sPatchCa)
+               {
+                  // Content-aware patch: mended from the content there, or (selection is source) its content
+                  // copied there.
+                  Scene2DNode::CamParams p = CamParamsNow(cdx, cdy);
+                  p.extend = true;
+                  p.sampleAll = false;
+                  p.patch = !sPatchSrc;
+                  CamApply(doc, p);   // selection is source: the selection goes with the copy
+               }
+               else if (al != nullptr && al->kind == Kind::Paint)
                {
                   PushUndoCheckpoint("Patch selection");
                   const float pdx = sMouseDoc.x - sOp.docStart.x, pdy = sMouseDoc.y - sOp.docStart.y;
@@ -7793,6 +10427,11 @@ namespace
             else if (sOp.kind == 8 && std::hypot(mouse.x - ToScreen(doc, sOp.docStart.x, sOp.docStart.y).x,
                                                  mouse.y - ToScreen(doc, sOp.docStart.x, sOp.docStart.y).y) > tok::view2d_canvas_limit_xs)
                GradientTo(doc, sOp.docStart, sMouseDoc);
+            else if (sOp.kind == 31 && !sOp.made)
+            {
+               SelStep("Deselect");   // a click inside it without a drag drops it, as outside
+               doc->Deselect();
+            }
             else if (sOp.kind == 9)
             {
                // A click without a drag drops the selection, as in every image editor.
@@ -7844,6 +10483,7 @@ namespace
          DrawTextEditor(doc);
       DrawRasterAsk(doc);
       DrawFillDialog(doc);
+      DrawTraceDialog(doc);
    }
    // ui-content-end
 
@@ -7918,7 +10558,30 @@ namespace
             Touch();
          }
       }
+      // Select > Grow / Similar: the selected colours, within the Magic Wand's tolerance, next to it or anywhere.
+      static const char* kGrow[2] = { "Grow##v2dgrow", "Similar##v2dsimilar" };
+      static const char* kGrowTips[2] = { "Grow: add the touching pixels that match a selected colour (Magic Wand tolerance)",
+                                           "Similar: add every pixel that matches a selected colour (Magic Wand tolerance)" };
+      for (int i = 0; i < 2; i++)
+      {
+         FormParts::Inline(0.0f, tok::space_1);
+         if (TextChip(L(kGrow[i]), false, T(kGrowTips[i])))
+         {
+            Layer* al = Active(doc);
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint(i == 0 ? "Grow" : "Similar");
+            if (doc->GrowSelection(i == 1, sTolerance, sAllLayers, al != nullptr ? al->id : 0))
+               Touch();
+            else
+               RollbackUndoTo(undo0);
+         }
+      }
+      FormParts::Inline(0.0f, tok::space_1);
+      const bool refOpen = sLiveDlg == 1;
+      if (TextChip(L("Refine##v2drefine"), refOpen, T("Select and Mask: redraw the selection's edge from the picture")))
+         LiveOpen(doc, refOpen ? 0 : 1);
       ImGui::EndDisabled();
+      LiveSelDialogs(doc);
    }
 
    // A tool's less-used settings: one icon at the bar's end opens them as a vertical form (label, well), the way
@@ -8051,6 +10714,387 @@ namespace
       return BarCombo(FormParts::Id(label).c_str(), v, names, n, sFieldW);
    }
 
+   // Layer > Trace to Vector (Illustrator's Image Trace): the layer as drawn becomes filled paths on a new vector
+   // layer above it, the original kept. Colour clusters the picture; B&W and Line Art keep only the dark ink.
+   void DrawTraceDialog(Scene2DNode* doc)
+   {
+      if (sTraceAsk)
+      {
+         sTraceAsk = false;
+         ImGui::SetNextWindowPos(ImGui::GetMousePos(), ImGuiCond_Appearing);
+         ImGui::OpenPopup("##v2dtracedlg");
+      }
+      if (!MenuParts::BeginPopup("##v2dtracedlg"))
+         return;
+      static const char* kModes[3] = { "Colour", "Black & White", "Line Art" };
+      BarCombo("##v2dtracemode", &sTrace.mode, kModes, (int)std::size(kModes), tok::view2d_field_w);
+      if (sTrace.mode == Scene2DNode::kTraceColour)
+      {
+         float cols = (float)sTrace.colours;
+         BarSlider("##v2dtracecols", &cols, params::view2d::trace_colours_lo, params::view2d::trace_colours_hi, "%.0f colours", tok::view2d_field_w);
+         sTrace.colours = (int)std::lround(cols);
+      }
+      else
+         BarSlider("##v2dtracethr", &sTrace.threshold, params::view2d::threshold_lo, params::view2d::threshold_hi, "Threshold %.0f", tok::view2d_field_w);
+      float speck = (float)sTrace.speckle;
+      BarSlider("##v2dtracespeck", &speck, params::view2d::speck_lo, params::view2d::speck_hi, "Noise %.0f px", tok::view2d_field_w);
+      sTrace.speckle = (int)std::lround(speck);
+      BarSlider("##v2dtracecorner", &sTrace.corner, params::view2d::corner_lo, params::view2d::corner_hi, "Corners %.0f°", tok::view2d_field_w);
+      BarSlider("##v2dtracetol", &sTrace.tol, params::view2d::tol_2_lo, params::view2d::tol_2_hi, "Paths %.1f px", tok::view2d_field_w);
+      Layer* a = Active(doc);
+      if (MenuParts::Item(T("Trace"), nullptr, false, a != nullptr && a->kind != Kind::Group && a->kind != Kind::Adjust))
+      {
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Trace to vector");
+         static int sTraceFrame = 1 << 29;
+         if (const int vid = doc->TraceLayer(a->id, ++sTraceFrame, sTrace))
+         {
+            SelectOnly(vid);
+            Touch();
+         }
+         else
+            RollbackUndoTo(undo0);
+      }
+      MenuParts::EndPopup();
+   }
+
+   // ---- Select and Mask, Color Range ----------------------------------------------------------------------------
+   // Each is a settings window off a chip on every selection tool's bar. Opening one keeps the selection as it was
+   // and reads the picture once; every change redraws the selection on the canvas; OK makes it one undo step,
+   // Cancel (or the window's close button) puts the old selection back.
+   const char* const kLiveKeys[5] = { "", "v2drefine", "v2drange", "v2ddepth", "v2dfocus" };
+
+   void LivePreview(Scene2DNode* doc)
+   {
+      if (sLiveDlg == 1)
+      {
+         doc->RefinePreview(sRefine);
+         return;
+      }
+      if (sLiveDlg == 2)
+         doc->ColorRangePreview(sRangeSamples, sRange, sRangeInvert, sSelOp);
+      if (sLiveDlg == 3 && doc->LiveDepthReady())
+         doc->DepthPreview(std::min(sDepthFar, sDepthNear), std::max(sDepthFar, sDepthNear), sDepthSoft, sDepthInvert, sSelOp);
+      if (sLiveDlg == 4)
+         doc->FocusPreview(sFocusRange, sFocusNoise, sFocusInvert, sSelOp);
+   }
+
+   void LiveClose(Scene2DNode* doc, bool keep)
+   {
+      const int which = sLiveDlg;
+      sLiveDlg = 0;
+      SettingsWindow::Close(kLiveKeys[1]);
+      SettingsWindow::Close(kLiveKeys[2]);
+      SettingsWindow::Close(kLiveKeys[3]);
+      SettingsWindow::Close(kLiveKeys[4]);
+      if (!doc->LiveSelActive())
+         return;
+      static const char* const kSteps[5] = { "", "Select and Mask", "Color Range", "Depth Select", "Focus Area" };
+      if (keep)
+         SelStep(kSteps[std::clamp(which, 1, 4)]);
+      doc->LiveSelEnd(keep);
+      const int maskId = which == 1 ? sRefineMask : 0;
+      sRefineMask = 0;
+      if (maskId != 0)
+      {
+         // Refining a layer mask with no selection: the result goes back into that mask, and no selection is left.
+         if (keep)
+            if (const Layer* l = doc->FindLayer(maskId))
+            {
+               const bool on = l->pmaskOn;
+               doc->RemovePixelMask(maskId);
+               doc->MaskFromSelection(maskId);
+               if (Layer* m = doc->FindLayer(maskId))
+                  m->pmaskOn = on;
+            }
+         doc->Deselect();
+         Touch();
+         return;
+      }
+      if (keep && which == 1 && sRefineOut >= 3)
+         if (Layer* al = Active(doc))
+         {
+            // To a new document: made once the dialog is gone (spawning a document node mid-draw is not safe).
+            sPending.what = Pending::RefineDoc;
+            sPending.arg = al->id;
+            sPending.uid = sRefineOut == 4 ? 1 : 0;
+            Touch();
+            return;
+         }
+      if (keep && which == 1 && sRefineOut != 0)
+         if (Layer* al = Active(doc))
+            if (const int id = doc->RefineOutput(sRefineOut, al->id, sRefineDecon ? sRefineDeconAmt : 0.0f); id != 0)
+            {
+               SelectOnly(id);
+               doc->Deselect();   // Photoshop: a mask output leaves no selection
+            }
+      Touch();
+   }
+
+   void LiveOpen(Scene2DNode* doc, int which)
+   {
+      if (sLiveDlg != 0)
+         LiveClose(doc, false);
+      if (which == 0)
+         return;
+      Layer* al = Active(doc);
+      if (!doc->LiveSelBegin(sAllLayers, al != nullptr ? al->id : 0))
+         return;
+      sRefineMask = 0;
+      if (which == 1 && !doc->HasSelection() && sEditMask && al != nullptr && al->HasPixelMask() && doc->LiveSelFromMask(al->id))
+         sRefineMask = al->id;
+      sLiveDlg = which;
+      SettingsWindow::Opens()[kLiveKeys[which]] = true;
+      if (which == 2)
+         sRangeSamples.clear();
+      if (which == 3)
+         sDepthState = doc->LiveDepthPoll();
+      LivePreview(doc);
+   }
+
+   // Color Range's eyedropper: a canvas click while the dialog samples colours. Shift adds, Alt subtracts.
+   bool RangeClick(Scene2DNode* doc, ImVec2 at, bool add, bool sub)
+   {
+      if (sLiveDlg == 1 && sRefineBrush)   // Refine Edge Brush: a stroke where the edge is redrawn (Alt takes it back)
+      {
+         doc->LiveRefineDab(at.x, at.y, sRefineBrushSize * 0.5f, sub);
+         sRefineLast = at;
+         sOp = Op();
+         sOp.kind = 32;
+         sOp.docStart = at;
+         return true;
+      }
+      if (sLiveDlg == 3)   // Depth: a click picks the depth there; Shift / Alt stretch the range to take it in
+      {
+         const float d = doc->LiveDepthAt(at.x, at.y);
+         if (d < 0.0f)
+            return true;
+         if (add || sub)
+         {
+            sDepthNear = std::max(sDepthNear, d);
+            sDepthFar = std::min(sDepthFar, d);
+         }
+         else
+         {
+            sDepthNear = std::min(1.0f, d + 0.08f);
+            sDepthFar = std::max(0.0f, d - 0.08f);
+         }
+         LivePreview(doc);
+         return true;
+      }
+      if (sLiveDlg != 2 || sRange.range != SelectMaths::Range::Sampled)
+         return false;
+      SelectMaths::Sample k;
+      if (!doc->LivePixel(at.x, at.y, k.rgb))
+         return true;
+      k.x = at.x;
+      k.y = at.y;
+      k.subtract = sub;
+      if (!add && !sub)
+         sRangeSamples.clear();
+      sRangeSamples.push_back(k);
+      LivePreview(doc);
+      return true;
+   }
+
+   void OkCancel(Scene2DNode* doc)
+   {
+      PanelKit::GridScope::EndRow();
+      if (TextChip(L("OK##v2dliveok"), false, nullptr))
+         LiveClose(doc, true);
+      FormParts::Inline(0.0f, tok::space_1);
+      if (TextChip(L("Cancel##v2dlivecancel"), false, nullptr))
+         LiveClose(doc, false);
+   }
+
+   void RefineRows(Scene2DNode* doc)
+   {
+      const SelectMaths::RefineParams was = sRefine;
+      MoreHeader(T("Edge Detection"), true);
+      MoreSlider(T("Radius"), &sRefine.radius, params::view2d::refine_radius_lo, params::view2d::refine_radius_hi, "%.0f px");
+      MoreCheck(T("Smart Radius"), &sRefine.smart);
+      MoreCheck(T("Refine Edge Brush"), &sRefineBrush);
+      if (sRefineBrush)
+         MoreSlider(T("Brush Size"), &sRefineBrushSize, params::view2d::refine_brush_lo, params::view2d::refine_brush_hi, "%.0f px");
+      PanelKit::GridScope::EndRow();
+      if (TextChip(L("Select Subject##v2drefsubj"), false, T("Adds the main subject to the selection being refined")) && !doc->AiSelectWaiting())
+      {
+         Layer* al = Active(doc);
+         doc->SelectSubject(Scene2DNode::kSelAdd, sAllLayers, al != nullptr ? al->id : 0);
+      }
+      MoreHeader(T("Global Refinements"));
+      MoreSlider(T("Smooth"), &sRefine.smooth, params::view2d::smooth_lo, params::view2d::smooth_hi, "%.0f");
+      MoreSlider(T("Feather"), &sRefine.feather, params::view2d::feather_lo, params::view2d::feather_hi, "%.1f px");
+      MoreSlider(T("Contrast"), &sRefine.contrast, params::view2d::contrast_lo, params::view2d::contrast_hi, "%.0f%%");
+      MoreSlider(T("Shift Edge"), &sRefine.shift, params::view2d::shift_lo, params::view2d::shift_hi, "%.0f%%");
+      MoreHeader(T("Output"));
+      static const char* kOut[5] = { "Selection", "Layer Mask", "New Layer with Mask", "New Document",
+                                     "New Document with Layer Mask" };
+      MoreCombo(T("Output To"), &sRefineOut, kOut, 5);
+      MoreCheck(T("Decontaminate"), &sRefineDecon);
+      if (sRefineDecon)
+      {
+         if (sRefineOut < 2)
+            sRefineOut = 2;   // Photoshop: decontaminated colours go to a new layer (or document)
+         MorePct(T("Amount"), &sRefineDeconAmt, params::view2d::refine_decon_amt_lo, params::view2d::refine_decon_amt_hi);
+      }
+      if (was.radius != sRefine.radius || was.smart != sRefine.smart || was.smooth != sRefine.smooth ||
+          was.feather != sRefine.feather || was.contrast != sRefine.contrast || was.shift != sRefine.shift)
+         LivePreview(doc);
+      OkCancel(doc);
+   }
+
+   void RangeRows(Scene2DNode* doc)
+   {
+      const SelectMaths::RangeParams was = sRange;
+      const bool inv = sRangeInvert;
+      static const char* kRanges[11] = { "Sampled Colors", "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas",
+                                         "Highlights", "Midtones", "Shadows", "Skin Tones" };
+      int r = (int)sRange.range;
+      if (MoreCombo(T("Select"), &r, kRanges, 11))
+         sRange.range = (SelectMaths::Range)r;
+      if (sRange.range == SelectMaths::Range::Sampled)
+      {
+         MoreSlider(T("Fuzziness"), &sRange.fuzziness, params::view2d::fuzziness_lo, params::view2d::fuzziness_hi, "%.0f");
+         MoreCheck(T("Localized"), &sRange.localized);
+         if (sRange.localized)
+            MoreSlider(T("Range"), &sRange.localRange, params::view2d::local_range_lo, params::view2d::local_range_hi, "%.0f%%");
+         if (sMoreOpen)
+         {
+            PanelKit::GridScope::EndRow();
+            ImGui::TextDisabled("%s", T("Click the picture. Shift adds, Alt subtracts"));
+         }
+      }
+      else if (sRange.range == SelectMaths::Range::Highlights || sRange.range == SelectMaths::Range::Midtones ||
+               sRange.range == SelectMaths::Range::Shadows)
+         MoreSlider(T("Fuzziness"), &sRange.tonalFuzz, params::view2d::tonal_fuzz_lo, params::view2d::tonal_fuzz_hi, "%.0f%%");
+      MoreCheck(T("Invert"), &sRangeInvert);
+      if (was.range != sRange.range || was.fuzziness != sRange.fuzziness || was.localized != sRange.localized ||
+          was.localRange != sRange.localRange || was.tonalFuzz != sRange.tonalFuzz || inv != sRangeInvert)
+         LivePreview(doc);
+      // Replace Color: the same clicks change the paint layer's colours instead of selecting them.
+      Layer* al = Active(doc);
+      if (sRange.range == SelectMaths::Range::Sampled && !sRangeInvert && al != nullptr && al->kind == Scene2DNode::Kind::Paint)
+      {
+         MoreHeader(T("Replace"));
+         MoreSlider(T("Hue"), &sReplaceHue, params::view2d::replace_hue_lo, params::view2d::replace_hue_hi, "%.0f°");
+         MoreSlider(T("Saturation"), &sReplaceSat, params::view2d::shift_lo, params::view2d::shift_hi, "%.0f");
+         MoreSlider(T("Lightness"), &sReplaceLight, params::view2d::shift_lo, params::view2d::shift_hi, "%.0f");
+         PanelKit::GridScope::EndRow();
+         if (TextChip(L("Replace##v2dreplcol"), false, T("Replace Color: shift the sampled colours on this layer")) && !sRangeSamples.empty())
+         {
+            const std::vector<SelectMaths::Sample> samples = sRangeSamples;
+            const int id = al->id;
+            LiveClose(doc, false);
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Replace Color");
+            if (!doc->ReplaceColor(id, samples, sRange, sReplaceHue, sReplaceSat, sReplaceLight, nullptr, sFg))   // subtract-only: from the foreground
+               RollbackUndoTo(undo0);
+            Touch();
+            return;
+         }
+      }
+      OkCancel(doc);
+   }
+
+   void DepthRows(Scene2DNode* doc)
+   {
+      if (sDepthState == 0)
+      {
+         sDepthState = doc->LiveDepthPoll();
+         if (sDepthState == 1)
+            LivePreview(doc);
+      }
+      PanelKit::GridScope::EndRow();
+      if (sDepthState < 0)
+      {
+         ImGui::TextDisabled("%s", T("Needs the Select pack's depth model (Settings > Extensions)"));
+         OkCancel(doc);
+         return;
+      }
+      if (sDepthState == 0)
+         ImGui::TextDisabled("%s", T("Analysing depth..."));
+      else
+         ImGui::TextDisabled("%s", T("Click the picture to pick a depth. Shift widens"));
+      const float n = sDepthNear, f = sDepthFar, so = sDepthSoft;
+      const bool inv = sDepthInvert;
+      MorePct(T("Near"), &sDepthNear, params::view2d::depth_sel_lo, params::view2d::depth_sel_hi);
+      MorePct(T("Far"), &sDepthFar, params::view2d::depth_sel_lo, params::view2d::depth_sel_hi);
+      MorePct(T("Softness"), &sDepthSoft, params::view2d::depth_sel_lo, params::view2d::depth_sel_hi);
+      MoreCheck(T("Invert"), &sDepthInvert);
+      if (n != sDepthNear || f != sDepthFar || so != sDepthSoft || inv != sDepthInvert)
+         LivePreview(doc);
+      OkCancel(doc);
+   }
+
+   // Focus Area: the in-focus part of the picture by how much fine detail each region holds.
+   void FocusRows(Scene2DNode* doc)
+   {
+      PanelKit::GridScope::EndRow();
+      ImGui::TextDisabled("%s", T("Selects the sharp parts. More range takes in softer ones"));
+      const float r = sFocusRange, n = sFocusNoise;
+      const bool inv = sFocusInvert;
+      MorePct(T("In-focus range"), &sFocusRange, params::view2d::depth_sel_lo, params::view2d::depth_sel_hi);
+      MorePct(T("Noise level"), &sFocusNoise, params::view2d::depth_sel_lo, params::view2d::depth_sel_hi);
+      MoreCheck(T("Invert"), &sFocusInvert);
+      if (r != sFocusRange || n != sFocusNoise || inv != sFocusInvert)
+         LivePreview(doc);
+      OkCancel(doc);
+   }
+
+   void LiveSelDialogs(Scene2DNode* doc)
+   {
+      sLiveFrame = ImGui::GetFrameCount();
+      FormParts::Inline(0.0f, tok::space_1);
+      const bool rngOpen = sLiveDlg == 2;
+      if (TextChip(L("Range##v2drange"), rngOpen, T("Color Range: select by colour or tone")))
+         LiveOpen(doc, rngOpen ? 0 : 2);
+      FormParts::Inline(0.0f, tok::space_1);
+      const bool depOpen = sLiveDlg == 3;
+      if (TextChip(L("Depth##v2ddepth"), depOpen, T("Depth Select: select near or far from the camera")))
+         LiveOpen(doc, depOpen ? 0 : 3);
+      FormParts::Inline(0.0f, tok::space_1);
+      const bool focOpen = sLiveDlg == 4;
+      if (TextChip(L("Focus##v2dfocus"), focOpen, T("Focus Area: select the parts in focus")))
+         LiveOpen(doc, focOpen ? 0 : 4);
+      FormParts::Inline(0.0f, tok::space_1);
+      if (TextChip(L("Text##v2dtext"), false, T("Select Text: select text regions (uses PP-OCR when installed, edge fallback offline)")))
+      {
+         Layer* al = Active(doc);
+         PushUndoCheckpoint("Select Text");
+         doc->SelectText(Scene2DNode::kSelNew, sAllLayers, al != nullptr ? al->id : 0);
+         Touch();
+      }
+      FormParts::Inline(0.0f, tok::space_1);
+      if (TextChip(L("All Objects##v2dallobj"), false, T("Select All Objects: detect objects with D-FINE-S and select them")))
+      {
+         Layer* al = Active(doc);
+         PushUndoCheckpoint("Select All Objects");
+         doc->SelectAllObjectsAi(Scene2DNode::kSelNew, sAllLayers, al != nullptr ? al->id : 0);
+         Touch();
+      }
+      const ImVec2 at = ImGui::GetItemRectMax();
+      static const char* const kTitles[5] = { "", "Select and Mask", "Color Range", "Depth Select", "Focus Area" };
+      for (int which = 1; which <= 4; which++)
+         SettingsWindow::Draw(kLiveKeys[which], T(kTitles[which]), ImVec2(at.x, at.y + tok::space_1), [&]()
+         {
+            MoreRows rows(1);
+            sMoreOpen = true;
+            if (which == 1)
+               RefineRows(doc);
+            else if (which == 2)
+               RangeRows(doc);
+            else if (which == 3)
+               DepthRows(doc);
+            else
+               FocusRows(doc);
+            sMoreOpen = true;
+         });
+      // Closed by the window's own button, Esc, or the dialog's buttons: Cancel unless OK already ran.
+      if (sLiveDlg != 0 && !SettingsWindow::IsOpen(kLiveKeys[sLiveDlg]))
+         LiveClose(doc, false);
+   }
+
    // The material stroke's rows: light and height, canvas texture, dual tip, colour along, wet mix.
    void MaterialRows(BrushEngine::Brush& b)
    {
@@ -8083,6 +11127,7 @@ namespace
          MorePct(T("Grain scale"), &b.grainScale, params::view2d::grain_scale_lo, params::view2d::grain_scale_hi);
          MorePct(T("Grain depth"), &b.grainDepth, params::view2d::grain_depth_lo, params::view2d::grain_depth_hi);
       }
+      MoreCheck(T("Protect Texture"), &b.protectTexture);
       MoreHeader(T("Dual tip"), false, false);
       static std::vector<const char*> tips;
       if (tips.empty())
@@ -8112,7 +11157,11 @@ namespace
       }
       MorePct(T("Wet mix"), &b.wet, params::view2d::wet_lo, params::view2d::wet_hi);
       if (b.wet > 0.0f)
+      {
          MorePct(T("Refill"), &b.refill, params::view2d::refill_lo, params::view2d::refill_hi);
+         MorePct(T("Wet jitter"), &b.wetJitter, params::view2d::wet_lo, params::view2d::wet_hi);
+         MorePct(T("Refill jitter"), &b.refillJitter, params::view2d::refill_lo, params::view2d::refill_hi);
+      }
    }
 
    // A canvas node feeds the brush: its picture as the tip, the canvas grain, or the colour (Rebelle's custom
@@ -8163,6 +11212,28 @@ namespace
             d.brushLive = live;
             Touch();
          }
+      }
+   }
+
+   // The pattern picker the Pattern Stamp and the bucket's Pattern fill share, with Define Pattern at its foot.
+   void PatternCombo(Scene2DNode* doc)
+   {
+      std::vector<PatternTile>& pats = Patterns();
+      sPatternPick = std::clamp(sPatternPick, 0, (int)pats.size() - 1);
+      ImGui::SetNextItemWidth(kWellL);
+      if (MenuParts::BeginCombo("##v2dpattern", T(pats[(size_t)sPatternPick].name.c_str())))
+      {
+         for (int i = 0; i < (int)pats.size(); i++)
+         {
+            ImGui::PushID(i);
+            if (MenuParts::Choice(T(pats[(size_t)i].name.c_str()), i == sPatternPick))
+               sPatternPick = i;
+            ImGui::PopID();
+         }
+         MenuParts::Separator();
+         if (MenuParts::Item(T("Define Pattern")))
+            DefinePattern(doc);
+         MenuParts::EndCombo();
       }
    }
 
@@ -8224,6 +11295,34 @@ namespace
       {
          BrushEngine::Brush& b = ToolBrush();
          BarSlider("##v2drsize", &b.size, params::view2d::size_lo, params::view2d::size_hi, "Size %.0f px", kWellL);
+         if (sTool == kInpaint)
+         {
+            gap();
+            if (TextChip(L("All layers##v2drmall"), sAllLayers, T("Sample the whole picture")))
+               sAllLayers = !sAllLayers;
+            next();
+            if (TextChip(L("New layer##v2drmnew"), sRemoveNewLayer, T("Put the fill on a new layer above")))
+               sRemoveNewLayer = !sRemoveNewLayer;
+            next();
+            {
+               // AI fill: the Inpaint pack's MI-GAN; without the pack the chip says how to get it.
+               const bool can = AiSelect::InpaintAvailable();
+               const std::string tip = can ? std::string(T("Fill with the MI-GAN model (Inpaint pack; trained on research-only data)"))
+                                           : AiSelect::InpaintMissing();
+               if (TextChip(L("AI fill##v2drmai"), sRemoveAi && can, tip.c_str()) && can)
+                  sRemoveAi = !sRemoveAi;
+            }
+            next();
+            if (TextChip(L("Each stroke##v2drmeach"), sRemoveEach, T("Remove after each stroke; off, strokes wait for Apply")))
+               sRemoveEach = !sRemoveEach;
+            if (!sRemoveEach && !sRemoveQueue.empty())
+            {
+               next();
+               if (TextChip(L("Apply##v2drmapply"), false, T("Remove what the waiting strokes cover (Enter)")))
+                  RunRemove(doc);
+            }
+            return;
+         }
          float hard = b.hardness * tok::view2d_hard_ratio, op = b.opacity * 100.0f, flow = b.flow * 100.0f;  // ui-audit-ok: unit (0-1 brush param shown as percent)
          BarSlider("##v2drhard", &hard, params::view2d::hard_lo, params::view2d::hard_hi, "Hardness %.0f%%", kWellL);
          BarSlider("##v2drop", &op, params::view2d::op_lo, params::view2d::op_hi, "Opacity %.0f%%", kWellL);
@@ -8256,13 +11355,29 @@ namespace
                b.lockAlpha = !b.lockAlpha;
             next();
             static const char* kUndoBlend[7] = { "Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Difference" };
-            BarCombo("##v2dublend", &b.sourceBlend, kUndoBlend, 7, kWellM);
+            if (!sArt.on)
+               BarCombo("##v2dublend", &b.sourceBlend, kUndoBlend, 7, kWellM);
+            gap();
+            if (TextChip(L("Art##v2duart"), sArt.on, nullptr))
+               sArt.on = !sArt.on;
+            if (sArt.on)
+            {
+               next();
+               static const char* kArtStyles[ArtHistory::kStyleCount];
+               for (int i = 0; i < ArtHistory::kStyleCount; i++)
+                  kArtStyles[i] = ArtHistory::StyleName((ArtHistory::Style)i);
+               BarCombo("##v2dartstyle", &sArt.style, kArtStyles, ArtHistory::kStyleCount, kWellL);
+               next();
+               BarSlider("##v2dartarea", &sArt.area, 0.0f, Scene2DNode::kArtAreaMax, "Area %.0f px", kWellL);
+               next();
+               BarSlider("##v2darttol", &sArt.tolerance, 0.0f, 1.0f, "Tolerance %.2f", kWellL);
+            }
          }
          if (sTool == kSharpen)
          {
             gap();
-            static const char* kSharp[3] = { "Clarity", "Unsharp", "Harsh" };
-            BarCombo("##v2dsharpmode", &b.sharpMode, kSharp, 3, kWellL);
+            static const char* kSharp[4] = { "Clarity", "Unsharp", "Harsh", "Protect detail" };
+            BarCombo("##v2dsharpmode", &b.sharpMode, kSharp, 4, kWellL);
          }
          if (sTool == kColourReplace || sTool == kBgErase)
          {
@@ -8270,6 +11385,45 @@ namespace
             float tol = b.keyTolerance * 100.0f;
             BarSlider("##v2dkeytol", &tol, params::view2d::tol_lo, params::view2d::tol_hi, "Tolerance %.0f%%", kWellL);
             b.keyTolerance = tol / 100.0f;
+            if (sTool == kBgErase)
+            {
+               next();
+               if (TextChip(L("Protect##v2dbgprot"), b.protectFg, T("Keep the foreground colour: the tolerance stops short of it")))
+                  b.protectFg = !b.protectFg;
+               next();
+               if (TextChip(L("Contiguous##v2dbgcont"), b.bgContiguous, T("Erase only what joins the stroke through the sampled colour")))
+                  b.bgContiguous = !b.bgContiguous;
+            }
+         }
+         if (sTool == kPatternStamp)
+         {
+            gap();
+            PatternCombo(doc);
+            next();
+            if (TextChip(L("Aligned##v2dpalign"), b.patternAligned, T("The pattern keeps its place across strokes")))
+               b.patternAligned = !b.patternAligned;
+            next();
+            float sc = b.patternScale * 100.0f;
+            BarSlider("##v2dpscale", &sc, params::view2d::sc_lo, params::view2d::sc_hi, "Scale %.0f%%", kWellM);
+            b.patternScale = sc / 100.0f;
+            next();
+            static const char* kPatBlend[8] = { "Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Difference", "Behind" };
+            BarCombo("##v2dpblend", &b.sourceBlend, kPatBlend, 8, kWellM);
+            next();
+            if (TextChip(L("Impressionist##v2dpimp"), b.impressionist, T("Each dab takes the pattern's colour, scattered")))
+               b.impressionist = !b.impressionist;
+         }
+         if (sTool == kBlur || sTool == kSharpen || (sTool == kBrush && ToolBrush().mode == BrushEngine::kSmudge))
+         {
+            gap();
+            if (TextChip(L("All layers##v2dretall"), sAllLayers, T("Sample the whole picture")))
+               sAllLayers = !sAllLayers;
+            if (sTool == kBrush && ToolBrush().mode == BrushEngine::kSmudge)
+            {
+               next();
+               static const char* kSmudgeModes[7] = { "Normal", "Darken", "Lighten", "Hue", "Saturation", "Color", "Luminosity" };
+               BarCombo("##v2dsmmode", &b.smudgeMode, kSmudgeModes, 7, kWellM);
+            }
          }
          if (sTool == kClone || sTool == kHeal)
          {
@@ -8300,6 +11454,12 @@ namespace
          }
          gap();
          SymmetryChip(doc);
+         if (sTool == kBrush || sTool == kEraser || sTool == kClone || sTool == kHeal || sTool == kPatternStamp)
+         {
+            next();
+            if (TextChip(L("Wrap##v2dwrap"), b.wrap, T("A stroke past one edge comes back on the other, for seamless tiles")))
+               b.wrap = !b.wrap;
+         }
          FormParts::Inline(0.0f, tok::space_1);
          BarMore("##v2drmore", [&]()
          {
@@ -8318,9 +11478,30 @@ namespace
                MoreCheck(T("Size"), &b.pressureSize);
                MoreCheck(T("Opacity"), &b.pressureOpacity);
                MoreSlider(T("Response"), &b.pressureCurve, params::view2d::pressure_curve_lo, params::view2d::pressure_curve_hi, "%.2f");
+               if (b.pressureSize)
+                  MoreSlider(T("Size curve"), &b.sizeCurveMid, params::view2d::curve_mid_lo, params::view2d::curve_mid_hi, "%.2f");
+               if (b.pressureOpacity)
+                  MoreSlider(T("Opacity curve"), &b.opacityCurveMid, params::view2d::curve_mid_lo, params::view2d::curve_mid_hi, "%.2f");
                MoreCheck(T("Tilt size"), &b.tiltSize);
                MoreCheck(T("Tilt angle"), &b.tiltAngle);
                MoreCheck(T("Tilt flatness"), &b.tiltRound);
+               MoreCheck(T("Projection"), &b.projection);
+               MoreCheck(T("Pose"), &b.pose);
+               if (b.pose)
+               {
+                  MoreCheck(T("Fix pressure"), &b.posePressureOn);
+                  if (b.posePressureOn)
+                     MoreSlider(T("Pressure"), &b.posePressure, params::view2d::pose_pressure_lo, params::view2d::pose_pressure_hi, "%.2f");
+                  MoreCheck(T("Fix tilt X"), &b.poseTiltXOn);
+                  if (b.poseTiltXOn)
+                     MoreSlider(T("Tilt X"), &b.poseTiltX, params::view2d::pose_tilt_lo, params::view2d::pose_tilt_hi, "%.2f");
+                  MoreCheck(T("Fix tilt Y"), &b.poseTiltYOn);
+                  if (b.poseTiltYOn)
+                     MoreSlider(T("Tilt Y"), &b.poseTiltY, params::view2d::pose_tilt_lo, params::view2d::pose_tilt_hi, "%.2f");
+                  MoreCheck(T("Fix rotation"), &b.poseRotOn);
+                  if (b.poseRotOn)
+                     MoreSlider(T("Rotation"), &b.poseRot, params::view2d::pose_rot_lo, params::view2d::pose_rot_hi, "%.0f");
+               }
             }
          });
       }
@@ -8330,7 +11511,11 @@ namespace
          int& preset = sTool == kEraser ? sEraserPreset : sBrushPreset;
          const auto& presets = BrushEngine::Presets();
          ImGui::SetNextItemWidth(kWellL);
-         const char* shown = preset >= 0 && preset < (int)presets.size() ? presets[preset].name : "";
+         LoadUserPresets();
+         int& user = sTool == kEraser ? sUserPickErase : sUserPick;
+         if (user >= (int)sUserPresets.size())
+            user = -1;
+         const char* shown = user >= 0 ? sUserPresets[(size_t)user].name.c_str() : preset >= 0 && preset < (int)presets.size() ? presets[preset].name : "";
          ImGui::SetNextWindowSizeConstraints(ImVec2(tok::view2d_window_w_sm, 0.0f), ImVec2(FLT_MAX, MenuParts::ListMaxH()));
          if (MenuParts::BeginCombo("##v2dpreset", T(shown)))
          {
@@ -8358,13 +11543,68 @@ namespace
                if (chose)
                {
                   preset = i;
-                  b = presets[i].brush;
+                  user = -1;
+                  b = BrushEngine::WithProtectedTexture(presets[i].brush, b);
                   if (sTool == kEraser)
                      b.mode = BrushEngine::kErase;
                   // A material's colour is part of the look (gold, steel, denim): it becomes the foreground.
                   else if (presets[i].group != nullptr && std::strcmp(presets[i].group, "Material") == 0)
                      std::copy(b.color, b.color + 3, sFg);
                }
+            }
+            const bool erasing = sTool == kEraser;
+            bool savedHead = false;
+            for (int i = 0; i < (int)sUserPresets.size(); i++)
+            {
+               if (sUserPresets[i].erase != erasing)
+                  continue;
+               if (!savedHead)
+               {
+                  MenuParts::Separator();
+                  ImGui::TextDisabled("%s", T("Saved"));
+                  savedHead = true;
+               }
+               ImGui::PushID(i);
+               if (MenuParts::Choice(sUserPresets[i].name.c_str(), i == user))
+               {
+                  user = i;
+                  preset = -1;
+                  PickUserPreset(i, b);
+               }
+               ImGui::PopID();
+            }
+            MenuParts::Separator();
+            if (MenuParts::Item(T("Capture Size"), nullptr, sSaveCapSize))
+               sSaveCapSize = !sSaveCapSize;
+            if (MenuParts::Item(T("Include Tool Settings"), nullptr, sSaveCapTool))
+               sSaveCapTool = !sSaveCapTool;
+            if (MenuParts::Item(T("Include Colour"), nullptr, sSaveCapColour))
+               sSaveCapColour = !sSaveCapColour;
+            if (MenuParts::Item(T("Save Brush Preset")))
+            {
+               user = SaveUserPreset(b, erasing);
+               preset = -1;
+            }
+            if (MenuParts::Item(T("Update Preset"), nullptr, false, user >= 0))
+            {
+               sUserPresets[(size_t)user].brush = b;
+               SaveUserPresets();
+            }
+            if (MenuParts::Item(T("Rename Preset"), nullptr, false, user >= 0 || preset >= 0))
+            {
+               sPresetRename.open = true;
+               sPresetRename.user = user;
+               sPresetRename.brush = b;
+               sPresetRename.erase = erasing;
+               sPresetRename.name = user >= 0 ? sUserPresets[(size_t)user].name : std::string(presets[(size_t)preset].name);
+            }
+            if (MenuParts::Item(T("Delete Preset"), nullptr, false, user >= 0))
+            {
+               const int gone = user;
+               sUserPresets.erase(sUserPresets.begin() + gone);
+               for (int* other : { &sUserPick, &sUserPickErase })
+                  *other = *other == gone ? -1 : *other > gone ? *other - 1 : *other;
+               SaveUserPresets();
             }
             MenuParts::EndCombo();
          }
@@ -8402,9 +11642,15 @@ namespace
             {
                Pairs g;
                MorePct(T("Spacing"), &b.spacing, params::view2d::spacing_lo, params::view2d::spacing_hi);
+               MoreCheck(T("Spacing off"), &b.spacingOff);
                MorePct(T("Roundness"), &b.roundness, params::view2d::roundness_lo, params::view2d::roundness_hi);
                MoreSlider(T("Angle"), &b.angle, params::view2d::angle_lo, params::view2d::angle_hi, "%.0f°");
                MoreCheck(T("Hard edge"), &b.pencil);
+               if (b.pencil && sTool == kBrush)
+                  MoreCheck(T("Auto erase"), &b.autoErase);
+               MoreCheck(T("Shape Snap"), &sShapeSnap);
+               if (sTool == kEraser)
+                  MoreCheck(T("Erase to History"), &sEraseHistory);
             }
             MoreHeader(T("Dynamics"));
             {
@@ -8416,6 +11662,11 @@ namespace
                   b.scatterY = scatterY;
                MoreSlider(T("Taper in"), &b.taperIn, params::view2d::taper_in_lo, params::view2d::taper_in_hi, "%.0f px");
                MoreSlider(T("Taper out"), &b.taperOut, params::view2d::taper_out_lo, params::view2d::taper_out_hi, "%.0f px");
+               float fs = (float)b.fadeSize, fo = (float)b.fadeOpacity;
+               MoreSlider(T("Fade size"), &fs, params::view2d::fade_lo, params::view2d::fade_hi, "%.0f dabs");
+               MoreSlider(T("Fade opacity"), &fo, params::view2d::fade_lo, params::view2d::fade_hi, "%.0f dabs");
+               b.fadeSize = (int)std::lround(fs);
+               b.fadeOpacity = (int)std::lround(fo);
                float stab = (float)b.stabiliser;
                MoreSlider(T("Stabiliser"), &stab, params::view2d::stab_lo, params::view2d::stab_hi, "%.0f");
                b.stabiliser = (int)std::lround(stab);
@@ -8460,9 +11711,30 @@ namespace
                MoreCheck(T("Size"), &b.pressureSize);
                MoreCheck(T("Opacity"), &b.pressureOpacity);
                MoreSlider(T("Response"), &b.pressureCurve, params::view2d::pressure_curve_lo, params::view2d::pressure_curve_hi, "%.2f");
+               if (b.pressureSize)
+                  MoreSlider(T("Size curve"), &b.sizeCurveMid, params::view2d::curve_mid_lo, params::view2d::curve_mid_hi, "%.2f");
+               if (b.pressureOpacity)
+                  MoreSlider(T("Opacity curve"), &b.opacityCurveMid, params::view2d::curve_mid_lo, params::view2d::curve_mid_hi, "%.2f");
                MoreCheck(T("Tilt size"), &b.tiltSize);
                MoreCheck(T("Tilt angle"), &b.tiltAngle);
                MoreCheck(T("Tilt flatness"), &b.tiltRound);
+               MoreCheck(T("Projection"), &b.projection);
+               MoreCheck(T("Pose"), &b.pose);
+               if (b.pose)
+               {
+                  MoreCheck(T("Fix pressure"), &b.posePressureOn);
+                  if (b.posePressureOn)
+                     MoreSlider(T("Pressure"), &b.posePressure, params::view2d::pose_pressure_lo, params::view2d::pose_pressure_hi, "%.2f");
+                  MoreCheck(T("Fix tilt X"), &b.poseTiltXOn);
+                  if (b.poseTiltXOn)
+                     MoreSlider(T("Tilt X"), &b.poseTiltX, params::view2d::pose_tilt_lo, params::view2d::pose_tilt_hi, "%.2f");
+                  MoreCheck(T("Fix tilt Y"), &b.poseTiltYOn);
+                  if (b.poseTiltYOn)
+                     MoreSlider(T("Tilt Y"), &b.poseTiltY, params::view2d::pose_tilt_lo, params::view2d::pose_tilt_hi, "%.2f");
+                  MoreCheck(T("Fix rotation"), &b.poseRotOn);
+                  if (b.poseRotOn)
+                     MoreSlider(T("Rotation"), &b.poseRot, params::view2d::pose_rot_lo, params::view2d::pose_rot_hi, "%.0f");
+               }
             }
             MoreHeader(T("Paint"));
             if (brush)
@@ -8528,8 +11800,11 @@ namespace
             b.wet = wet / 100.0f;
             b.refill = refill / 100.0f;
             next();
-            if (TextChip(L("Auto clean##v2dxclean"), b.autoClean, T("Each stroke starts with clean paint")))
+            if (TextChip(L("Auto clean##v2dxclean"), b.autoClean, T("Empty the brush after each stroke")))
                b.autoClean = !b.autoClean;
+            next();
+            if (TextChip(L("Auto load##v2dxload"), b.autoLoad, T("Fill the brush with the colour after each stroke")))
+               b.autoLoad = !b.autoLoad;
             gap();
             SymmetryChip(doc);
             FormParts::Inline(0.0f, tok::space_1);
@@ -8554,7 +11829,14 @@ namespace
             if (TextChip(L("Subtract##v2dsbsub"), sSelBrushSub, T("Paint out of the selection (Alt)")))
                sSelBrushSub = true;
             next();
-            if (TextChip(L("Soft edges##v2dsbsoft"), sSelBrushSoft, nullptr))
+            if (TextChip(L("Edges##v2dsbedges"), sSelBrushEdges, T("Quick Select: each dab grows to the picture's edges")))
+               sSelBrushEdges = !sSelBrushEdges;
+            next();
+            if (sSelBrushEdges && TextChip(L("Enhance##v2dsbenh"), sSelBrushEnhance, T("Enhance Edge: each stroke's edge follows the picture, smoother")))
+               sSelBrushEnhance = !sSelBrushEnhance;
+            if (sSelBrushEdges)
+               next();
+            if (!sSelBrushEdges && TextChip(L("Soft edges##v2dsbsoft"), sSelBrushSoft, nullptr))
                sSelBrushSoft = !sSelBrushSoft;
             gap();
             SelModChips(doc);
@@ -8574,6 +11856,15 @@ namespace
          if (TextChip(L("Soft edges##v2dosoft"), sObjSoft, nullptr))
             sObjSoft = !sObjSoft;
          gap();
+         // Select Subject (Photoshop's button in this bar): the main subject, found on a worker; it lands in AiSelectPoll.
+         if (TextChip(L("Subject##v2dosubj"), false, T("Select the main subject of the picture")) && !doc->AiSelectWaiting())
+         {
+            Layer* al = Active(doc);
+            SelStep("Select subject");
+            if (doc->SelectSubject(sSelOp, sAllLayers, al != nullptr ? al->id : 0))
+               sObjSoftPending = sObjSoft;
+         }
+         gap();
          SelModChips(doc);
       }
       else if (sTool == kPatch)
@@ -8583,11 +11874,64 @@ namespace
          next();
          if (TextChip(L("Transparent##v2dpclear"), sPatchClear, T("Blend the patch with what is there")))
             sPatchClear = !sPatchClear;
+         next();
+         if (TextChip(L("Content-Aware##v2dpca"), sPatchCa, T("Blend the patch's edge into what is there instead of healing it")))
+            sPatchCa = !sPatchCa;
+         if (sPatchCa)
+         {
+            gap();
+            BarSlider("##v2dpcastr", &sCamStructure, params::view2d::cam_structure_lo, params::view2d::cam_structure_hi, "Structure %.0f", kWellL);
+            next();
+            BarSlider("##v2dpcacol", &sCamColor, params::view2d::cam_color_lo, params::view2d::cam_color_hi, "Color %.0f", kWellL);
+         }
+      }
+      else if (sTool == kCAMove && sCam.doc == doc)
+      {
+         // The held drop: scale and turn, then Enter.
+         BarSlider("##v2dcasx", &sCam.p.scaleX, params::view2d::cam_scale_lo, params::view2d::cam_scale_hi, "Width %.0f%%", kWellL);
+         next();
+         BarSlider("##v2dcasy", &sCam.p.scaleY, params::view2d::cam_scale_lo, params::view2d::cam_scale_hi, "Height %.0f%%", kWellL);
+         next();
+         BarSlider("##v2dcarot", &sCam.p.rotate, params::view2d::cam_rotate_lo, params::view2d::cam_rotate_hi, "Turn %.0f\xc2\xb0", kWellL);
+         gap();
+         if (TextChip(L("Apply##v2dcaok"), false, T("Apply the move (Enter)")))
+            CamEnd(true);
+         next();
+         if (TextChip(L("Cancel##v2dcano"), false, T("Drop the move (Esc)")))
+            CamEnd(false);
+      }
+      else if (sTool == kCAMove)
+      {
+         if (TextChip(L("Move##v2dcamove"), !sCamExtend, T("The content leaves its place, which is filled")))
+            sCamExtend = false;
+         next();
+         if (TextChip(L("Extend##v2dcaext"), sCamExtend, T("The content is copied; its place stays")))
+            sCamExtend = true;
+         gap();
+         BarSlider("##v2dcastr", &sCamStructure, params::view2d::cam_structure_lo, params::view2d::cam_structure_hi, "Structure %.0f", kWellL);
+         next();
+         BarSlider("##v2dcacol", &sCamColor, params::view2d::cam_color_lo, params::view2d::cam_color_hi, "Color %.0f", kWellL);
+         gap();
+         if (TextChip(L("Sample All Layers##v2dcaall"), sCamAll, T("Move what the picture shows, onto this layer")))
+            sCamAll = !sCamAll;
+         next();
+         if (TextChip(L("Transform On Drop##v2dcatr"), sCamTransform, T("Scale and turn the content before it lands")))
+            sCamTransform = !sCamTransform;
       }
       else if (sTool == kMeshWarp)
       {
          if (TextChip(L("Nearest##v2dmnear"), sMeshNearest, T("Resample nearest neighbour, no smoothing")))
             sMeshNearest = !sMeshNearest;
+         // Photoshop's Split Warp: arm one, then click on the grid where the line goes.
+         static const char* kSplit[4] = { "Split Cross##v2dmsc", "Split H##v2dmsh", "Split V##v2dmsv", "Remove Split##v2dmsr" };
+         static const char* kSplitTip[4] = { "Next click adds a row and a column line", "Next click adds a row line",
+                                             "Next click adds a column line", "Next click removes the nearest split line" };
+         for (int k = 0; k < (int)std::size(kSplit); k++)
+         {
+            gap();
+            if (TextChip(L(kSplit[k]), sMeshSplit == k, T(kSplitTip[k])))
+               sMeshSplit = sMeshSplit == k ? -1 : k;
+         }
       }
       else if (sTool == kStylePick)
       {
@@ -8622,7 +11966,17 @@ namespace
          }
       }
       else if (sTool == kFill)
+      {
          MatchChips();
+         FormParts::Inline(0.0f, tok::space_1);
+         if (TextChip(L("Pattern##v2dfillpat"), sFillPattern, T("Fill with a pattern instead of the foreground colour")))
+            sFillPattern = !sFillPattern;
+         if (sFillPattern)
+         {
+            FormParts::Inline(0.0f, tok::space_1);
+            PatternCombo(doc);
+         }
+      }
       else if (sTool == kGradient)
       {
          static const char* kKinds[5] = { "Linear", "Radial", "Angle", "Reflected", "Diamond" };
@@ -8642,6 +11996,9 @@ namespace
          next();
          if (TextChip(L("Dither##v2dgdither"), sGradDither, T("No banding")))
             sGradDither = !sGradDither;
+         gap();
+         static const char* kMethod[2] = { "Straight", "Smooth" };
+         BarCombo("##v2dgmethod", &sGradMethod, kMethod, 2, kWellM);
       }
       else if (sTool == kMarquee || sTool == kLasso)
       {
@@ -8678,10 +12035,11 @@ namespace
       }
       else if (sTool == kPick)
       {
-         static const char* kSample[3] = { "Point", "3x3 average", "5x5 average" };
-         int si = sPickSize / tok::view2d_si_ratio;
-         if (BarCombo("##v2dpsize", &si, kSample, 3, kWellL))   // ui-audit-ok: model value (prediction lookahead samples / handle index modulo / visible items)
-            sPickSize = si * tok::view2d_pick_size_ratio + 1;
+         static const char* kSample[7] = { "Point", "3x3 average", "5x5 average", "11x11 average",
+                                           "31x31 average", "51x51 average", "101x101 average" };
+         int si = (int)(std::find(std::begin(kPickSizes), std::end(kPickSizes), sPickSize) - std::begin(kPickSizes));
+         if (BarCombo("##v2dpsize", &si, kSample, (int)std::size(kSample), kWellL))
+            sPickSize = kPickSizes[std::clamp(si, 0, (int)std::size(kPickSizes) - 1)];
          gap();
          static const char* kFrom[2] = { "All layers", "Current layer" };
          int from = sPickLayer ? 1 : 0;
@@ -8713,15 +12071,29 @@ namespace
       auto undo = [&]() { if (picked != nullptr) PushUndoCheckpoint("Shape style"); };
       if (sTool == kShape)
       {
-         static const char* kKinds[6] = { "Rectangle", "Rounded", "Ellipse", "Polygon", "Star", "Line" };
          ImGui::SetNextItemWidth(kWellL);
-         if (MenuParts::BeginCombo("##v2dshapekind", T(kKinds[std::clamp(sShapeKind, 0, 5)])))
+         const int custom = CustomKind();
+         if (custom < 0)
+            sShapeKind = std::clamp(sShapeKind, 0, kShapeKinds - 1);
+         if (MenuParts::BeginCombo("##v2dshapekind", custom >= 0 ? CustomShapes()[(size_t)custom].name.c_str() : T(kKinds[sShapeKind])))
          {
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < kShapeKinds; i++)
                if (MenuParts::Choice(T(kKinds[i]), sShapeKind == i))
                   sShapeKind = i;
+            if (!CustomShapes().empty())
+               MenuParts::Separator();
+            for (int i = 0; i < (int)CustomShapes().size(); i++)
+            {
+               ImGui::PushID(i);
+               if (MenuParts::Choice(CustomShapes()[(size_t)i].name.c_str(), sShapeKind == kShapeKinds + i))
+                  sShapeKind = kShapeKinds + i;
+               ImGui::PopID();
+            }
             MenuParts::EndCombo();
          }
+         gap();
+         if (TextChip(L("Path##v2dshpath"), sShapePathMode, T("Draw into the Work Path instead of a layer")))
+            sShapePathMode = !sShapePathMode;
          gap();
       }
       // Fill and stroke: the chip toggles, the dot beside it picks the colour (Photopea: "Fill [ ] Stroke [ ] 1 px").
@@ -8857,6 +12229,16 @@ namespace
          pick("Cap", &t.cap, { "Butt", "Round", "Square" });
          pick("Join", &t.join, { "Miter", "Round", "Bevel" });
          pick("Align", &t.align, { "Centre", "Inside", "Outside" });
+         // Gradient strokes, as the fill's: kind, angle and stops over the item's box.
+         pick("Paint", &t.strokeType, { "Solid", "Linear", "Radial", "Reflected", "Conical" });
+         if (t.strokeType >= 1 && t.strokeType <= 4)
+         {
+            if (t.strokeType != 2)
+               changed |= SliderRow(T("Angle##v2dvsa"), &t.strokeAngle, params::view2d::fill_angle_lo, params::view2d::fill_angle_hi, "%.0f°");
+            const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            if (GradientRows("##v2dvstrokestops", t.strokeStops, t.strokeC, white))
+               changed = true;
+         }
          ImGui::TextDisabled("%s", T("Dash"));
          ImGui::SetNextItemWidth(kWellL);
          changed |= FieldWell::Slider("##v2dvdash", &t.dash, params::view2d::dash_lo, params::view2d::dash_hi, t.dash > 0.0f ? "Dash %.0f" : "Solid");
@@ -8896,6 +12278,17 @@ namespace
             changed |= FieldWell::Slider("##v2dvarrow", &t.arrowSize, params::view2d::arrow_size_lo, params::view2d::arrow_size_hi, "Head %.1f\xC3\x97");
             if (ImGui::IsItemActivated())
                undo();
+            if (t.arrowS == 2 || t.arrowE == 2)
+            {
+               ImGui::SetNextItemWidth(kWellL);
+               if (FieldWell::Slider("##v2dvconcave", &t.arrowConcave, params::view2d::arrow_concave_lo, params::view2d::arrow_concave_hi, "Concavity %.0f%%"))
+               {
+                  t.arrowConcave = std::round(t.arrowConcave);   // whole percents, as Photoshop's field
+                  changed = true;
+               }
+               if (ImGui::IsItemActivated())
+                  undo();
+            }
          }
          ImGui::TextDisabled("%s", T("Pressure"));
          ImGui::SetNextItemWidth(kWellL);
@@ -8948,7 +12341,8 @@ namespace
       const bool rect = picked != nullptr ? picked->type == Shape::kRect : sShapeKind <= 1;
       const bool poly = picked != nullptr ? (picked->type == Shape::kPolygon || picked->type == Shape::kStar) : (sShapeKind == 3 || sShapeKind == 4);
       const bool star = picked != nullptr ? picked->type == Shape::kStar : sShapeKind == 4;
-      if ((rect || poly) && (picked != nullptr || sTool == kShape))
+      const bool tri = picked != nullptr ? picked->type == Shape::kTriangle : sShapeKind == 6;
+      if ((rect || poly || tri) && (picked != nullptr || sTool == kShape))
       {
          gap();
          ImGui::SetNextItemWidth(kWellL);
@@ -8966,7 +12360,12 @@ namespace
             }
          }
          if (ImGui::IsItemActivated())
-            undo();
+         {
+            if (const char* rn = RadiusEditName(picked))
+               PushUndoCheckpoint(rn);
+            else
+               undo();
+         }
          next();
          if (TextChip(L("Absolute##v2dvrabs"), sRadiusAbs, T("Radius in px, not a percentage of the shape")))
             sRadiusAbs = !sRadiusAbs;
@@ -9082,6 +12481,8 @@ namespace
          if (MenuParts::BeginPopup("##v2ddefpop"))
          {
             if (MenuParts::Item(T("Subdivide Points"))) { undo(); Scene2DNode::SubdividePath(*picked); sTool = kNode; Touch(); }
+            if (MenuParts::Item(T("Simplify"), nullptr, false, picked->type == Scene2DNode::Shape::kPath)) { undo(); Scene2DNode::SimplifyShape(*picked, 1.0f); sTool = kNode; Touch(); }
+            if (MenuParts::Item(T("Simplify More"), nullptr, false, picked->type == Scene2DNode::Shape::kPath)) { undo(); Scene2DNode::SimplifyShape(*picked, 4.0f); sTool = kNode; Touch(); }
             if (MenuParts::Item(T("Wave"))) { undo(); Scene2DNode::DeformShape(*picked, 0, 18.0f, 2.0f); sTool = kNode; Touch(); }
             if (MenuParts::Item(T("Roughen"))) { undo(); Scene2DNode::DeformShape(*picked, 1, 10.0f, 2.0f); sTool = kNode; Touch(); }
             if (MenuParts::Item(T("Twist"))) { undo(); Scene2DNode::DeformShape(*picked, 2, 24.0f, 1.5f); sTool = kNode; Touch(); }
@@ -9115,6 +12516,18 @@ namespace
             PushUndoCheckpoint("Feather vector mask");
          if (ImGui::IsItemHovered())
             HelpTip("%s", T("Vector mask feather radius"));
+         next();
+         ImGui::SetNextItemWidth(kWellM);
+         float dens = a->vmaskDensity * 100.0f;   // shown in whole percents, as Photoshop's Properties
+         if (FieldWell::Slider("##v2dvmd", &dens, params::view2d::fill_pct_lo, params::view2d::fill_pct_hi, "Density %.0f%%"))
+         {
+            a->vmaskDensity = std::round(dens) / 100.0f;
+            Touch();
+         }
+         if (ImGui::IsItemActivated())
+            PushUndoCheckpoint("Vector mask density");
+         if (ImGui::IsItemHovered())
+            HelpTip("%s", T("How much the vector mask hides beyond its path"));
       }
       if (changed)
       {
@@ -9463,6 +12876,16 @@ namespace
       float* colour = l != nullptr ? l->textC : sTextC;
       bool changed = false;
       auto undo = [&]() { if (l != nullptr) PushUndoCheckpoint("Text style"); };
+      if (TextChip(L("Mask##v2dtmask"), sTypeMask, T("Type Mask: the text you type becomes a selection (Shift adds, Alt subtracts)")))
+      {
+         if (sTextEdit != 0)
+            EndTextEdit(doc);
+         sTypeMask = !sTypeMask;
+      }
+      next();
+      if (TextChip(L("Vertical##v2dtvert"), sTypeVertical, T("Vertical Type: new type stacks its letters in columns")))
+         sTypeVertical = !sTypeVertical;
+      gap();
       changed |= FontPicker("##v2dfont", font, 2.0f * kWellM, undo);
       next();
       ImGui::SetNextItemWidth(kWellM);
@@ -9524,7 +12947,7 @@ namespace
       { kLasso, "##v2dlasso", IconsInfinite::Lasso, "Lasso (L)", 1 },
       { kWand, "##v2dwand", IconsInfinite::Wand, "Magic wand (W)", 1 },
       { kSelBrush, "##v2dselbrush", IconsInfinite::SelBrush, "Selection brush (W). Alt takes away", 1 },
-      { kObjectSel, "##v2dobjsel", IconsInfinite::ObjectSel, "Object selection (W). Drag a box round it", 1 },
+      { kObjectSel, "##v2dobjsel", IconsInfinite::ObjectSel, "Object selection (W). Click an object or drag a box round it", 1 },
       { kCrop, "##v2dcrop", IconsInfinite::Crop, "Crop (C). Enter applies, Esc cancels", 1 },
       { kPick, "##v2dpick", IconsInfinite::Eyedropper, "Eyedropper (I). Alt sets the background", 1 },
       { kStylePick, "##v2dstylepick", IconsInfinite::StylePick, "Style picker (I). Click to take, click to give", 1 },
@@ -9532,12 +12955,14 @@ namespace
       { kHeal, "##v2dheal", IconsInfinite::Heal, "Healing brush (J). Alt-click sets the source", 2 },
       { kBlemish, "##v2dblemish", IconsInfinite::Blemish, "Blemish removal (J). Click a spot", 2 },
       { kPatch, "##v2dpatch", IconsInfinite::Patch, "Patch (J). Drag the selection to clean pixels", 2 },
-      { kInpaint, "##v2dinpaint", IconsInfinite::Inpaint, "Inpainting brush (J). Paint over to remove", 2 },
+      { kCAMove, "##v2dcamove", IconsInfinite::ContentMove, "Content-aware move (J). Drag the selection; its old place is filled", 2 },
+      { kInpaint, "##v2dinpaint", IconsInfinite::Inpaint, "Remove (J). Paint over to remove; a ring takes what it encloses", 2 },
       { kRedEye, "##v2dredeye", IconsInfinite::RedEye, "Red eye (J)", 2 },
       { kBrush, "##v2dbrush", IconsInfinite::Brush, "Brush (B). Alt picks a colour, Shift-click draws a line", 2 },
       { kMixer, "##v2dmixer", IconsInfinite::PaintMixer, "Paint mixer (B). Wet paint", 2 },
       { kColourReplace, "##v2dcolrep", IconsInfinite::ColourReplace, "Colour replacement (B)", 2 },
       { kClone, "##v2dclone", IconsInfinite::CloneStamp, "Clone stamp (S). Alt-click sets the source", 2 },
+      { kPatternStamp, "##v2dpatstamp", IconsInfinite::CloneStamp, "Pattern stamp (S). Paints the chosen pattern", 2 },
       { kUndoBrush, "##v2dundobrush", IconsInfinite::UndoBrush, "Undo brush (S). Alt-click sets the state", 2 },
       { kEraser, "##v2derase", IconsInfinite::Erase, "Eraser (E)", 2 },
       { kBgErase, "##v2dbgerase", IconsInfinite::BgErase, "Background eraser (E)", 2 },
@@ -9603,8 +13028,8 @@ namespace
          { { "Move", { kMove, kPerspective, kMeshWarp } },
            { "Select", { kMarquee, kLasso, kWand, kSelBrush, kObjectSel } },
            { "Crop and sample", { kCrop, kPick, kStylePick, kMeasure } } },
-         { { "Retouch", { kHeal, kBlemish, kPatch, kInpaint, kRedEye } },
-           { "Paint", { kBrush, kMixer, kColourReplace, kClone, kUndoBrush } },
+         { { "Retouch", { kHeal, kBlemish, kPatch, kCAMove, kInpaint, kRedEye } },
+           { "Paint", { kBrush, kMixer, kColourReplace, kClone, kPatternStamp, kUndoBrush } },
            { "Erase", { kEraser, kBgErase, kFloodErase } } },
          { { "Fill and tune", { kGradient, kFill, kBlur, kSharpen, kMedian, kDodge, kBurn, kSponge } },
            { "Draw and type", { kPen, kText, kNode, kShape } },
@@ -9936,14 +13361,106 @@ namespace
       if (!MenuParts::SubMenu(T("Transform"), can))
          return;
       if (MenuParts::Item(T("Free Transform"), Sc("Ctrl+T"))) BeginFreeTransform(doc);
+      // Again repeats the last turn or flip made from this menu on what is selected now.
+      if (MenuParts::Item(T("Again"), nullptr, false, sLastXf != 0))
+         sLastXf == 1 ? TurnSelection(doc, sLastXfDeg) : FlipSelection(doc, sLastXfVert);
       MenuParts::Separator();
-      if (MenuParts::Item(T("Rotate 90° Clockwise"))) TurnSelection(doc, 90.0f);
-      if (MenuParts::Item(T("Rotate 90° Counter Clockwise"))) TurnSelection(doc, -90.0f);
-      if (MenuParts::Item(T("Rotate 180°"))) TurnSelection(doc, 180.0f);
+      static const char* const kTurn[3] = { "Rotate 90° Clockwise", "Rotate 90° Counter Clockwise", "Rotate 180°" };
+      static const float kTurnDeg[3] = { 90.0f, -90.0f, 180.0f };
+      for (int i = 0; i < 3; i++)
+         if (MenuParts::Item(T(kTurn[i])))
+         {
+            TurnSelection(doc, kTurnDeg[i]);
+            RecordTransform(1, kTurnDeg[i], false);
+         }
       MenuParts::Separator();
-      if (MenuParts::Item(T("Flip Horizontal"))) FlipSelection(doc, false);
-      if (MenuParts::Item(T("Flip Vertical"))) FlipSelection(doc, true);
+      for (int v = 0; v < 2; v++)
+         if (MenuParts::Item(T(v == 0 ? "Flip Horizontal" : "Flip Vertical")))
+         {
+            FlipSelection(doc, v == 1);
+            RecordTransform(2, 0.0f, v == 1);
+         }
       ImGui::EndMenu();
+   }
+
+   static const char* const kCombineNames[4] = { "Unite Shapes", "Subtract Front Shape", "Intersect Shape Areas", "Exclude Overlapping Shapes" };
+
+   // Layer > Combine Shapes with two or more vector layers selected: they merge into the top one (PhotoCraft
+   // combine_shapes_*). One undo step; a refusal (locked layer, untransformable item) leaves nothing behind.
+   int SelectedVectorLayers(Scene2DNode* doc)
+   {
+      int n = 0;
+      for (int id : sSel)
+         if (const Layer* l = doc->FindLayer(id); l != nullptr && l->kind == Kind::Vector)
+            n++;
+      return n;
+   }
+
+   void CombineShapes(Scene2DNode* doc, int op)
+   {
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint(kCombineNames[std::clamp(op, 0, 3)]);
+      const int keep = doc->CombineShapeLayers(sSel, op);
+      if (keep == 0)
+      {
+         RollbackUndoTo(undo0);
+         return;
+      }
+      sSel = { keep };
+      sItem = -1;
+      Touch();
+   }
+
+   void CombineShapesSubMenu(Scene2DNode* doc)
+   {
+      if (!MenuParts::SubMenu(T("Combine Shapes"), SelectedVectorLayers(doc) > 1))
+         return;
+      for (int i = 0; i < 4; i++)
+         if (MenuParts::Item(T(kCombineNames[i])))
+            CombineShapes(doc, i);
+      ImGui::EndMenu();
+   }
+
+   void AlignSubMenus(Scene2DNode* doc)
+   {
+      static const char* const kAlignNames[6] = { "Left Edges", "Horizontal Centres", "Right Edges", "Top Edges", "Vertical Centres", "Bottom Edges" };
+      if (MenuParts::SubMenu(T("Align"), !sSel.empty()))
+      {
+         for (int i = 0; i < 6; i++)
+         {
+            if (i == 3)
+               MenuParts::Separator();
+            if (MenuParts::Item(T(kAlignNames[i])))
+               Align(doc, i);
+         }
+         MenuParts::Separator();
+         static const char* const kTo[3] = { "Align to Selection", "Align to Canvas", "Align to Key Object" };
+         for (int i = 0; i < 3; i++)
+            if (MenuParts::Item(T(kTo[i]), nullptr, sAlignTo == i))
+               sAlignTo = i;
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("Distribute"), sSel.size() > 1))
+      {
+         for (int i = 0; i < 6; i++)
+         {
+            if (i == 3)
+               MenuParts::Separator();
+            if (MenuParts::Item(T(kAlignNames[i])))
+               Distribute(doc, i);
+         }
+         MenuParts::Separator();
+         if (MenuParts::Item(T("Horizontal Spacing")))
+            Distribute(doc, 6);
+         if (MenuParts::Item(T("Vertical Spacing")))
+            Distribute(doc, 7);
+         if (sAlignTo == 2)
+         {
+            ImGui::SetNextItemWidth(kWellL);
+            FieldWell::Slider("##v2ddistgap", &sDistSpacing, params::view2d::dist_spacing_lo, params::view2d::dist_spacing_hi, "Spacing %.0f px");
+         }
+         ImGui::EndMenu();
+      }
    }
 
    // Document crops from a menu: to the selection's box, or Trim to what the layers show (transparent edges cut).
@@ -9973,6 +13490,39 @@ namespace
       Touch();
    }
 
+   // Trim based on a corner's colour (Photoshop's Trim > Top Left / Bottom Right Pixel Color): the edges that are
+   // exactly that colour, alpha included, are cut. A picture that is all that colour is left alone.
+   bool TrimByCornerColour(Scene2DNode* doc, bool bottomRight)
+   {
+      static int sTrimColFrame = 1 << 26;
+      doc->CookIfNeeded(++sTrimColFrame);
+      std::vector<uint8_t> px;
+      int w = 0, h = 0;
+      if (!doc->ReadOutput(px, w, h) || w <= 0 || h <= 0 || px.size() < (size_t)w * h * params::view2d::kRgba)
+         return false;
+      // Rows come bottom first: document row y is texture row h - 1 - y.
+      auto at = [&](int x, int y) { return &px[((size_t)(h - 1 - y) * w + x) * params::view2d::kRgba]; };
+      uint8_t ref[params::view2d::kRgba];
+      std::copy_n(bottomRight ? at(w - 1, h - 1) : at(0, 0), params::view2d::kRgba, ref);
+      int x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (int y = 0; y < h; y++)
+         for (int x = 0; x < w; x++)
+            if (!std::equal(ref, ref + 4, at(x, y)))
+            {
+               x0 = std::min(x0, x);
+               y0 = std::min(y0, y);
+               x1 = std::max(x1, x);
+               y1 = std::max(y1, y);
+            }
+      if (x1 < 0 || (x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1))
+         return false;
+      PushUndoCheckpoint("Trim");
+      doc->CropTo((float)x0, (float)y0, (float)(x1 + 1), (float)(y1 + 1));
+      sNeedFit = true;
+      Touch();
+      return true;
+   }
+
    // Cmd-click a layer thumbnail (Photoshop): its pixels become the selection; Shift adds, Alt takes away.
    void SelectLayerPixels(Scene2DNode* doc, int id, int op)
    {
@@ -9996,6 +13546,19 @@ namespace
       {
          EndFreeTransform(doc, true);
          sTool = kMeshWarp;
+      }
+      // Warp styles (Photoshop's Warp presets) at a 50% bend, as one mesh warp step; the Mesh Warp tool edits it on.
+      if (a != nullptr && sSel.size() == 1 && a->kind == Kind::Paint && MenuParts::SubMenu(T("Warp Style")))
+      {
+         for (int st = 1; st < Scene2DNode::kWarpStyleCount; st++)
+            if (MenuParts::Item(T(Scene2DNode::WarpStyleName(st))))
+            {
+               EndFreeTransform(doc, true);
+               PushUndoCheckpoint("Warp style");
+               doc->WarpLayerStyle(a->id, st, 50.0f, 0.0f, 0.0f, false);
+               Touch();
+            }
+         ImGui::EndMenu();
       }
       MenuParts::Separator();
       if (MenuParts::Item(T("Rotate 180°"))) TurnSelection(doc, 180.0f);
@@ -10205,7 +13768,7 @@ namespace
                   dl->AddRectFilled(ImVec2(c.x - len, c.y + o - tok::view2d_context_bar_items_gap), ImVec2(c.x + len, c.y + o + tok::view2d_context_bar_items_gap), col);
             }
             if (hit)
-               Distribute(doc, i);
+               Distribute(doc, kBarDistribute[i]);   // the bar's two: centres across, centres down
          }
          {
             gap();
@@ -10222,14 +13785,34 @@ namespace
       else if (sTool == kCrop && sCropOn)
       {
          char dims[64];
-         std::snprintf(dims, sizeof(dims), "%d x %d", (int)std::fabs(sCrop[2] - sCrop[0]), (int)std::fabs(sCrop[3] - sCrop[1]));
+         int qw = 0, qh = 0;
+         if (sCropPersp && Scene2DNode::PerspectiveCropSize(CropQuadF(), doc->Doc().w * 0.5f, doc->Doc().h * 0.5f, 0, 0, qw, qh))
+            std::snprintf(dims, sizeof(dims), "%d x %d", qw, qh);
+         else
+            std::snprintf(dims, sizeof(dims), "%d x %d", (int)std::fabs(sCrop[2] - sCrop[0]), (int)std::fabs(sCrop[3] - sCrop[1]));
          const float rowTop = ImGui::GetCursorScreenPos().y;
          CentredText(rowTop, dims);
          gap();
          static const char* kRatio[7] = { "Free", "Original", "1:1", "4:3", "3:2", "16:9", "9:16" };
-         if (BarCombo("##v2dcratio", &sCropRatio, kRatio, 7, kWellM))
-            FitCropRatio(doc);
+         if (TextChip(L("Perspective##v2dcpersp"), sCropPersp, T("Drag four corners onto a slanted rectangle; it becomes the document")))
+         {
+            if (!sCropPersp)
+               StartCropQuad();
+            sCropPersp = !sCropPersp;
+            sCropNote.clear();
+         }
          next();
+         if (!sCropPersp)
+         {
+            if (BarCombo("##v2dcratio", &sCropRatio, kRatio, (int)std::size(kRatio), kWellM))
+               FitCropRatio(doc);
+            next();
+            BarSlider("##v2dcangle", &sCropAngle, params::view2d::crop_angle_lo, params::view2d::crop_angle_hi, "Angle %.1f°", kWellM);
+            next();
+            if (TextChip(L("Straighten##v2dcstr"), sCropStraighten, T("Draw a line along what should be level")))
+               sCropStraighten = !sCropStraighten;
+            next();
+         }
          if (TextChip(L("Thirds##v2dthirds"), sCropThirds, T("Rule of thirds guides")))
             sCropThirds = !sCropThirds;
          next();
@@ -10238,14 +13821,40 @@ namespace
          next();
          if (TextChip(L("Reveal##v2dcrev"), sCropReveal, T("Show outside the crop")))
             sCropReveal = !sCropReveal;
+         next();
+         if (TextChip(L("Delete##v2dcdel"), sCropDelete, T("Delete Cropped Pixels: paint layers lose what lies outside; type and node layers stay whole")))
+            sCropDelete = !sCropDelete;
+         if (!sCropPersp)
+         {
+            next();
+            if (TextChip(L("Fill##v2dcfill"), sCropFill, T("Content-Aware: rebuild what the crop uncovers from the active layer")))
+               sCropFill = !sCropFill;
+         }
          gap();
+         if (!sCropPersp)
+         {
+            float* const pt[3] = { &sCropTarget[0], &sCropTarget[1], &sCropTarget[2] };
+            const char* const ft[3] = { "W %.0f", "H %.0f", "%.0f ppi" };
+            DragMulti(T("Target"), pt, ft, params::view2d::crop_target_fields, 1.0f, 0.0f, params::view2d::size_def);
+            gap();
+         }
+         if (!sCropNote.empty())
+         {
+            ImGui::TextUnformatted(sCropNote.c_str());
+            next();
+         }
          if (TextChip(L("Apply##v2dcropok"), false, T("Crop the document (Enter)")) && CropBoxOk())
          {
+            const size_t undo0 = gUndoStack.size();
             PushUndoCheckpoint("Crop document");
-            doc->CropTo(sCrop[0], sCrop[1], sCrop[2], sCrop[3]);
-            sCropOn = false;
-            sTool = kMove;
-            sNeedFit = true;
+            if (ApplyCrop(doc))
+            {
+               sCropOn = false;
+               sTool = kMove;
+               sNeedFit = true;
+            }
+            else
+               RollbackUndoTo(undo0);
          }
          next();
          if (TextChip(L("Cancel##v2dcropno"), false, T("Esc")))
@@ -10278,7 +13887,11 @@ namespace
       const float availW = Ui::AvailW();
       const float startX = ImGui::GetCursorPosX();
       if (sTool != kCrop)
-         sCropOn = false;
+      {
+         sCropOn = sCropStraighten = sCropPersp = false;
+         sCropAngle = 0.0f;
+         sCropNote.clear();
+      }
       if (sTool != kLasso)
          sPoly.clear();
       if (sTool != kPen && sPenItem >= 0)
@@ -10497,6 +14110,29 @@ namespace
    void CopyLayerEffects(const Layer& l);
    void PasteLayerEffects(Scene2DNode* doc, int id);
 
+   // Select > Find Layers / Isolate Layers: a row shows when it matches (its name holds the find text, it is one of
+   // the isolated layers), or when a layer inside it does.
+   bool RowShown(Scene2DNode* doc, const Layer& l)
+   {
+      const bool finding = sLayerFindOn && sLayerFind[0] != 0;
+      if (sIsolated.empty() && !finding)
+         return true;
+      bool self = sIsolated.empty() || std::find(sIsolated.begin(), sIsolated.end(), l.id) != sIsolated.end();
+      if (self && finding)
+      {
+         std::string name = LayerName(l), want = sLayerFind;
+         for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
+         for (char& ch : want) ch = (char)std::tolower((unsigned char)ch);
+         self = name.find(want) != std::string::npos;
+      }
+      if (self)
+         return true;
+      for (int kid : doc->ChildrenOf(l.id))
+         if (const Layer* k = doc->FindLayer(kid); k != nullptr && RowShown(doc, *k))
+            return true;
+      return false;
+   }
+
    void DrawLayerRows(Scene2DNode* doc, int parent, int depth, float w)
    {
       if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
@@ -10506,7 +14142,7 @@ namespace
       for (int k = (int)kids.size() - 1; k >= 0; k--)
       {
          Layer* l = doc->FindLayer(kids[k]);
-         if (l == nullptr)
+         if (l == nullptr || !RowShown(doc, *l))
             continue;
          const int id = l->id;
          ImGui::PushID(id);
@@ -10528,8 +14164,7 @@ namespace
                doc->soloLayer = doc->soloLayer == id ? 0 : id;
             else
             {
-               PushUndoCheckpoint(l->visible ? "Hide layer" : "Show layer");
-               l->visible = !l->visible;
+               SetLayerVisible(doc, l, !l->visible, l->visible ? "Hide layer" : "Show layer");
                sEyeDrag = l->visible ? 1 : 0;
                Touch();
             }
@@ -10537,7 +14172,7 @@ namespace
          else if (sEyeDrag >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
                   ImGui::IsMouseHoveringRect(ImVec2(p.x + tok::space_1, p.y), ImVec2(p.x + tok::view2d_layer_rows_x_md, p.y + rowH)) && l->visible != (sEyeDrag == 1))
          {
-            l->visible = sEyeDrag == 1;
+            SetLayerVisible(doc, l, sEyeDrag == 1, nullptr);   // the same step as the press that began the drag
             Touch();
          }
          glyph::Draw(dl, ImVec2(p.x + tok::view2d_layer_rows_x_sm, p.y + rowH * 0.5f), tok::icon_control,
@@ -10596,7 +14231,7 @@ namespace
             if (UiInteract::Hit("##pthumb", tsz))
             {
                SelectOnly(id);
-               sEditMask = false;
+               sEditMask = sEditFxMask = false;
                sVecTarget = 0;
             }
             if (!aimMask && !aimVMask && Active(doc) == l)
@@ -10643,6 +14278,7 @@ namespace
                {
                   SelectOnly(id);
                   sEditMask = true;
+                  sEditFxMask = false;
                   sVecTarget = 0;
                }
             }
@@ -10656,7 +14292,10 @@ namespace
                if (!Selected(id))
                   SelectOnly(id);
                if (MenuParts::Item(T("Paint Mask"), nullptr, aimMask))
+               {
                   sEditMask = true;
+                  sEditFxMask = false;
+               }
                if (MenuParts::Item(l->pmaskOn ? T("Disable Mask") : T("Enable Mask"), nullptr))
                {
                   PushUndoCheckpoint(l->pmaskOn ? "Turn mask off" : "Turn mask on");
@@ -10670,7 +14309,11 @@ namespace
                   doc->SelectMaskPixels(id, Scene2DNode::kSelNew);
                }
                if (MenuParts::Item(T("Mask from Selection"), nullptr, false, doc->HasSelection())) sPending.what = Pending::MaskFromSel;
+               if (MenuParts::Item(T("Invert Mask"), Sc("Ctrl+I"))) sPending.what = Pending::InvertMask;
+               if (MenuParts::Item(T("Show Mask Overlay"), "\\", sMaskView == id))
+                  sMaskView = sMaskView == id ? 0 : id;
                MenuParts::Separator();
+               if (MenuParts::Item(T("Apply Mask"), nullptr, false, l->kind == Kind::Paint)) sPending.what = Pending::ApplyMask;
                if (MenuParts::Item(T("Delete Mask"), nullptr)) sPending.what = Pending::RemoveMask;
                MenuParts::EndPopup();
             }
@@ -10692,7 +14335,7 @@ namespace
                else
                {
                   SelectOnly(id);
-                  sEditMask = false;
+                  sEditMask = sEditFxMask = false;
                   sVecTarget = 1;
                   sItem = l->vmask.empty() ? -1 : (int)l->vmask.size() - 1;
                   sItemLayer = id;
@@ -10710,7 +14353,7 @@ namespace
                   SelectOnly(id);
                if (MenuParts::Item(T("Edit Vector Mask"), nullptr, aimVMask))
                {
-                  sEditMask = false;
+                  sEditMask = sEditFxMask = false;
                   sVecTarget = 1;
                   sItem = l->vmask.empty() ? -1 : (int)l->vmask.size() - 1;
                   sItemLayer = id;
@@ -10831,6 +14474,9 @@ namespace
                   Touch();
                }
             }
+            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("V2D_FX"))
+               if (pl->DataSize == (int)(2 * sizeof(int)))
+                  TransferFx(doc, ((const int*)pl->Data)[0], id, ((const int*)pl->Data)[1], io.KeyAlt);
             ImGui::EndDragDropTarget();
          }
          // The whole row opens the menu: eye, fold arrow and thumbnail included.
@@ -10877,6 +14523,10 @@ namespace
                sPending.what = Pending::Duplicate;
             if (!adj)
                TransformSubMenu(doc);
+            if (!adj)
+               AlignSubMenus(doc);
+            if (l->kind == Kind::Vector)
+               CombineShapesSubMenu(doc);
             if (l->kind != Kind::Fill && l->kind != Kind::Adjust && MenuParts::Item(T("Select Layer Pixels")))
                SelectLayerPixels(doc, id, Scene2DNode::kSelNew);
             MenuParts::Separator();
@@ -10884,6 +14534,23 @@ namespace
             if (sSel.size() > 1 ? MenuParts::Item(T("Merge Layers"), Sc("Ctrl+E"))
                                 : MenuParts::Item(T("Merge Down"), Sc("Ctrl+E"), false, LayerUnder(doc, id) != 0))
                sPending.what = Pending::MergeDown;
+            if (adj && sSel.size() <= 1)
+            {
+               const Layer* under = doc->FindLayer(LayerUnder(doc, id));
+               if (MenuParts::Item(T("Apply to Layer Below"), nullptr, false, under != nullptr && under->kind == Kind::Paint))
+                  ApplyAdjustmentBelow(doc, id);
+            }
+            if (l->kind == Kind::Paint && sSel.size() <= 1 && MenuParts::SubMenu(T("Match Color")))
+            {
+               GraphNode* self = DocGraphNode();
+               for (GraphNode& gn : gNodes)
+                  if (auto* other = dynamic_cast<Scene2DNode*>(gn.node.get()); other != nullptr && &gn != self)
+                     if (MenuParts::Item((std::string("Document ") + std::to_string(gn.index)).c_str()))
+                        MatchColorFrom(doc, id, other);
+               if (MenuParts::Item(T("Neutralize")))
+                  MatchColorFrom(doc, id, nullptr, 0.0f, true);
+               ImGui::EndMenu();
+            }
             if (!adj)
             {
                if (MenuParts::Item(T("Merge Visible"), Sc("Shift+Ctrl+E"))) sPending.what = Pending::MergeVisible;
@@ -10892,8 +14559,12 @@ namespace
                if (l->kind == Kind::Group && MenuParts::Item(T("Flatten Group"), nullptr)) sPending.what = Pending::FlattenGroup;
                if (MenuParts::Item(T("Flatten Image"), nullptr)) sPending.what = Pending::Flatten;
             }
+            ExportLayerMenu(doc, l->id);
             MenuParts::Separator();
             if (MenuParts::Item(T("Group Layers"), Sc("Ctrl+G"))) sPending.what = Pending::Group;
+            if (MenuParts::Item(T("Group from Layers..."), nullptr, false, !sSel.empty()))
+               sGroupAsk = true;
+            LinkItems(doc);
             if (l->kind == Kind::Group && MenuParts::Item(T("Ungroup"), Sc("Shift+Ctrl+G"))) sPending.what = Pending::Ungroup;
             if (!l->clip)
                clipItem();
@@ -10902,13 +14573,16 @@ namespace
                if (!l->HasPixelMask() && MenuParts::Item(T("Add Layer Mask"), nullptr))
                   sPending.what = doc->HasSelection() ? Pending::MaskFromSel : Pending::AddMask;
                if (MenuParts::Item(T("Mask from Selection"), nullptr, false, doc->HasSelection())) sPending.what = Pending::MaskFromSel;
+               if (MenuParts::Item(T("Hide Selection"), nullptr, false, doc->HasSelection() && !l->HasPixelMask())) sPending.what = Pending::HideSel;
+               if (l->kind == Kind::Paint && MenuParts::Item(T("Mask from Transparency"), nullptr)) sPending.what = Pending::MaskFromAlpha;
+               if (MenuParts::Item(T("Mask All Objects"), nullptr, false, !doc->AiSelectWaiting())) sPending.what = Pending::MaskObjects;
                if (l->HasPixelMask() && MenuParts::Item(T("Delete Layer Mask"), nullptr)) sPending.what = Pending::RemoveMask;
                if (!l->hasVMask && MenuParts::Item(T("Add Vector Mask"), nullptr)) sPending.what = Pending::AddVMask;
                if (l->hasVMask)
                {
                   if (MenuParts::Item(T("Edit Vector Mask"), nullptr, sVecTarget == 1 && Active(doc) == l))
                   {
-                     sEditMask = false;
+                     sEditMask = sEditFxMask = false;
                      sVecTarget = 1;
                      sItem = l->vmask.empty() ? -1 : (int)l->vmask.size() - 1;
                      sItemLayer = l->id;
@@ -10935,6 +14609,12 @@ namespace
                sSideOpen = true;
             }
             if (l->kind == Kind::Paint && MenuParts::Item(T("Convert to Draw Node"), nullptr)) sPending.what = Pending::ToDraw;
+            // Offset by half with wrap: the tile's edges meet in the middle, where a seam shows and can be painted out.
+            if (l->kind == Kind::Paint && MenuParts::Item(T("Offset Half, Wrapped"), nullptr))
+            {
+               PushUndoCheckpoint("Offset layer");
+               doc->OffsetPixels(l->id, l->pw / 2, l->ph / 2, true);
+            }
             if ((l->kind == Kind::Text || l->kind == Kind::Vector) && MenuParts::Item(T("Rasterize Layer"), nullptr))
                RasterizeLayer(doc, l->id);
             if (l->kind == Kind::Node && !l->HasSkin() && MenuParts::Item(T("Rasterize Layer"), nullptr))
@@ -10942,6 +14622,31 @@ namespace
             if (l->kind == Kind::Vector && MenuParts::Item(T("Convert to Sketch Node"), nullptr)) sPending.what = Pending::ToSketch;
             if (l->kind == Kind::Text && MenuParts::Item(T("Convert to Text Node"), nullptr)) sPending.what = Pending::ToText;
             if (l->kind == Kind::Text && MenuParts::Item(T("Convert to Shapes"), nullptr)) sPending.what = Pending::ToShapes;
+            if (l->kind != Kind::Group && !adj && MenuParts::Item(T("Trace to Vector..."), nullptr)) sTraceAsk = true;
+            if (l->kind != Kind::Group && !adj && MenuParts::Item(T("Extract Text to Type Layer"), nullptr))
+            {
+               PushUndoCheckpoint("Extract Text");
+               if (doc->ExtractTextLayers(false, l->id) > 0)
+                  Touch();
+            }
+            if (l->kind != Kind::Group && !adj && MenuParts::Item(T("Upscale 2x"), nullptr))
+            {
+               PushUndoCheckpoint("Upscale 2x");
+               if (doc->UpscaleLayer2x(l->id) > 0)
+                  Touch();
+            }
+            if (l->kind != Kind::Group && !adj && MenuParts::Item(T("Photo to Line Art"), nullptr))
+            {
+               PushUndoCheckpoint("Photo to Line Art");
+               if (doc->LineArtLayer(l->id) > 0)
+                  Touch();
+            }
+            if (l->kind != Kind::Group && !adj && MenuParts::Item(T("Colorize"), nullptr))
+            {
+               PushUndoCheckpoint("Colorize");
+               if (doc->ColorizeLayer(l->id) > 0)
+                  Touch();
+            }
             if (!adj && MenuParts::Item(T("Layer as Output"), nullptr, l->output)) sPending.what = Pending::LayerOutput;
             if (!adj && doc->CanTakeBelow(*l) && MenuParts::Item(T("Effect on Below"), nullptr, l->below)) sPending.what = Pending::LayerBelow;
             if (l->warpOn && MenuParts::Item(T("Reset Distort"), nullptr))
@@ -11134,6 +14839,21 @@ namespace
       const float rowsW = Ui::AvailW();
       if (doc->Layers().empty())
          CentredText(ImGui::GetCursorScreenPos().y, T("No layers"));
+      if (sLayerFindOn || !sIsolated.empty())
+      {
+         if (sLayerFindOn)
+         {
+            ImGui::SetNextItemWidth(rowsW - ImGui::CalcTextSize(T("Done")).x - tok::space_4);
+            FieldWell::InputText("##v2dlayerfind", sLayerFind, sizeof sLayerFind, 0);
+            FormParts::Inline(0.0f, tok::space_1);
+         }
+         if (TextChip(L("Done##v2dlayerfinddone"), false, T("Show every layer again")))
+         {
+            sLayerFindOn = false;
+            sLayerFind[0] = 0;
+            sIsolated.clear();
+         }
+      }
       DrawLayerRows(doc, 0, 0, rowsW);
       // Dropping below the last row puts a layer at the bottom of the document.
       Ui::Claim(ImVec2(rowsW, std::max(tok::view2d_layers_card_min, Ui::AvailH())));
@@ -11334,6 +15054,13 @@ namespace
             ModNext(*l, Scene2DNode::kLfFillAngle);
             SliderRow(T("Angle"), &l->fillAngle, params::view2d::fill_angle_lo, params::view2d::fill_angle_hi, "%.0f°");
          }
+         if (type >= 1 && type <= 5)
+         {
+            // Gradient Fill's Scale and Offset (Photoshop): the span along the angle, and the centre's move.
+            SliderRow(T("Scale"), &l->fillScale, params::view2d::fill_scale_lo, params::view2d::fill_scale_hi, "%.2f");
+            SliderRow(T("Offset X"), &l->fillOff[0], params::view2d::fill_offset_lo, params::view2d::fill_offset_hi, "%.2f");
+            SliderRow(T("Offset Y"), &l->fillOff[1], params::view2d::fill_offset_lo, params::view2d::fill_offset_hi, "%.2f");
+         }
       }
       if (l->kind == Kind::Adjust)
       {
@@ -11364,6 +15091,8 @@ namespace
          }
          if (l->adjType == Scene2DNode::kAdjGradientMap || l->adjMap)
          {
+            if (l->adjType == Scene2DNode::kAdjGradientMap)
+               BoolRow(T("Dither"), &l->adjDither);
             if (GradientRows("##v2dadjgrad", l->stops, l->colorA, l->colorB))
             {
                std::copy(l->stops.front().c, l->stops.front().c + 4, l->colorA);
@@ -11385,16 +15114,30 @@ namespace
          }
          FieldWell::PopStyle();
          UndoOnActivate("Edit text");
+         // A selection in the on-canvas editor: the character controls show its first run and set the selection only
+         // (they work on a stand-in that is folded back into the runs below).
+         const bool selRuns = sTextEdit == l->id && sTextSelA < sTextSelB && sTextSelB <= l->text.size();
+         static Layer sRunProxy;
+         Scene2DNode::RunStyle runShown;
+         if (selRuns)
+         {
+            const std::vector<Scene2DNode::TextRun> runs = Scene2DNode::CharRuns(*l);
+            runShown = runs[Scene2DNode::RunAt(runs, sTextSelA)].st;
+            sRunProxy = Layer();
+            sRunProxy.kind = Kind::Text;
+            Scene2DNode::SetSummary(sRunProxy, runShown);
+         }
+         Layer* tl = selRuns ? &sRunProxy : l;
          {
             auto undo = []() { PushUndoCheckpoint("Text style"); };
             auto next = []() { FormParts::Inline(0.0f, tok::space_1); };
             FieldLabel(T("Font"));
-            if (FontPicker("##v2dtabfont", l->font, sFieldW, undo))
+            if (FontPicker("##v2dtabfont", tl->font, sFieldW, undo))
                Touch();
             // Four chips each, filling the field column so both rows end where the wells above and below do.
             const float chipW = PanelKit::StripW(sFieldW, tok::view2d_chip_w_strip_w_n, 0);
             FieldLabel(T("Style"), sRowH);
-            if (TextStyleChips(&l->bold, &l->italic, &l->underline, &l->caps, undo, next, chipW))
+            if (TextStyleChips(&tl->bold, &tl->italic, &tl->underline, &l->caps, undo, next, chipW))
                Touch();
             FieldLabel(T("Align"), sChip);
             static const char* kGlyphs[3] = { IconsInfinite::TextLeft, IconsInfinite::TextCenter, IconsInfinite::TextRight };
@@ -11417,13 +15160,24 @@ namespace
          {
             Pairs g;
             ModNext(*l, Scene2DNode::kLfFontSize);
-            SliderRow(T("Size"), &l->fontSize, params::view2d::font_size_lo, params::view2d::font_size_hi, "%.0f px");
+            SliderRow(T("Size"), &tl->fontSize, params::view2d::font_size_lo, params::view2d::font_size_hi, "%.0f px");
             ModNext(*l, Scene2DNode::kLfLeading);
             SliderRow(T("Leading"), &l->leading, params::view2d::leading_lo, params::view2d::leading_hi, "%.2f");
             ModNext(*l, Scene2DNode::kLfTracking);
-            SliderRow(T("Tracking"), &l->tracking, params::view2d::tracking_lo, params::view2d::tracking_hi, "%.0f");
+            SliderRow(T("Tracking"), &tl->tracking, params::view2d::tracking_lo, params::view2d::tracking_hi, "%.0f");
          }
-         ColorRow(T("Colour"), l->textC);
+         ColorRow(T("Colour"), tl->textC);
+         if (selRuns)
+         {
+            Scene2DNode::RunStyle now = Scene2DNode::SummaryOf(sRunProxy);
+            now.charStyle = runShown.charStyle;
+            if (now != runShown)
+            {
+               const Scene2DNode::StyleAttrs set = Scene2DNode::DiffAttrs(Scene2DNode::CharAttrsOf(now), Scene2DNode::CharAttrsOf(runShown));
+               Scene2DNode::StyleRange(*l, sTextSelA, sTextSelB, [&](Scene2DNode::RunStyle& r) { Scene2DNode::ApplyCharAttrs(r, set); });
+               Touch();
+            }
+         }
          DragRow(T("Box width"), &l->boxW, 1.0f, "%.0f px", params::view2d::box_w_lo, params::view2d::box_w_hi);
          // Character: lines, band, position and stretch.
          if (l->underline)
@@ -11451,6 +15205,38 @@ namespace
             BoolRow(T("Optical align"), &l->optical);
          }
          SliderRow(T("Offset X"), &l->offsetX, params::view2d::offset_x_lo, params::view2d::offset_x_hi, "%.0f px");
+         // Orientation, type on / in a path, Warp Text.
+         if (l->typeMode == 0)
+            BoolRow(T("Vertical"), &l->vertical);
+         if (l->typeMode != 0)
+         {
+            if (l->typeMode == 1)
+            {
+               SliderRow(T("Start"), &l->pathOffset, params::view2d::path_offset_lo, params::view2d::path_offset_hi, "%.2f");
+               BoolRow(T("Flip"), &l->pathFlip);
+            }
+            if (ActionButton::Draw((std::string(T("Release Path")) + "##v2dtrel").c_str(), ImVec2(-1.0f, 0.0f), ActionButton::Kind::Plain))
+            {
+               PushUndoCheckpoint("Release type path");
+               doc->ReleaseTypePath(l->id);
+               Touch();
+            }
+         }
+         {
+            std::vector<std::string> styles;
+            // Warp Text has no cylinder (the last style); it is a paint layer's Warp Style only.
+            for (int i = 0; i < Scene2DNode::kWarpStyleCount - 1; i++)
+               styles.push_back(T(Scene2DNode::WarpStyleName(i)));
+            ComboRow(T("Warp"), &l->warpStyle, styles);
+            if (l->warpStyle != 0)
+            {
+               Pairs g;
+               BoolRow(T("Vertical warp"), &l->warpVert);
+               SliderRow(T("Bend"), &l->warpBend, params::view2d::warp_bend_lo, params::view2d::warp_bend_hi, "%.0f%%");
+               SliderRow(T("Horizontal"), &l->warpH, params::view2d::warp_bend_lo, params::view2d::warp_bend_hi, "%.0f%%");
+               SliderRow(T("Vertical distortion"), &l->warpV, params::view2d::warp_bend_lo, params::view2d::warp_bend_hi, "%.0f%%");
+            }
+         }
          {
             // OpenType language tag (e.g. tr, nl, sr-Latn); empty = none.
             char buf[24];
@@ -11495,6 +15281,10 @@ namespace
          FieldLabel("");
          if (TextChip(L("Convert to shapes##v2dtoshapes"), false, T("Outlines as a vector layer"), sFieldW))
             sPending.what = Pending::ToShapes;
+         SectionCard::Begin(T("Paragraph Styles"));
+         TypeStyleList(doc, l, true);
+         SectionCard::Begin(T("Character Styles"));
+         TypeStyleList(doc, l, false);
       }
       if (l->kind == Kind::Vector)
       {
@@ -11719,11 +15509,18 @@ namespace
             if (TextChip(L("Delete##v2dpmdel"), false, T("Delete the layer mask")))
                sPending.what = Pending::RemoveMask;
          }
+         if (l->kind == Kind::Vector)
+         {
+            // A soft shape: the fill's own Feather and Density; strokes stay crisp (Photoshop's Properties > Masks).
+            SliderRow(T("Fill feather"), &l->shapeFeather, params::view2d::fill_pct_lo, params::view2d::vmask_feather_hi, "%.0f");
+            SliderRow(T("Fill density"), &l->shapeDensity, 0.0f, 1.0f, "%.2f");
+         }
          if (l->hasVMask)
          {
             BoolRow(T("Vector mask"), &l->vmaskOn);
             BoolRow(T("Invert"), &l->vmaskInvert);
             SliderRow(T("Feather"), &l->vmaskFeather, params::view2d::fill_pct_lo, params::view2d::vmask_feather_hi, "%.0f");
+            SliderRow(T("Density"), &l->vmaskDensity, 0.0f, 1.0f, "%.2f");
             if (TextChip(L("Edit mask##v2dvm"), sVecTarget == 1, T("Pen, shape and node tools edit the mask")))
             {
                sVecTarget = sVecTarget == 1 ? 0 : 1;
@@ -11800,8 +15597,33 @@ namespace
       { "Remove Background", "Mask", "Remove Background", "Compositing", false, true },
       { "Chroma Key", "Mask", "chroma key", "Compositing", false, false },
       { "Luma Key", "Mask", "luma key", "Compositing", false, false },
+      // PhotoCraft Filter menu (owner yes 2026-11-27)
+      { "Crystallize", "Pixelate", "crystallize", "Effects", false, false },
+      { "Facet", "Pixelate", "facet", "Effects", false, false },
+      { "Fragment", "Pixelate", "fragment", "Effects", false, false },
+      { "Mezzotint", "Pixelate", "mezzotint", "Effects", false, false },
+      { "Pointillize", "Pixelate", "pointillize", "Effects", false, false },
+      { "Diffuse", "Stylize", "diffuse", "Effects", false, false },
+      { "Extrude", "Stylize", "extrude", "Effects", false, false },
+      { "Oil Paint", "Stylize", "oil paint", "Effects", false, false },
+      { "Tiles", "Stylize", "tiles", "Effects", false, false },
+      { "Trace Contour", "Stylize", "trace contour", "Effects", false, false },
+      { "Wind", "Stylize", "wind streaks", "Effects", false, false },
+      { "Tilt-Shift", "Blur", "tilt shift", "Effects", false, false },
+      { "Iris Blur", "Blur", "iris blur", "Effects", false, false },
+      { "Spin Blur", "Blur", "spin blur", "Effects", false, false },
+      { "Field Blur", "Blur", "field blur", "Effects", false, false },
+      { "Path Blur", "Blur", "path blur", "Effects", false, false },
+      { "Smart Blur", "Blur", "smart blur", "Effects", false, false },
+      { "Shape Blur", "Blur", "shape blur", "Effects", false, false },
+      { "ZigZag", "Distort", "zigzag", "Effects", false, false },
+      { "Reduce Noise", "Noise", "reduce noise", "Effects", false, false },
+      { "HSB/HSL", "Colour", "hsb hsl", "Effects", false, false },
+      { "Fibers", "Render", "fibers", "Effects", false, false },
+      { "Lens Flare", "Render", "lens flare", "Effects", false, false },
+      { "Lighting Effects", "Render", "lighting effects", "Effects", false, false },
    };
-   const char* const kEffGroups[] = { "Adjust", "Blur", "Distort", "Stylize", "Colour", "Time", "Sim", "Code", "Mask" };
+   const char* const kEffGroups[] = { "Adjust", "Blur", "Distort", "Pixelate", "Stylize", "Noise", "Colour", "Render", "Time", "Sim", "Code", "Mask" };
 
    struct EffAdd { int layer = 0; int native = -1; int node = -1; uint64_t doc = 0; } sEffAdd;
    // 1 up, 2 down, 3 delete, 4 move to `to`, 5 duplicate (native), 6 reset (native)
@@ -11830,9 +15652,13 @@ namespace
       if (cutToSelection && doc->HasSelection())
       {
          const std::vector<uint8_t>& m = doc->SelectionPixels();
-         if (m.size() == (size_t)W * H)
-            for (size_t i = 0; i < m.size(); i++)
-               rgba[i * 4 + 3] = (uint8_t)(rgba[i * 4 + 3] * m[i] / 255);
+         if (m.size() == (size_t)W * H)   // the render is top-down, the selection bottom row first
+            for (int y = 0; y < H; y++)
+               for (int x = 0; x < W; x++)
+               {
+                  uint8_t& a = rgba[((size_t)y * W + x) * 4 + 3];
+                  a = (uint8_t)(a * m[(size_t)(H - 1 - y) * W + x] / 255);
+               }
       }
       bool any = false;
       for (size_t i = 3; i < rgba.size() && !any; i += 4)
@@ -12942,6 +16768,7 @@ namespace
       if (nodeIdx < 0 || nodeIdx >= (int)(sizeof(kNodeEffects) / sizeof(kNodeEffects[0])))
          return;
       const NodeEffectEntry& ne = kNodeEffects[nodeIdx];
+      sLastFilter = nodeIdx;
       GraphNode* host = nullptr;
       for (GraphNode& gn : gNodes)
          if (gn.node.get() == doc)
@@ -13049,7 +16876,32 @@ namespace
       FormParts::Inline(0.0f, tok::space_1);
       EffectPresets(l, preW);
       if (!l.effects.empty())
+      {
          NodeRow(T("Mask from"), &l.effMaskUid, true, "effmask" + std::to_string(l.id));
+         // The painted filter mask: black brings the layer back as it was there.
+         if (!l.HasFilterMask())
+         {
+            if (TextChip(L("Paint a mask##v2dfmadd"), false, T("Add a filter mask to paint where the effects show")))
+               sPending.what = Pending::AddFxMask;
+         }
+         else
+         {
+            const bool aim = sEditFxMask && Active(doc) == &l;
+            if (TextChip(L("Paint mask##v2dfmpaint"), aim, T("The brush paints the filter mask")))
+            {
+               SelectOnly(l.id);
+               sEditFxMask = !aim;
+               sEditMask = false;
+            }
+            FormParts::Inline(0.0f, tok::space_1);
+            if (TextChip(L("Blur##v2dfmblur"), false, T("Blur the filter mask: feathers its edges")))
+               sPending.what = Pending::BlurFxMask;
+            FormParts::Inline(0.0f, tok::space_1);
+            if (TextChip(L("Delete##v2dfmdel"), false, T("Delete the filter mask")))
+               sPending.what = Pending::RemoveFxMask;
+            BarSlider("##v2dfmblurpx", &sFxMaskBlur, params::view2d::feather_lo, params::view2d::feather_hi, "Blur %.0f px", kWellL);
+         }
+      }
       for (int i : ReorderDrag::Order("V2DEFF", (int)l.effects.size()))
       {
          ReorderDrag::Flow(i);
@@ -13252,6 +17104,11 @@ namespace
             FormParts::Inline(0.0f, tok::space_2);
          }
          const ImVec2 np = CardTitle(base + "name", T(english), l->fx[t].on, 1, winKey, T("Click for all settings, right-click for more"));
+         // Drag the style's header onto a layer row: it moves there (Alt copies), PhotoCraft transferEffects.
+         {
+            const int pay[2] = { l->id, t };
+            ReorderDrag::Source("V2D_FX", pay, sizeof(pay), T(english));
+         }
          // Right-click on the header: the style's own menu.
          if (MenuParts::ContextClicked())
             ImGui::OpenPopup("##v2dfxmenu");
@@ -13430,8 +17287,7 @@ namespace
             bool on = l->visible;
             if (CheckBox::Box((base + "on").c_str(), &on))
             {
-               PushUndoCheckpoint(on ? "Show adjustment" : "Hide adjustment");
-               l->visible = on;
+               SetLayerVisible(doc, l, on, on ? "Show adjustment" : "Hide adjustment");
                Touch();
             }
             if (ImGui::IsItemHovered())
@@ -13531,6 +17387,7 @@ namespace
          sSizeFor = sDocUid;
          sSizeSeenW = sCanvasW = sImageW = d.w;
          sSizeSeenH = sCanvasH = sImageH = d.h;
+         sImageDpi = d.dpi;
       }
       SectionCard::Begin(T("Canvas size"));
       {
@@ -13588,12 +17445,23 @@ namespace
             sImageH = (int)std::lround(sImageW * (float)d.h / (float)d.w);
          if (c & 2)
             sImageW = (int)std::lround(sImageH * (float)d.w / (float)d.h);
+         float* const pd[1] = { &sImageDpi };
+         const char* const fd[1] = { "%.0f ppi" };
+         const float dpiWas = sImageDpi;
+         DragMulti(T("Resolution"), pd, fd, params::view2d::one_field, 1.0f, params::view2d::dpi_lo, params::view2d::dpi_hi);
+         if (sImageDpi != dpiWas && sImagePrint && d.dpi > 0)
+         {
+            sImageW = (int)std::lround(d.w * sImageDpi / d.dpi);
+            sImageH = (int)std::lround(d.h * sImageDpi / d.dpi);
+         }
       }
-      ImGui::BeginDisabled(sImageW == d.w && sImageH == d.h);
+      BoolRow(T("Keep print size"), &sImagePrint);
+      ComboRow(T("Resample"), &sImageResample, { T("Smooth"), T("Nearest"), T("Preserve Details") });
+      ImGui::BeginDisabled(sImageW == d.w && sImageH == d.h && sImageDpi == d.dpi);
       if (TextChip(L("Apply##v2dimage"), false, T("Scale the document and every layer with it")))
       {
          PushUndoCheckpoint("Image size");
-         doc->ImageSize(sImageW, sImageH);
+         doc->ImageSizeDpi(sImageW, sImageH, sImageDpi, false, sImageResample == 1, sImageResample == 2);
       }
       ImGui::EndDisabled();
 
@@ -13686,6 +17554,31 @@ namespace
       }
    }
 
+   // A document's label in the picker and the Duplicate To menu: its own name, else "Document N".
+   std::string DocLabel(const GraphNode* gn)
+   {
+      auto* d = gn != nullptr ? dynamic_cast<Scene2DNode*>(gn->node.get()) : nullptr;
+      if (d != nullptr && !d->Doc().name.empty())
+         return d->Doc().name;
+      return std::string(T("Document")) + " " + std::to_string(gn != nullptr ? gn->index : 0);
+   }
+
+   void ClipLayers(Scene2DNode* doc, const std::vector<int>& ids)
+   {
+      sClip = doc->CopyLayers(ids);
+      sClipDoc = sDocUid;
+      sClipStyles = doc->Doc().textStyles;
+   }
+
+   // The clip as this document should paste it: from another document, with fresh link groups and styles by name.
+   std::vector<Scene2DNode::Layer> ClipFor(Scene2DNode* doc)
+   {
+      std::vector<Scene2DNode::Layer> clip = sClip;
+      if (sClipDoc != 0 && sClipDoc != sDocUid)
+         doc->AdoptLayers(clip, sClipStyles);
+      return clip;
+   }
+
    void DrawDocPicker(Scene2DNode* doc, float w)
    {
       std::vector<GraphNode*> docs;
@@ -13693,7 +17586,7 @@ namespace
          if (dynamic_cast<Scene2DNode*>(gn.node.get()) != nullptr)
             docs.push_back(&gn);
       GraphNode* self = DocGraphNode();
-      auto nameOf = [](const GraphNode* gn) { return std::string("Document ") + std::to_string(gn->index); };
+      auto nameOf = [](const GraphNode* gn) { return DocLabel(gn); };
       ImGui::SetNextItemWidth(w - kIconW - tok::space_1);
       ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(tok::space_2, (PanelKit::Chip() - ImGui::GetFontSize()) * 0.5f));
       const bool docsOpen = MenuParts::BeginCombo("##v2ddocs", self != nullptr ? nameOf(self).c_str() : "");
@@ -13716,8 +17609,22 @@ namespace
       {
          if (MenuParts::Item(T("New Document"))) sPending.what = Pending::NewDoc;
          if (MenuParts::Item(T("Duplicate Document"))) sPending.what = Pending::DuplicateDoc;
+         if (doc != nullptr)
+         {
+            // The document's own name (saved with it; empty shows "Document N").
+            char nameBuf[128];
+            std::snprintf(nameBuf, sizeof nameBuf, "%s", doc->Doc().name.c_str());
+            if (FieldWell::InputText("##v2ddocname", nameBuf, sizeof nameBuf, 0))
+            {
+               doc->Doc().name = nameBuf;
+               gPatchDirty = true;
+            }
+         }
          if (MenuParts::Item(T("Open PSD or ORA..."))) sPending.what = Pending::OpenFile;
+         if (MenuParts::Item(T("New from Clipboard"))) sPending.what = Pending::NewFromClip;
+         if (MenuParts::Item(T("Place Embedded..."), nullptr, false, doc != nullptr)) PlaceEmbedded(doc);
          MenuParts::Separator();
+         ExportSubMenu(doc);
          if (MenuParts::Item(T("Export PSD..."), nullptr, false, doc != nullptr)) sPending.what = Pending::ExportPsd;
          if (MenuParts::Item(T("Export ORA..."), nullptr, false, doc != nullptr)) sPending.what = Pending::ExportOra;
          MenuParts::Separator();
@@ -13984,6 +17891,103 @@ namespace
       const ImVec2 at = self != nullptr ? NodePos(*self) : ImVec2(0, 0);
       switch (todo.what)
       {
+      case Pending::NewFromClip:
+      {
+         // File > New from Clipboard: a document the clipboard picture's size, with the picture as its one layer.
+         std::vector<unsigned char> png, rgba;
+         int w = 0, h = 0;
+         if (std::getenv("INFINITE_VIEW2DTEST") != nullptr || !Platform::ClipboardImage(png, rgba, w, h))
+            break;
+         if (!png.empty())
+         {
+            int ch = 0;
+            constexpr size_t kPx = params::view2d::kRgba;
+            unsigned char* img = stbi_load_from_memory(png.data(), (int)png.size(), &w, &h, &ch, (int)kPx);
+            if (img == nullptr)
+               break;
+            rgba.assign(img, img + (size_t)w * h * kPx);
+            stbi_image_free(img);
+         }
+         if (w <= 0 || h <= 0 || rgba.size() < (size_t)w * h * params::view2d::kRgba)
+            break;
+         PushUndoCheckpoint("New from clipboard");
+         if (Scene2DNode* nd = MakeDoc(at.x, at.y + tok::view2d_run_pending_span, ""))
+         {
+            nd->CanvasSize(w, h, 0);
+            nd->AddFileLayer(0, "Pasted", 0, 0, w, h, rgba);
+            nd->Commit();
+            for (GraphNode& gn : gNodes)
+               if (gn.node.get() == nd)
+                  sDocUid = gn.uid;
+            sSel.clear();
+            sNeedFit = true;
+         }
+         break;
+      }
+      case Pending::DupToDoc:
+      {
+         // Duplicate To: the selected layers (a layer inside a selected group goes with it) into another document,
+         // above its active layer, or into a new document of this one's size. One undo step; the destination shows.
+         std::vector<int> tops;
+         for (int id : sSel)
+         {
+            bool inner = false;
+            for (int o : sSel)
+               inner = inner || (o != id && doc->IsInside(id, o));
+            if (!inner && doc->FindLayer(id) != nullptr)
+               tops.push_back(id);
+         }
+         if (tops.empty())
+            break;
+         Scene2DNode* dst = nullptr;
+         uint64_t dstUid = 0;
+         for (GraphNode& gn : gNodes)
+            if (todo.uid != 0 && gn.uid == todo.uid)
+            {
+               dst = dynamic_cast<Scene2DNode*>(gn.node.get());
+               dstUid = gn.uid;
+            }
+         if (todo.uid != 0 && (dst == nullptr || dst == doc))
+            break;
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Duplicate layers to document");
+         std::vector<int> made;
+         std::string err;
+         if (dst == nullptr)
+         {
+            if ((dst = MakeDoc(at.x, at.y + tok::view2d_run_pending_span, "")) != nullptr)
+               made = dst->TakeLayersAsNewDocument(*doc, tops, "", "");
+         }
+         else
+         {
+            // The panel keeps no selection for a document it is not showing, so the copies go on top there.
+            made = dst->CopyLayersFrom(*doc, tops, 0, &err);
+            if (!made.empty())
+            {
+               sDocUid = dstUid;
+               sNeedFit = true;
+            }
+         }
+         if (made.empty())
+         {
+            RollbackUndoTo(undo0);
+            if (!err.empty())
+               Notices::Post(Notices::Level::Warning, "view2d.dupto", T("Can't duplicate layers"), err);
+            break;
+         }
+         sSel = made;
+         Touch();
+         break;
+      }
+      case Pending::RefineDoc:
+      {
+         PushUndoCheckpoint("Refine to new document");
+         if (Scene2DNode* nd = MakeDoc(at.x, at.y + tok::view2d_run_pending_span, ""))
+            if (const int id = nd->RefineIntoNewDocument(*doc, todo.arg, todo.uid != 0))
+               sSel = { id };
+         Touch();
+         break;
+      }
       case Pending::NewDoc:
          PushUndoCheckpoint("New document");
          MakeDoc(at.x, at.y + tok::view2d_run_pending_span, "");
@@ -14041,7 +18045,7 @@ namespace
       case Pending::RenderImage: RenderImage(); break;
       case Pending::RenderAnim: RenderAnimation(doc); break;
       case Pending::Group:
-         if (!sSel.empty())
+         if (!sSel.empty() && doc->CanGroup(sSel))
          {
             PushUndoCheckpoint("Group layers");
             const int g = doc->GroupLayers(sSel);
@@ -14071,7 +18075,7 @@ namespace
                if (const int nid = doc->MergeLayers({ a->id }, ++sFlatGroupFrame))
                   SelectOnly(nid);
                else
-                  gUndoStack.resize(undo0);
+                  RollbackUndoTo(undo0);
                Touch();
             }
          break;
@@ -14105,7 +18109,7 @@ namespace
          if (const int nid = doc->MergeLayers(ids, ++sMergeFrame))
             SelectOnly(nid);
          else
-            gUndoStack.resize(undo0);   // a refused merge is no step
+            RollbackUndoTo(undo0);   // a refused merge is no step
          Touch();
          break;
       }
@@ -14116,14 +18120,65 @@ namespace
             if (const int nid = SelectionToLayer(doc, false))
                SelectOnly(nid);
          }
+         else if (sSel.size() > 1)
+         {
+            // Every selected layer (a layer inside a selected group goes with its group), each copy above its
+            // original; copies of a linked set are linked to each other, not to the originals.
+            PushUndoCheckpoint("Duplicate layers");
+            std::vector<int> tops;
+            for (int id : sSel)
+            {
+               bool inner = false;
+               for (int o : sSel)
+                  inner = inner || (o != id && doc->IsInside(id, o));
+               if (!inner && doc->FindLayer(id) != nullptr)
+                  tops.push_back(id);
+            }
+            std::vector<std::pair<int, int>> made;
+            for (int id : tops)
+               if (const int c = doc->Duplicate(id))
+                  made.push_back({ id, c });
+            doc->RelinkCopies(made);
+            sSel.clear();
+            for (const auto& m : made)
+               sSel.push_back(m.second);
+            Touch();
+         }
          else if (Layer* a = Active(doc))
          {
             PushUndoCheckpoint("Duplicate layer");
             SelectOnly(doc->Duplicate(a->id));
          }
          break;
+      case Pending::LinkLayers:
+         LinkSelected(doc);
+         break;
+      case Pending::SelectLinked:
+         SelectLinked(doc);
+         break;
       case Pending::Copy:
       case Pending::Cut:
+         // The filter mask targeted: its grey is what is copied (never the layer mask); a cut hides the effects there.
+         if (Layer* fa = Active(doc); sEditFxMask && fa != nullptr && fa->HasFilterMask() && !doc->quickMask)
+         {
+            const bool cut = todo.what == Pending::Cut;
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint(cut ? "Cut" : "Copy");
+            const int src = fa->id;
+            if (const int nid = doc->FilterMaskToLayer(src, src))
+            {
+               ClipToOs(doc, { nid });
+               ClipLayers(doc, { nid });
+               sPasteCount = -1;
+               doc->RemoveLayer(nid);
+               SelectOnly(src);
+               if (cut)
+                  doc->FillFilterMask(src, 0.0f);
+            }
+            else
+               RollbackUndoTo(undo0);
+            break;
+         }
          // The layer the user picked is the one copied. A new selection already picked the layer it covers; re-targeting
          // here made a leftover selection copy the same top layer's pixels again whatever layer was picked since.
          if (SelectionActsOnPixels(doc))
@@ -14134,7 +18189,7 @@ namespace
             if (const int nid = SelectionToLayer(doc, cut))
             {
                ClipToOs(doc, { nid });
-               sClip = doc->CopyLayers({ nid });
+               ClipLayers(doc, { nid });
                sPasteCount = -1;   // pixels paste in place first, like Affinity and Photoshop
                doc->RemoveLayer(nid);
                SelectOnly(src);
@@ -14142,7 +18197,7 @@ namespace
          }
          else if (!sSel.empty())
          {
-            sClip = doc->CopyLayers(sSel);
+            ClipLayers(doc, sSel);
             sPasteCount = 0;
             if (todo.what == Pending::Cut)
                DeleteSelected(doc);
@@ -14153,7 +18208,7 @@ namespace
          if (const int nid = MergedLayer(doc, VisibleTop(doc), true, 0))
          {
             ClipToOs(doc, { nid });
-            sClip = doc->CopyLayers({ nid });
+            ClipLayers(doc, { nid });
             sPasteCount = -1;
             doc->RemoveLayer(nid);
             doc->Commit();
@@ -14182,7 +18237,7 @@ namespace
             Layer* a = Active(doc);
             sPasteCount++;
             const float nudge = tok::view2d_nudge_ratio * std::max(0, sPasteCount);
-            sSel = doc->PasteLayers(sClip, a != nullptr ? a->id : 0, nudge, nudge);
+            sSel = doc->PasteLayers(ClipFor(doc), a != nullptr ? a->id : 0, nudge, nudge);
          }
          break;
       case Pending::Delete: DeleteSelected(doc); break;
@@ -14194,7 +18249,8 @@ namespace
          {
             PushUndoCheckpoint("Add layer mask");
             doc->AddPixelMask(a->id);
-            sEditMask = true;   // like Photoshop: the new mask is what the brush paints
+            sEditMask = true;
+            sEditFxMask = false;          // like Photoshop: the new mask is what the brush paints
          }
          break;
       case Pending::MaskFromSel:
@@ -14204,6 +18260,103 @@ namespace
             doc->MaskFromSelection(a->id);
             doc->Deselect();
             sEditMask = true;
+            sEditFxMask = false;
+         }
+         break;
+      case Pending::MaskFromAlpha:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Mask from transparency");
+            if (doc->MaskFromTransparency(a->id))
+            {
+               sEditMask = true;
+               sEditFxMask = false;
+            }
+            else
+               RollbackUndoTo(undo0);
+         }
+         break;
+      case Pending::HideSel:
+      {
+         // Every selected layer without a mask gets one hiding the selection, in one undo step.
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Hide selection");
+         std::vector<int> ids = sSel;
+         if (ids.empty())
+            if (Layer* a = Active(doc))
+               ids.push_back(a->id);
+         bool any = false;
+         for (int id : ids)
+            any = doc->MaskHideSelection(id) || any;
+         if (any)
+         {
+            doc->Deselect();
+            sEditMask = true;
+            sEditFxMask = false;
+         }
+         else
+            RollbackUndoTo(undo0);
+         break;
+      }
+      case Pending::MaskObjects:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Mask all objects");
+            if (!doc->MaskAllObjects(a->id))
+               RollbackUndoTo(undo0);   // the mask lands later, through AiSelectPoll
+         }
+         break;
+      case Pending::ApplyMask:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Apply layer mask");
+            if (doc->ApplyPixelMask(a->id))
+               sEditMask = sEditFxMask = false;
+            else
+               RollbackUndoTo(undo0);
+         }
+         break;
+      case Pending::AddFxMask:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Add filter mask");
+            if (doc->AddFilterMask(a->id))
+            {
+               sEditFxMask = true;   // like the layer mask: the new mask is what the brush paints
+               sEditMask = false;
+            }
+            else
+               RollbackUndoTo(undo0);
+         }
+         break;
+      case Pending::RemoveFxMask:
+         if (Layer* a = Active(doc); a != nullptr && a->HasFilterMask())
+         {
+            PushUndoCheckpoint("Delete filter mask");
+            doc->RemoveFilterMask(a->id);
+            sEditFxMask = false;
+         }
+         break;
+      case Pending::BlurFxMask:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Blur filter mask");
+            if (!doc->BlurFilterMask(a->id, sFxMaskBlur))
+               RollbackUndoTo(undo0);
+         }
+         break;
+      case Pending::InvertMask:
+         if (Layer* a = Active(doc))
+         {
+            const size_t undo0 = gUndoStack.size();
+            PushUndoCheckpoint("Invert mask");
+            if (!doc->InvertPixelMask(a->id))
+               RollbackUndoTo(undo0);
          }
          break;
       case Pending::RemoveMask:
@@ -14211,7 +18364,7 @@ namespace
          {
             PushUndoCheckpoint("Delete layer mask");
             doc->RemovePixelMask(a->id);
-            sEditMask = false;
+            sEditMask = sEditFxMask = false;
          }
          break;
       case Pending::ToDraw:
@@ -14336,6 +18489,45 @@ namespace
       return MakeDoc(at.x, at.y, read.DocText()) != nullptr;
    }
 
+   // Export Layer (PhotoCraft layer.exportAs): the one layer as a PNG at a chosen size and resample method.
+   int sExportLayerMethod = 1;   // 0 nearest, 1 bilinear, 2 bicubic
+   void ExportLayerMenu(Scene2DNode* doc, int id)
+   {
+      static const char* kMethods[] = { "nearest", "bilinear", "bicubic" };
+      static const char* kMethodNames[] = { "Nearest Neighbour", "Bilinear", "Bicubic" };
+      static const int kScales[] = { 50, 100, 200, 400 };
+      if (!MenuParts::SubMenu(T("Export Layer")))
+         return;
+      // Export As / Quick Export as PNG: the layer at full size, the resampling below.
+      static const char* const kExportAs[] = { "Export As...", "Quick Export as PNG" };
+      for (int quick = 0; quick < 2; quick++)
+         if (MenuParts::Item(T(kExportAs[quick])) && !AuditNoDialog())
+         {
+            const std::string path = Platform::SaveLayeredDialog("layer.png", "png");
+            std::string err;
+            if (!path.empty() && !doc->ExportLayerPng(id, path, 100, kMethods[sExportLayerMethod], &err))
+               fprintf(stderr, "[2D View] could not export the layer (%s)\n", err.c_str());
+            else if (!path.empty())
+               sLastRender = path;
+         }
+      MenuParts::Separator();
+      for (int m = 0; m < 3; m++)
+         if (MenuParts::Item(T(kMethodNames[m]), nullptr, sExportLayerMethod == m))
+            sExportLayerMethod = m;
+      MenuParts::Separator();
+      for (int pct : kScales)
+         if (MenuParts::Item((std::to_string(pct) + "%...").c_str()) && !AuditNoDialog())
+         {
+            const std::string path = Platform::SaveLayeredDialog("layer.png", "png");
+            std::string err;
+            if (!path.empty() && !doc->ExportLayerPng(id, path, pct, kMethods[sExportLayerMethod], &err))
+               fprintf(stderr, "[2D View] could not export the layer (%s)\n", err.c_str());
+            else if (!path.empty())
+               sLastRender = path;
+         }
+      ImGui::EndMenu();
+   }
+
    void ExportLayered(Scene2DNode* doc, const char* ext)
    {
       if (doc == nullptr || AuditNoDialog())
@@ -14449,6 +18641,644 @@ namespace
       return added;
    }
 
+   // ---- Photoshop's menu names for commands the 2D View has (ux-map, 2026-11-27) -------------------------------
+   // The canvas menu's Edit / Image / Layer / Filter / View submenus: each item calls what the panel or the node
+   // already does, under the name a Photoshop user looks for. Number prompts share one small dialog (AskDialog).
+   enum AskWhat { kAskNone, kAskArbitrary, kAskGuide, kAskLayout, kAskEditGuide, kAskDefringe, kAskDecon, kAskScaleFx, kAskLight, kAskFind, kAskCaScale };
+   struct Ask
+   {
+      int what = kAskNone;
+      bool open = false, b = false;
+      float v[3] = { 0.0f, 0.0f, 0.0f };
+      char a[128] = {}, c[128] = {};
+   } sAsk;
+
+   void OpenAsk(int what, float v0 = 0.0f, float v1 = 0.0f, float v2 = 0.0f, bool b = false)
+   {
+      sAsk = Ask();
+      sAsk.what = what;
+      sAsk.v[0] = v0, sAsk.v[1] = v1, sAsk.v[2] = v2;
+      sAsk.b = b;
+      sAsk.open = true;
+   }
+
+   bool GuideSelValid(Scene2DNode* doc)
+   {
+      const Scene2DNode::Document& d = doc->Doc();
+      return sGuideSel >= 0 && sGuideSel < (int)(sGuideSelAxis == 0 ? d.guidesX.size() : d.guidesY.size());
+   }
+
+   void RunAsk(Scene2DNode* doc)
+   {
+      namespace pv = params::view2d;
+      Scene2DNode::Document& d = doc->Doc();
+      Layer* a = Active(doc);
+      const size_t undo0 = gUndoStack.size();
+      std::string err;
+      switch (sAsk.what)
+      {
+         case kAskArbitrary:
+            PushUndoCheckpoint("Rotate canvas");
+            doc->RotateCanvas(sAsk.b ? -sAsk.v[0] : sAsk.v[0]);
+            break;
+         case kAskGuide:
+            PushUndoCheckpoint("New guide");
+            d.guidesOn = true;
+            (sAsk.b ? d.guidesX : d.guidesY).push_back(sAsk.v[0]);
+            doc->Commit();
+            break;
+         case kAskLayout:
+         {
+            PushUndoCheckpoint("New guide layout");
+            d.guidesOn = true;
+            const float m = std::max(0.0f, sAsk.v[2]);
+            const int cols = (int)std::lround(sAsk.v[0]), rows = (int)std::lround(sAsk.v[1]);
+            auto add = [](std::vector<float>& to, float g)
+            {
+               for (float h : to)
+                  if (std::fabs(h - g) < pv::kGuideSame)
+                     return;
+               to.push_back(g);
+            };
+            for (int i = 0; cols > 0 && i <= cols; i++)
+               add(d.guidesX, m + (d.w - m - m) * (float)i / (float)cols);
+            for (int i = 0; rows > 0 && i <= rows; i++)
+               add(d.guidesY, m + (d.h - m - m) * (float)i / (float)rows);
+            doc->Commit();
+            break;
+         }
+         case kAskEditGuide:
+            if (!GuideSelValid(doc))
+               break;
+            PushUndoCheckpoint("Edit guide");
+            {
+               std::vector<float>& from = sGuideSelAxis == 0 ? d.guidesX : d.guidesY;
+               from.erase(from.begin() + sGuideSel);
+               std::vector<float>& to = sAsk.b ? d.guidesX : d.guidesY;
+               to.push_back(sAsk.v[0]);
+               sGuideSelAxis = sAsk.b ? 0 : 1;
+               sGuideSel = (int)to.size() - 1;
+            }
+            doc->Commit();
+            break;
+         case kAskDefringe:
+         case kAskDecon:
+            if (a == nullptr)
+               break;
+            PushUndoCheckpoint(sAsk.what == kAskDefringe ? "Defringe" : "Color decontaminate");
+            if (!doc->Matting(a->id, sAsk.what == kAskDefringe ? 0 : 3, (int)std::lround(sAsk.v[0]), &err))
+               RollbackUndoTo(undo0);
+            break;
+         case kAskScaleFx:
+         {
+            PushUndoCheckpoint("Scale effects");
+            bool any = false;
+            for (int id : sSel)
+               any = doc->ScaleEffects(id, sAsk.v[0]) || any;
+            if (!any)
+               RollbackUndoTo(undo0);
+            break;
+         }
+         case kAskCaScale:
+         {
+            if (a == nullptr || a->kind != Kind::Paint || a->pw <= 0 || a->ph <= 0)
+               break;
+            const int w = a->pw, h = a->ph;
+            PushUndoCheckpoint("Content-aware scale");
+            const int nw = std::max(1, (int)std::lround(w * sAsk.v[0] / pv::kAskScalePct));
+            const int nh = std::max(1, (int)std::lround(h * sAsk.v[1] / pv::kAskScalePct));
+            if (!doc->ContentAwareScale(a->id, nw, nh))
+               RollbackUndoTo(undo0);
+            break;
+         }
+         case kAskLight:
+            PushUndoCheckpoint("Global light");
+            doc->SetGlobalLight(sAsk.v[0]);
+            break;
+         case kAskFind:
+            PushUndoCheckpoint("Find and replace text");
+            if (doc->FindReplaceText(sAsk.a, sAsk.c, sAsk.b) == 0)
+               RollbackUndoTo(undo0);
+            break;
+         default: break;
+      }
+      if (!err.empty())
+         fprintf(stderr, "[2D View] %s\n", err.c_str());
+      Touch();
+   }
+
+   void AskDialog(Scene2DNode* doc)
+   {
+      namespace pv = params::view2d;
+      if (sAsk.open)
+      {
+         ImGui::OpenPopup("##v2dask");
+         sAsk.open = false;
+      }
+      if (!MenuParts::BeginPopup("##v2dask"))
+         return;
+      static const char* const kTitles[] = { "", "Arbitrary Rotation", "New Guide", "New Guide Layout", "Edit Guide", "Defringe",
+                                             "Color Decontaminate", "Scale Effects", "Global Light", "Find and Replace Text",
+                                             "Content-Aware Scale" };
+      ImGui::TextUnformatted(T(kTitles[std::clamp(sAsk.what, 0, (int)(sizeof kTitles / sizeof kTitles[0]) - 1)]));
+      bool enter = false;
+      switch (sAsk.what)
+      {
+         case kAskArbitrary:
+            DragRow(T("Angle"), &sAsk.v[0], 1.0f, "%.1f°", pv::kAskDegLo, pv::kAskDegHi);
+            MenuParts::Check(T("Counter clockwise"), &sAsk.b);
+            break;
+         case kAskGuide:
+         case kAskEditGuide:
+            MenuParts::Check(T("Vertical"), &sAsk.b);
+            DragRow(T("Position"), &sAsk.v[0], 1.0f, "%.0f px", pv::kAskPosLo, pv::kAskPosHi);
+            break;
+         case kAskLayout:
+            DragRow(T("Columns"), &sAsk.v[0], 1.0f, "%.0f", 0.0f, pv::kAskCountHi);
+            DragRow(T("Rows"), &sAsk.v[1], 1.0f, "%.0f", 0.0f, pv::kAskCountHi);
+            DragRow(T("Margin"), &sAsk.v[2], 1.0f, "%.0f px", 0.0f, pv::kAskPosHi);
+            break;
+         case kAskDefringe:
+            DragRow(T("Width"), &sAsk.v[0], 1.0f, "%.0f px", 1.0f, pv::kAskDefringeHi);
+            break;
+         case kAskDecon:
+            DragRow(T("Amount"), &sAsk.v[0], 1.0f, "%.0f%%", pv::loc_lo, pv::loc_hi);
+            break;
+         case kAskScaleFx:
+            DragRow(T("Scale"), &sAsk.v[0], 1.0f, "%.0f%%", 1.0f, pv::kAskScaleHi);
+            break;
+         case kAskCaScale:
+            DragRow(T("Width"), &sAsk.v[0], 1.0f, "%.0f%%", pv::kAskCaScaleLo, pv::kAskCaScaleHi);
+            DragRow(T("Height"), &sAsk.v[1], 1.0f, "%.0f%%", pv::kAskCaScaleLo, pv::kAskCaScaleHi);
+            break;
+         case kAskLight:
+            DragRow(T("Angle"), &sAsk.v[0], 1.0f, "%.0f°", pv::kAskLightLo, pv::kAskLightHi);
+            break;
+         case kAskFind:
+            if (ImGui::IsWindowAppearing())
+               UiInteract::FocusHere();
+            FieldLabel(T("Find"));
+            enter = FieldWell::InputText("##v2dfindtext", sAsk.a, sizeof sAsk.a, ImGuiInputTextFlags_EnterReturnsTrue) || enter;
+            FieldLabel(T("Change to"));
+            enter = FieldWell::InputText("##v2dchangeto", sAsk.c, sizeof sAsk.c, ImGuiInputTextFlags_EnterReturnsTrue) || enter;
+            MenuParts::Check(T("Case sensitive"), &sAsk.b);
+            break;
+         default: break;
+      }
+      const bool ok = ActionButton::Draw(T("OK"), ImVec2(0.0f, 0.0f), ActionButton::Kind::Plain);
+      if ((ok || enter) && doc != nullptr)
+      {
+         RunAsk(doc);
+         ImGui::CloseCurrentPopup();
+      }
+      MenuParts::EndPopup();
+   }
+
+   // Edit > Content-Aware Fill: the selection rebuilt from around it (the Remove fill, limited to the selection).
+   void ContentAwareFill(Scene2DNode* doc)
+   {
+      Layer* a = Active(doc);
+      float lo[2], hi[2];
+      if (a == nullptr || !doc->SelectionBounds(lo, hi))
+         return;
+      Scene2DNode::RemoveStroke st;
+      st.size = params::view2d::kAskFillRing;
+      st.xy = { lo[0] - 1.0f, lo[1] - 1.0f, hi[0] + 1.0f, lo[1] - 1.0f, hi[0] + 1.0f, hi[1] + 1.0f, lo[0] - 1.0f, hi[1] + 1.0f, lo[0] - 1.0f, lo[1] - 1.0f };
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint("Content-aware fill");
+      if (doc->Remove(a->id, { st }, false, false) == 0)
+         RollbackUndoTo(undo0);
+      Touch();
+   }
+
+   // Edit > Paste Special > Paste Into / Paste Outside: the paste, masked to the selection (or to what is outside it).
+   void PasteMasked(Scene2DNode* doc, bool outside)
+   {
+      if (!doc->HasSelection())
+         return;
+      const std::vector<int> before = sSel;
+      if (!PasteFromOs(doc))
+      {
+         if (sClip.empty())
+            return;
+         PushUndoCheckpoint("Paste layer");
+         Layer* a = Active(doc);
+         sSel = doc->PasteLayers(ClipFor(doc), a != nullptr ? a->id : 0, 0.0f, 0.0f);
+      }
+      if (sSel == before || sSel.empty())
+         return;
+      for (int id : sSel)
+      {
+         doc->MaskFromSelection(id);
+         if (outside)
+            doc->InvertPixelMask(id);
+      }
+      doc->Deselect();
+      Touch();
+   }
+
+   void SetLayersLocked(Scene2DNode* doc, bool on)
+   {
+      PushUndoCheckpoint(on ? "Lock layers" : "Unlock layers");
+      for (int id : sSel)
+         if (Layer* l = doc->FindLayer(id))
+            l->lock = on ? (l->lock | Scene2DNode::kLockAll) : (l->lock & ~(unsigned)Scene2DNode::kLockAll);
+      doc->Commit();
+      Touch();
+   }
+
+   void ClearFx(Scene2DNode* doc, bool hideOnly)
+   {
+      const size_t undo0 = gUndoStack.size();
+      PushUndoCheckpoint(hideOnly ? "Hide all effects" : "Clear layer style");
+      bool any = false;
+      for (int id : sSel)
+         if (Layer* l = doc->FindLayer(id))
+         {
+            any = any || l->AnyFx() || (!hideOnly && !l->fxMore.empty());
+            for (int i = 0; i < Scene2DNode::kFxCount; i++)
+            {
+               if (!hideOnly)
+                  l->fx[i] = Scene2DNode::FxDefault(i);
+               l->fx[i].on = false;
+            }
+            if (hideOnly)
+               for (auto& m : l->fxMore)
+                  m.second.on = false;
+            else
+               l->fxMore.clear();
+         }
+      if (!any)
+      {
+         RollbackUndoTo(undo0);
+         return;
+      }
+      doc->Commit();
+      Touch();
+   }
+
+   std::string SafeFileName(std::string s)
+   {
+      for (char& ch : s)
+         if (!std::isalnum((unsigned char)ch) && ch != '-' && ch != '_' && ch != ' ')
+            ch = '_';
+      return s.empty() ? std::string("layer") : s;
+   }
+
+   // File > Export > Layers to Files: each picture layer as its own PNG, in the folder of the name picked.
+   void LayersToFiles(Scene2DNode* doc)
+   {
+      if (AuditNoDialog())
+         return;
+      const std::string pick = Platform::SaveLayeredDialog("layer.png", "png");
+      if (pick.empty())
+         return;
+      const std::filesystem::path dir = std::filesystem::u8path(pick).parent_path();
+      int n = 0;
+      for (const Layer& l : doc->Layers())
+      {
+         if (l.kind == Kind::Group || l.kind == Kind::Adjust)
+            continue;
+         const std::string file = (dir / std::filesystem::u8path(std::to_string(++n) + " " + SafeFileName(LayerName(l)) + ".png")).u8string();
+         std::string err;
+         if (!doc->ExportLayerPng(l.id, file, 100, "bilinear", &err))
+            fprintf(stderr, "[2D View] could not export layer %d (%s)\n", l.id, err.c_str());
+         else
+            sLastRender = file;
+      }
+   }
+
+   // File > Export > Paths to Illustrator: the document's paths as an SVG file.
+   void PathsToIllustrator(Scene2DNode* doc)
+   {
+      if (AuditNoDialog())
+         return;
+      const std::string svg = doc->PathsSvg();
+      const std::string path = svg.empty() ? std::string() : Platform::SaveLayeredDialog("paths.svg", "svg");
+      if (path.empty())
+         return;
+      std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
+      if (!out.write(svg.data(), (std::streamsize)svg.size()))
+         fprintf(stderr, "[2D View] could not write %s\n", path.c_str());
+   }
+
+   void QuickExportPng()
+   {
+      const int keep = sImageFormat;
+      sImageFormat = 0;
+      RenderImage();
+      sImageFormat = keep;
+   }
+
+   void PlaceEmbedded(Scene2DNode* doc)
+   {
+      if (AuditNoDialog())
+         return;
+      const std::string path = Platform::OpenImageDialog();
+      if (!path.empty())
+         DropFiles(doc, { path }, ImVec2(doc->Doc().w * 0.5f, doc->Doc().h * 0.5f));
+   }
+
+   void ExportSubMenu(Scene2DNode* doc)
+   {
+      if (!MenuParts::SubMenu(T("Export"), doc != nullptr))
+         return;
+      if (MenuParts::Item(T("Export As..."))) sPending.what = Pending::RenderImage;
+      if (MenuParts::Item(T("Quick Export as PNG"))) QuickExportPng();
+      if (MenuParts::Item(T("Layers to Files..."))) LayersToFiles(doc);
+      if (MenuParts::Item(T("Paths to Illustrator..."), nullptr, false, !doc->Paths().empty())) PathsToIllustrator(doc);
+      ImGui::EndMenu();
+   }
+
+   void RecordTransform(int kind, float deg, bool vertical)
+   {
+      sLastXf = kind;
+      sLastXfDeg = deg;
+      sLastXfVert = vertical;
+   }
+
+   void PhotoMenus(Scene2DNode* doc)
+   {
+      Layer* a = Active(doc);
+      const bool any = !sSel.empty();
+      const bool paint = a != nullptr && a->kind == Kind::Paint;
+      const size_t undo0 = gUndoStack.size();
+      if (MenuParts::SubMenu(T("Edit")))
+      {
+         if (MenuParts::Item(T("Content-Aware Fill..."), nullptr, false, paint && doc->HasSelection())) ContentAwareFill(doc);
+         if (MenuParts::Item(T("Content-Aware Scale..."), nullptr, false, paint))
+            OpenAsk(kAskCaScale, params::view2d::kAskScalePct, params::view2d::kAskScalePct);
+         if (MenuParts::Item(T("Define Brush Preset..."))) DefineBrushPreset(doc);
+         const Shape* pickedPath = PickedItem(doc);
+         if (MenuParts::Item(T("Define Custom Shape..."), nullptr, false, pickedPath != nullptr && pickedPath->type == Shape::kPath && pickedPath->Anchors() >= 2))
+         {
+            const int made = DefineCustomShape(*pickedPath);
+            if (made >= 0)
+               sShapeKind = kShapeKinds + made;
+         }
+         if (MenuParts::Item(T("Find and Replace Text..."), nullptr, false, doc->HasTextLayer())) OpenAsk(kAskFind);
+         if (MenuParts::SubMenu(T("Paste Special"), doc->HasSelection()))
+         {
+            if (MenuParts::Item(T("Paste Into"))) PasteMasked(doc, false);
+            if (MenuParts::Item(T("Paste Outside"))) PasteMasked(doc, true);
+            ImGui::EndMenu();
+         }
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("Image")))
+      {
+         if (MenuParts::Item(T("Reveal All")))
+         {
+            PushUndoCheckpoint("Reveal all");
+            if (!doc->RevealAll())
+               RollbackUndoTo(undo0);
+            Touch();
+         }
+         static const char* const kTone[3] = { "Auto Tone", "Auto Contrast", "Auto Colour" };
+         for (int m = 0; m < 3; m++)
+            if (MenuParts::Item(T(kTone[m]), nullptr, false, paint))
+            {
+               PushUndoCheckpoint(kTone[m]);
+               if (!doc->AutoTone(a->id, m + 1))
+                  RollbackUndoTo(undo0);
+               Touch();
+            }
+         if (MenuParts::SubMenu(T("Adjustments"), paint))
+         {
+            if (MenuParts::Item(T("Equalize")))
+            {
+               PushUndoCheckpoint("Equalize");
+               if (!doc->AutoTone(a->id, 0))
+                  RollbackUndoTo(undo0);
+               Touch();
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Image Rotation")))
+         {
+            static const char* const kTurn[3] = { "180°", "90° Clockwise", "90° Counter Clockwise" };
+            static const float kTurnDeg[3] = { 180.0f, 90.0f, -90.0f };
+            for (int i = 0; i < 3; i++)
+               if (MenuParts::Item(T(kTurn[i])))
+               {
+                  PushUndoCheckpoint("Rotate canvas");
+                  doc->RotateCanvas(kTurnDeg[i]);
+                  Touch();
+               }
+            if (MenuParts::Item(T("Arbitrary..."))) OpenAsk(kAskArbitrary, params::view2d::kAskArbitraryDeg);
+            MenuParts::Separator();
+            if (MenuParts::Item(T("Flip Canvas Horizontal"))) { PushUndoCheckpoint("Flip canvas horizontal"); doc->FlipCanvas(false); Touch(); }
+            if (MenuParts::Item(T("Flip Canvas Vertical"))) { PushUndoCheckpoint("Flip canvas vertical"); doc->FlipCanvas(true); Touch(); }
+            ImGui::EndMenu();
+         }
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("Layer")))
+      {
+         if (MenuParts::SubMenu(T("New")))
+         {
+            if (MenuParts::Item(T("New Type Layer")))
+            {
+               PushUndoCheckpoint(Scene2DNode::NewTypeLayerName(false, false));
+               const int id = PlaceNew(doc, doc->AddTextLayer("", doc->Doc().w * 0.5f, doc->Doc().h * 0.5f, 0.0f, NewAbove(doc))).id;
+               SelectOnly(id);
+               sTool = kText;
+               BeginTextEdit(doc, id);
+            }
+            if (MenuParts::Item(T("New Shape Layer")))
+            {
+               sTool = kShape;
+               sPending.what = Pending::AddVector;
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("New Fill Layer")))
+         {
+            if (MenuParts::Item(T("Solid Colour..."))) sPending.what = Pending::AddFill;
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Layer Style"), any))
+         {
+            if (MenuParts::Item(T("Blending Options...")))
+            {
+               sTab = 1;
+               sSideOpen = true;
+            }
+            if (MenuParts::Item(T("Copy Layer Style"), nullptr, false, a != nullptr)) CopyLayerEffects(*a);
+            if (MenuParts::Item(T("Paste Layer Style"), nullptr, false, HasCopiedEffects()))
+               for (int id : std::vector<int>(sSel))
+                  PasteLayerEffects(doc, id);
+            if (MenuParts::Item(T("Clear Layer Style"))) ClearFx(doc, false);
+            MenuParts::Separator();
+            if (MenuParts::Item(T("Create Layer"), nullptr, false, a != nullptr && a->AnyFx()))
+            {
+               static int sFxFrame = 1 << 21;
+               PushUndoCheckpoint("Create layers from style");
+               if (doc->FxToLayers(a->id, ++sFxFrame).empty())
+                  RollbackUndoTo(undo0);
+               Touch();
+            }
+            if (MenuParts::Item(T("Hide All Effects"))) ClearFx(doc, true);
+            if (MenuParts::Item(T("Scale Effects..."))) OpenAsk(kAskScaleFx, params::view2d::kAskScalePct);
+            if (MenuParts::Item(T("Global Light..."))) OpenAsk(kAskLight, params::view2d::kAskLightDeg);
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Layer Mask"), a != nullptr && a->kind != Kind::Group && !a->HasPixelMask()))
+         {
+            if (MenuParts::Item(T("Reveal All"))) sPending.what = Pending::AddMask;
+            if (MenuParts::Item(T("Hide All")))
+            {
+               PushUndoCheckpoint("Add layer mask");
+               if (doc->AddPixelMask(a->id))
+                  doc->InvertPixelMask(a->id);
+               sEditMask = true;
+               sEditFxMask = false;
+               Touch();
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Vector Mask"), a != nullptr))
+         {
+            if (MenuParts::Item(T("Vector Mask from Current Path"), nullptr, false, doc->FindPath(Scene2DNode::kWorkPath) != nullptr))
+            {
+               PushUndoCheckpoint("Vector mask from path");
+               if (!doc->VectorMaskFromPath(a->id))
+                  RollbackUndoTo(undo0);
+               Touch();
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Matting"), paint))
+         {
+            if (MenuParts::Item(T("Colour Decontaminate..."))) OpenAsk(kAskDecon, params::view2d::loc_hi);
+            if (MenuParts::Item(T("Defringe..."))) OpenAsk(kAskDefringe, 1.0f);
+            static const char* const kMattes[] = { "Remove Black Matte", "Remove White Matte" };
+            for (int m = 1; m <= 2; m++)
+               if (MenuParts::Item(T(kMattes[m - 1])))
+               {
+                  PushUndoCheckpoint(m == 1 ? "Remove black matte" : "Remove white matte");
+                  if (!doc->Matting(a->id, m))
+                     RollbackUndoTo(undo0);
+                  Touch();
+               }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Rasterize"), a != nullptr && a->kind == Kind::Fill))
+         {
+            if (MenuParts::Item(T("Fill Content")))
+            {
+               static int sFillFrame = 1 << 22;
+               PushUndoCheckpoint("Rasterize fill content");
+               if (const int nid = doc->RasterizeFillLayer(a->id, ++sFillFrame))
+                  SelectOnly(nid);
+               else
+                  RollbackUndoTo(undo0);
+               Touch();
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Delete")))
+         {
+            if (MenuParts::Item(T("Hidden Layers")))
+            {
+               std::vector<int> hidden;
+               for (const Layer& l : doc->Layers())
+                  if (!l.visible)
+                     hidden.push_back(l.id);
+               if (!hidden.empty())
+               {
+                  sSel = hidden;
+                  DeleteSelected(doc);
+               }
+            }
+            ImGui::EndMenu();
+         }
+         if (MenuParts::Item(T("Hide Layers"), nullptr, false, any))
+         {
+            const char* label = "Hide layers";
+            for (int id : sSel)
+               if (Layer* l = doc->FindLayer(id); l != nullptr && l->visible)
+               {
+                  SetLayerVisible(doc, l, false, label);
+                  label = nullptr;
+               }
+            Touch();
+         }
+         const bool locked = a != nullptr && (a->lock & Scene2DNode::kLockAll) != 0;
+         if (MenuParts::Item(T("Lock Layers..."), nullptr, locked, any)) SetLayersLocked(doc, !locked);
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("Filter"), a != nullptr && sLastFilter >= 0))
+      {
+         if (MenuParts::Item(T("Last Filter"))) AddNodeEffect(doc, a->id, sLastFilter);
+         ImGui::EndMenu();
+      }
+      if (MenuParts::SubMenu(T("View")))
+      {
+         const ImVec2 mid((sViewMn.x + sViewMx.x) * 0.5f, (sViewMn.y + sViewMx.y) * 0.5f);
+         if (MenuParts::Item(T("Rotate Left"))) TurnViewAbout(doc, -params::view2d::kViewTurnStep, mid);
+         if (MenuParts::Item(T("Rotate Right"))) TurnViewAbout(doc, params::view2d::kViewTurnStep, mid);
+         MenuParts::Check(T("Extras"), &sExtras);
+         MenuParts::Check(T("Proof Colours"), &sProof);
+         MenuParts::Check(T("Gamut Warning"), &sGamut);
+         if (MenuParts::SubMenu(T("Proof Setup")))
+         {
+            static const char* const kProofTargets[] = { "Monitor RGB", "Working CMYK", "Working Gray" };
+            for (int i = 0; i < 3; i++)
+               if (MenuParts::Choice(T(kProofTargets[i]), sProofTarget == i))
+                  sProofTarget = i;
+            ImGui::EndMenu();
+         }
+         if (MenuParts::SubMenu(T("Show")))
+         {
+            MenuParts::Check(T("Target Path"), &sShowTargetPath);
+            ImGui::EndMenu();
+         }
+         Scene2DNode::Document& d = doc->Doc();
+         if (MenuParts::Item(T("New Guide..."))) OpenAsk(kAskGuide, d.w * 0.5f, 0.0f, 0.0f, true);
+         if (MenuParts::Item(T("New Guide Layout..."))) OpenAsk(kAskLayout, params::view2d::kAskLayoutCols, 0.0f, 0.0f);
+         if (MenuParts::Item(T("New Guides From Shape"), nullptr, false, a != nullptr))
+         {
+            float lo[2], hi[2];
+            if (doc->Bounds(a->id, lo, hi))
+            {
+               PushUndoCheckpoint("New guides from shape");
+               d.guidesOn = true;
+               for (float g : { lo[0], (lo[0] + hi[0]) * 0.5f, hi[0] })
+                  d.guidesX.push_back(g);
+               for (float g : { lo[1], (lo[1] + hi[1]) * 0.5f, hi[1] })
+                  d.guidesY.push_back(g);
+               doc->Commit();
+               Touch();
+            }
+         }
+         if (MenuParts::SubMenu(T("Guides")))
+         {
+            if (MenuParts::Item(T("Lock Guides"), nullptr, d.guidesLocked))
+            {
+               PushUndoCheckpoint(d.guidesLocked ? "Unlock guides" : "Lock guides");
+               d.guidesLocked = !d.guidesLocked;
+               doc->Commit();
+               Touch();
+            }
+            const bool picked = GuideSelValid(doc);
+            if (MenuParts::Item(T("Clear Selected Guides"), nullptr, false, picked))
+            {
+               PushUndoCheckpoint("Clear selected guides");
+               std::vector<float>& from = sGuideSelAxis == 0 ? d.guidesX : d.guidesY;
+               from.erase(from.begin() + sGuideSel);
+               sGuideSel = -1;
+               doc->Commit();
+               Touch();
+            }
+            if (MenuParts::Item(T("Edit Selected Guides..."), nullptr, false, picked))
+               OpenAsk(kAskEditGuide, (sGuideSelAxis == 0 ? d.guidesX : d.guidesY)[(size_t)sGuideSel], 0.0f, 0.0f, sGuideSelAxis == 0);
+            ImGui::EndMenu();
+         }
+         ImGui::EndMenu();
+      }
+   }
+
    void TakeDroppedFiles(Scene2DNode* doc)
    {
       if (gDroppedFiles.empty() || !gView2DOpen || gDropPos.x < gView2DRectMin.x || gDropPos.x >= gView2DRectMax.x ||
@@ -14529,12 +19359,12 @@ namespace
          ActionButton::RowNext();
          DrawSide(doc, sideW);
       }
-      // The clone source is a point in one document: another document coming up drops it (Alt-click again there).
-      static uint64_t cloneDoc = sDocUid;
-      if (cloneDoc != sDocUid)
+      // The clone source stays on the document it was Alt-clicked in: painting in another document copies from it
+      // (Photoshop). It drops only when that document is gone.
+      if (sHaveCloneSrc && sCloneDocUid != 0 && FindNodeByUid(sCloneDocUid) == nullptr)
       {
-         cloneDoc = sDocUid;
          sHaveCloneSrc = sCloneOffsetSet = false;
+         sCloneDocUid = 0;
       }
       // A lifted selection goes back down once its drag or free transform is over.
       if (sFloat.id != 0 && sFloat.docUid != sDocUid)
@@ -14556,6 +19386,143 @@ namespace
 }
 
 OutputNode* View2DEnsureOutput() { return EnsureOutputImpl(); }
+
+// ---- History across the patch's undo stack -----------------------------------------------------------------------
+namespace
+{
+   std::map<uint64_t, Scene2DNode::Session> sKeptSessions;
+
+   Scene2DNode* DocByUid(uint64_t uid)
+   {
+      for (GraphNode& gn : gNodes)
+         if (gn.uid == uid)
+            return dynamic_cast<Scene2DNode*>(gn.node.get());
+      return nullptr;
+   }
+}
+
+void KeepDocSessions()
+{
+   sKeptSessions.clear();
+   for (GraphNode& gn : gNodes)
+      if (auto* doc = dynamic_cast<Scene2DNode*>(gn.node.get()))
+         sKeptSessions[gn.uid] = doc->TakeSession();
+}
+
+void RestoreDocSessions()
+{
+   for (auto& [uid, session] : sKeptSessions)
+      if (Scene2DNode* doc = DocByUid(uid))
+         doc->PutSession(session);
+   sKeptSessions.clear();
+   if (gHistoryOptions.visibilityUndoable)
+   {
+      sUnrecordedVis.clear();
+      return;
+   }
+   for (auto& [uid, eyes] : sUnrecordedVis)
+      if (Scene2DNode* doc = DocByUid(uid))
+      {
+         bool changed = false;
+         for (auto& [id, on] : eyes)
+            if (Layer* l = doc->FindLayer(id))
+               if (l->visible != on)
+               {
+                  l->visible = on;
+                  changed = true;
+               }
+         if (changed)
+            doc->Commit();
+      }
+}
+
+void HistoryDiscardedStates(unsigned long long fromDepth)
+{
+   for (GraphNode& gn : gNodes)
+      if (auto* doc = dynamic_cast<Scene2DNode*>(gn.node.get()))
+         if (doc->HistorySource() == Scene2DNode::kSourceState && (unsigned long long)doc->HistorySourceDepth() >= fromDepth)
+         {
+            if (fromDepth == 0)
+               doc->SetHistorySource(-1);   // Purge or Clear: every state went, the brush paints from the current one
+            else
+               doc->DropHistorySource();    // Photoshop: the source state was deleted, the History Brush has none
+         }
+}
+
+void SnapshotDocsOnSave()
+{
+   if (!gHistoryOptions.snapshotOnSave)
+      return;
+   const std::time_t t = std::time(nullptr);
+   char name[16] = {};
+   std::strftime(name, sizeof(name), "%H:%M:%S", std::localtime(&t));
+   for (GraphNode& gn : gNodes)
+      if (auto* doc = dynamic_cast<Scene2DNode*>(gn.node.get()))
+         doc->SnapshotOnSave(name);
+}
+
+namespace
+{
+   // The 2D document text a History row holds for the document `uid`; empty when the row has none of it.
+   std::string StateDocText(int undos, int redos, uint64_t uid)
+   {
+      if (undos == 0 && redos == 0)
+         if (Scene2DNode* doc = DocByUid(uid))
+         {
+            doc->Layers();
+            doc->Commit();
+            return doc->DocText();
+         }
+      Patch::Data data;
+      if (!HistoryStatePatch(undos, redos, data))
+         return std::string();
+      for (const Patch::NodeRecord& rec : data.nodes)
+         if (rec.uid == uid)
+            for (const auto& [key, value] : rec.params)
+               if (key == "s doc")
+                  return Patch::UnescapeText(value);
+      return std::string();
+   }
+}
+
+bool View2DHasDocument() { return FindDoc() != nullptr; }
+
+bool SetHistorySourceFromState(int undos, int redos)
+{
+   Scene2DNode* doc = FindDoc();
+   if (doc == nullptr)
+      return false;
+   const std::string text = StateDocText(undos, redos, UidOf(doc));
+   const long long depth = (long long)HistoryCurrentDepth() - undos + redos;
+   return depth >= 0 && doc->SetHistorySourceText(text, depth);
+}
+
+bool HistorySourceIsState(int undos, int redos)
+{
+   Scene2DNode* doc = FindDoc();
+   return doc != nullptr && doc->HistorySource() == Scene2DNode::kSourceState &&
+          doc->HistorySourceDepth() == (long long)HistoryCurrentDepth() - undos + redos;
+}
+
+bool NewDocumentFromState(int undos, int redos, const std::string& name)
+{
+   Scene2DNode* doc = FindDoc();
+   if (doc == nullptr)
+      return false;
+   const std::string text = StateDocText(undos, redos, UidOf(doc));
+   if (text.empty())
+      return false;
+   GraphNode* from = DocGraphNode();
+   const ImVec2 at = from != nullptr ? NodePos(*from) : ImVec2(0.0f, 0.0f);
+   Scene2DNode* made = MakeDoc(at.x + tok::view2d_ensure_doc_span, at.y, text);   // SpawnNode checkpoints the undo
+   if (made == nullptr)
+      return false;
+   made->MarkFirstSnapshotDone();
+   if (gHistoryOptions.firstSnapshot)
+      made->AddSnapshot(name.empty() ? UndoLabelAt((size_t)std::max(0, undos)) : name);
+   Touch();
+   return true;
+}
 
 bool View2DImportSvg(const std::string& path)
 {
@@ -14679,6 +19646,17 @@ namespace
 
    bool V2Color(const json& v, float out[4])
    {
+      // "#rrggbb" or "#rrggbbaa", as the agent docs and SVG write colours.
+      if (v.is_string())
+      {
+         const std::string h = v.get<std::string>();
+         const size_t n = h.size();
+         if ((n != 7 && n != 9) || h[0] != '#' || h.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
+            return false;
+         for (size_t i = 0; i < 4; i++)
+            out[i] = 1 + i * 2 < n ? (float)std::stoul(h.substr(1 + i * 2, 2), nullptr, 16) / 255.0f : 1.0f;
+         return true;
+      }
       if (!v.is_array() || v.size() < tok::view2d_v2_color_limit || v.size() > tok::view2d_v2_color_limit_lg)
          return false;
       for (size_t i = 0; i < v.size(); i++)
@@ -14723,6 +19701,436 @@ namespace
          list.push_back(e);
       }
    };
+
+   // ---- Block 3 (ai-tools.md 3.1-3.6): look, brush, gradient, path / svg, more selections, masks, the Look stack
+   // (effects, styles, an adjustment layer's own settings) and the gate's limits.
+   constexpr size_t kV2CallsMax = Scene2DNode::kAgentCalls;     // calls in one batch
+   constexpr size_t kV2PointsMax = Scene2DNode::kAgentPoints;   // stroke points (x, y pairs) in one batch
+   constexpr size_t kV2AddsMax = Scene2DNode::kAgentAdds;       // layers one batch may make
+   constexpr size_t kV2TextMax = Scene2DNode::kAgentText;       // svg / path data, bytes
+   constexpr int kV2LookMin = Scene2DNode::kAgentLookMin, kV2LookDefault = Scene2DNode::kAgentLookDefault,
+                 kV2LookMax = Scene2DNode::kAgentLookMax;
+   constexpr size_t kV2RectN = tok::view2d_v2_color_limit_lg;   // a rect's numbers: x0, y0, x1, y1
+
+   // The agent's brush: the last `brush` op's settings, kept between batches as a painter's brush is.
+   BrushEngine::Brush& V2Brush()
+   {
+      static BrushEngine::Brush b = [] {
+         BrushEngine::Brush x;
+         x.hardness = 1.0f;
+         x.size = tok::view2d_v2_apply;   // the size strokes had before the brush op
+         return x;
+      }();
+      return b;
+   }
+
+   struct V2Named
+   {
+      const char* name;
+      int value;
+   };
+   const V2Named kV2Tools[] = { { "brush", BrushEngine::kNormal }, { "eraser", BrushEngine::kErase }, { "behind", BrushEngine::kBehind },
+                                { "multiply", BrushEngine::kMultiply }, { "screen", BrushEngine::kScreen }, { "blur", BrushEngine::kBlur },
+                                { "sharpen", BrushEngine::kSharpen }, { "dodge", BrushEngine::kDodge }, { "burn", BrushEngine::kBurn },
+                                { "clone", BrushEngine::kClone }, { "heal", BrushEngine::kHeal }, { "smudge", BrushEngine::kSmudge },
+                                { "sponge", BrushEngine::kSpongeMode }, { "median", BrushEngine::kMedian }, { "push", BrushEngine::kPush },
+                                { "twirl", BrushEngine::kTwirl }, { "bloat", BrushEngine::kBloat }, { "pinch", BrushEngine::kPinch } };
+   const V2Named kV2Gradients[] = { { "linear", 1 }, { "radial", 2 }, { "angle", 3 }, { "reflected", 4 }, { "diamond", 5 } };
+   const V2Named kV2Extends[] = { { "hold", 0 }, { "repeat", 1 }, { "reflect", 2 } };
+   const V2Named kV2Targets[] = { { "layer", 0 }, { "mask", 1 }, { "filterMask", 3 } };
+   const V2Named kV2StrokePos[] = { { "outside", 0 }, { "inside", 1 }, { "centre", 2 }, { "center", 2 } };
+
+   template <size_t N>
+   int V2Pick(const V2Named (&list)[N], const std::string& s)
+   {
+      for (const V2Named& n : list)
+         if (V2Key(n.name) == V2Key(s))
+            return n.value;
+      return -1;
+   }
+
+   template <size_t N>
+   std::vector<std::string> V2NamesOf(const V2Named (&list)[N])
+   {
+      std::vector<std::string> out;
+      for (const V2Named& n : list)
+         out.push_back(n.name);
+      return out;
+   }
+
+   int V2Index(const std::vector<std::string>& names, const std::string& s)
+   {
+      for (size_t i = 0; i < names.size(); i++)
+         if (V2Key(names[i]) == V2Key(s))
+            return (int)i;
+      return -1;
+   }
+
+   std::vector<std::string> V2PresetNames()
+   {
+      std::vector<std::string> out;
+      for (const auto& p : BrushEngine::Presets())
+         out.push_back(p.name);
+      return out;
+   }
+
+   std::vector<std::string> V2AdjNames()
+   {
+      std::vector<std::string> out;
+      for (int a = 0; a < Scene2DNode::kAdjCount; a++)
+         out.push_back(Scene2DNode::AdjName(a));
+      return out;
+   }
+
+   std::vector<std::string> V2FxNames()
+   {
+      std::vector<std::string> out;
+      for (int f = 0; f < Scene2DNode::kFxCount; f++)
+         out.push_back(Scene2DNode::FxName(f));
+      return out;
+   }
+
+   std::vector<std::string> V2EffBlendNames()
+   {
+      return std::vector<std::string>(std::begin(Scene2DNode::kEffBlendNames), std::end(Scene2DNode::kEffBlendNames));
+   }
+
+   bool V2Pt(const json& v)
+   {
+      return v.is_array() && v.size() == 2 && v[0].is_number() && v[1].is_number() && std::isfinite(v[0].get<float>()) &&
+             std::isfinite(v[1].get<float>());
+   }
+
+   bool V2Nums(const json& v, size_t minN, size_t period)
+   {
+      if (!v.is_array() || v.size() < minN || (period > 1 && v.size() % period != 0))
+         return false;
+      for (const json& x : v)
+         if (!x.is_number() || !std::isfinite(x.get<float>()))
+            return false;
+      return true;
+   }
+
+   // Brush keys a `brush` op or a stroke may carry.
+   const std::vector<std::string> kV2BrushKeys = { "preset", "tool", "tip", "size", "hardness", "opacity", "flow", "spacing", "angle",
+                                                   "roundness", "smoothing", "jitter", "wet", "pressureSize", "pressureOpacity", "color",
+                                                   "taperIn", "taperOut" };
+
+   void V2BrushCheck(size_t i, const json& c, V2Err& err, bool strict)
+   {
+      for (auto it = c.begin(); it != c.end(); ++it)
+      {
+         const std::string& k = it.key();
+         const json& v = it.value();
+         if (k == "op")
+            continue;
+         if (k == "preset")
+         {
+            if (!v.is_string() || V2Index(V2PresetNames(), v.get<std::string>()) < 0)
+               err.Add(i, "E_ENUM", "not a brush preset", V2Near(v.is_string() ? v.get<std::string>() : "", V2PresetNames()));
+         }
+         else if (k == "tool")
+         {
+            if (!v.is_string() || V2Pick(kV2Tools, v.get<std::string>()) < 0)
+               err.Add(i, "E_ENUM", "not a brush tool", V2Near(v.is_string() ? v.get<std::string>() : "", V2NamesOf(kV2Tools)));
+         }
+         else if (k == "tip")
+         {
+            if (!v.is_string() || V2Index(BrushEngine::TipNames(), v.get<std::string>()) < 0)
+               err.Add(i, "E_ENUM", "not a brush tip", V2Near(v.is_string() ? v.get<std::string>() : "", BrushEngine::TipNames()));
+         }
+         else if (k == "pressureSize" || k == "pressureOpacity")
+         {
+            if (!v.is_boolean())
+               err.Add(i, "E_VALUE", "'" + k + "' wants true or false");
+         }
+         else if (k == "color")
+         {
+            float tmp[4];
+            if (!V2Color(v, tmp))
+               err.Add(i, "E_VALUE", "'color' wants [r, g, b], 0..1");
+         }
+         else if (std::find(kV2BrushKeys.begin(), kV2BrushKeys.end(), k) != kV2BrushKeys.end())
+         {
+            if (!v.is_number() || !std::isfinite(v.get<float>()))
+               err.Add(i, "E_VALUE", "'" + k + "' wants a number");
+         }
+         else if (strict)
+            err.Add(i, "E_FIELD", "no brush setting '" + k + "'", V2Near(k, kV2BrushKeys));
+      }
+   }
+
+   void V2BrushFrom(const json& c, BrushEngine::Brush& b)
+   {
+      if (c.contains("preset"))
+      {
+         const int p = V2Index(V2PresetNames(), c["preset"].get<std::string>());
+         if (p >= 0)
+         {
+            float keep[3];
+            std::copy(b.color, b.color + 3, keep);
+            b = BrushEngine::Presets()[(size_t)p].brush;
+            std::copy(keep, keep + 3, b.color);   // a preset is a tip, not a colour
+         }
+      }
+      auto num = [&](const char* k, float& dst, float lo, float hi) {
+         if (c.contains(k) && c[k].is_number())
+            dst = std::clamp(c[k].get<float>(), lo, hi);
+      };
+      num("size", b.size, 1.0f, 5000.0f);
+      num("hardness", b.hardness, 0.0f, 1.0f);
+      num("opacity", b.opacity, 0.0f, 1.0f);
+      num("flow", b.flow, 0.01f, 1.0f);
+      num("spacing", b.spacing, 0.01f, 10.0f);
+      num("angle", b.angle, -360.0f, 360.0f);
+      num("roundness", b.roundness, 0.05f, 1.0f);
+      num("smoothing", b.smoothing, 0.0f, 1.0f);
+      num("jitter", b.jitter, 0.0f, 4.0f);
+      num("wet", b.wet, 0.0f, 1.0f);
+      num("taperIn", b.taperIn, 0.0f, 5000.0f);
+      num("taperOut", b.taperOut, 0.0f, 5000.0f);
+      if (c.contains("tool"))
+         b.mode = std::max(0, V2Pick(kV2Tools, c["tool"].get<std::string>()));
+      if (c.contains("tip"))
+         b.tip = std::max(0, V2Index(BrushEngine::TipNames(), c["tip"].get<std::string>()));
+      if (c.contains("pressureSize"))
+         b.pressureSize = c["pressureSize"].get<bool>();
+      if (c.contains("pressureOpacity"))
+         b.pressureOpacity = c["pressureOpacity"].get<bool>();
+      if (c.contains("color"))
+      {
+         float rgba[4];
+         V2Color(c["color"], rgba);
+         std::copy(rgba, rgba + 3, b.color);
+      }
+   }
+
+   // `look`: the picture (or one layer, or a region) as a PNG no bigger than `max` a side, and what changed since the
+   // last look at the same thing. Rows top first.
+   struct V2LookMemo
+   {
+      std::vector<uint8_t> px;
+      int w = 0, h = 0;
+   };
+   std::map<std::string, V2LookMemo>& V2LookMemos()
+   {
+      static std::map<std::string, V2LookMemo> m;
+      return m;
+   }
+
+   bool V2Look(Scene2DNode* doc, const json& p, json& out, std::string& error)
+   {
+      static int sLookFrame = 1 << 27;
+      auto fail = [&](const char* code, const std::string& msg) {
+         out = { { "ok", false }, { "errors", json::array({ { { "code", code }, { "message", msg } } }) } };
+         return true;
+      };
+      if (doc == nullptr)
+         return fail("E_LAYER", "no 2D document is open");
+      const int W = doc->Doc().w, H = doc->Doc().h;
+      const int layer = p.value("layer", 0);
+      if (layer != 0 && doc->FindLayer(layer) == nullptr)
+         return fail("E_LAYER", "no layer " + std::to_string(layer));
+      int x0 = 0, y0 = 0, x1 = W, y1 = H;
+      if (p.contains("rect"))
+      {
+         const json& r = p["rect"];
+         if (!(V2Nums(r, kV2RectN, kV2RectN) && r.size() == kV2RectN))
+            return fail("E_SHAPE", "'rect' wants [x0, y0, x1, y1] in document px");
+         x0 = (int)std::floor(std::min(r[0].get<float>(), r[2].get<float>()));
+         x1 = (int)std::ceil(std::max(r[0].get<float>(), r[2].get<float>()));
+         y0 = (int)std::floor(std::min(r[1].get<float>(), r[3].get<float>()));
+         y1 = (int)std::ceil(std::max(r[1].get<float>(), r[3].get<float>()));
+      }
+      const int mx = std::clamp(p.value("max", kV2LookDefault), kV2LookMin, kV2LookMax);
+      std::vector<uint8_t> img;
+      int ow = 0, oh = 0;
+      float k = 1.0f;
+      if (!doc->AgentLook(layer, x0, y0, x1, y1, mx, ++sLookFrame, img, ow, oh, k))
+      {
+         if (p.contains("rect"))
+            return fail("E_SHAPE", "'rect' is off the document or empty");
+         error = layer != 0 ? "could not draw layer " + std::to_string(layer) : std::string("the picture is not ready");
+         return true;
+      }
+      x0 = std::clamp(x0, 0, W), x1 = std::clamp(x1, 0, W), y0 = std::clamp(y0, 0, H), y1 = std::clamp(y1, 0, H);
+      // What changed since the last look at the same layer, region and size.
+      const std::string key = std::to_string(layer) + ":" + std::to_string(x0) + "," + std::to_string(y0) + "," + std::to_string(x1) + "," +
+                              std::to_string(y1) + ":" + std::to_string(mx);
+      V2LookMemo& memo = V2LookMemos()[key];
+      json diff = nullptr;
+      if (memo.w == ow && memo.h == oh)
+      {
+         int box[kV2RectN];
+         double mean = 0;
+         const bool moved = Scene2DNode::AgentLookDiff(memo.px, img, ow, oh, box, mean);
+         diff = { { "mean", mean }, { "changed", nullptr } };
+         if (moved)
+            diff["changed"] = { x0 + box[0] / k, y0 + box[1] / k, x0 + box[2] / k, y0 + box[3] / k };
+      }
+      memo.px = img;
+      memo.w = ow;
+      memo.h = oh;
+      std::vector<uint8_t> png;
+      stbi_write_png_to_func([](void* ctx, void* data, int size) {
+         auto* v = (std::vector<uint8_t>*)ctx;
+         v->insert(v->end(), (uint8_t*)data, (uint8_t*)data + size);
+      }, &png, ow, oh, 4, img.data(), ow * 4);
+      if (png.empty())
+      {
+         error = "could not encode the PNG";
+         return true;
+      }
+      out = { { "ok", true }, { "size", { ow, oh } }, { "doc", { W, H } }, { "rect", { x0, y0, x1, y1 } }, { "scale", k }, { "diff", diff } };
+      if (p.value("inline", false))
+         out["png"] = Base64::Encode(png.data(), png.size());
+      else
+      {
+         namespace fs = std::filesystem;
+         fs::path file = p.contains("path") && p["path"].is_string() ? fs::path(p["path"].get<std::string>())
+                                                                      : fs::path(AppPaths::AppSupportDir()) / "Agent" /
+                                                                           ("look" + (layer != 0 ? "-layer" + std::to_string(layer) : std::string()) + ".png");
+         std::error_code ec;
+         fs::create_directories(file.parent_path(), ec);
+         std::ofstream f(file, std::ios::binary);
+         if (!f.write((const char*)png.data(), (std::streamsize)png.size()))
+         {
+            error = "could not write " + file.string();
+            return true;
+         }
+         out["path"] = file.string();
+      }
+      return true;
+   }
+
+   // A `path` op's shapes in document px: SVG path data, a polyline, or anchors with handles.
+   bool V2PathShapes(const json& c, std::vector<Scene2DNode::Shape>& out, std::string& why)
+   {
+      out.clear();
+      if (c.contains("d"))
+      {
+         if (!c["d"].is_string() || c["d"].get<std::string>().size() > kV2TextMax)
+         {
+            why = "'d' wants SVG path data (under 1 MB)";
+            return false;
+         }
+         return Scene2DNode::PathDataToShapes(c["d"].get<std::string>(), out, &why);
+      }
+      const bool anchors = c.contains("anchors");
+      const json& v = anchors ? c["anchors"] : c.contains("points") ? c["points"] : json();
+      if (!V2Nums(v, anchors ? 12 : 4, anchors ? 6 : 2))
+      {
+         why = anchors ? "'anchors' wants [x, y, inX, inY, outX, outY, ...] (two anchors or more)"
+                       : "give 'd' (SVG path data), 'points' [x0, y0, x1, y1, ...] or 'anchors'";
+         return false;
+      }
+      Scene2DNode::Shape s;
+      s.type = Scene2DNode::Shape::kPath;
+      for (size_t k = 0; k < v.size(); k += anchors ? 6 : 2)
+         if (anchors)
+            for (size_t j = 0; j < 6; j++)
+               s.pts.push_back(v[k + j].get<float>());
+         else
+            s.pts.insert(s.pts.end(), { v[k].get<float>(), v[k + 1].get<float>(), v[k].get<float>(), v[k + 1].get<float>(),
+                                        v[k].get<float>(), v[k + 1].get<float>() });
+      s.closed = c.value("closed", false);
+      out.push_back(s);
+      return true;
+   }
+
+   // Fill and stroke for a `path` op: "fill": colour or false, "stroke": colour or false, "width".
+   void V2PathStyle(const json& c, std::vector<Scene2DNode::Shape>& shapes)
+   {
+      for (Scene2DNode::Shape& s : shapes)
+      {
+         float rgba[4];
+         if (c.contains("fill"))
+         {
+            s.fillOn = !c["fill"].is_boolean() && !c["fill"].is_null() && V2Color(c["fill"], rgba);
+            if (s.fillOn)
+               std::copy(rgba, rgba + 4, s.fillC);
+         }
+         else
+            s.fillOn = s.closed;
+         if (c.contains("stroke"))
+         {
+            s.strokeOn = !c["stroke"].is_boolean() && !c["stroke"].is_null() && V2Color(c["stroke"], rgba);
+            if (s.strokeOn)
+               std::copy(rgba, rgba + 4, s.strokeC);
+         }
+         else
+            s.strokeOn = !s.closed;   // an open path with nothing said shows as a line
+         // "strokeGradient": {"kind": "linear" | "radial" | "reflected" | "conical", "angle": degrees, "stops": [[t, colour], ...]}
+         if (c.contains("strokeGradient") && c["strokeGradient"].is_object())
+         {
+            const json& g = c["strokeGradient"];
+            static const char* kKinds[5] = { "solid", "linear", "radial", "reflected", "conical" };
+            const std::string kind = g.value("kind", std::string("linear"));
+            s.strokeType = 1;
+            for (int k = 0; k < 5; k++)
+               if (kind == kKinds[k])
+                  s.strokeType = k;
+            const float ang = g.value("angle", s.strokeAngle);
+            if (std::isfinite(ang))
+               s.strokeAngle = ang;
+            s.strokeStops.clear();
+            if (g.contains("stops") && g["stops"].is_array())
+               for (const json& st : g["stops"])
+               {
+                  Scene2DNode::GradStop gs;
+                  if (st.is_array() && st.size() == 2 && st[0].is_number() && V2Color(st[1], gs.c) &&
+                      s.strokeStops.size() < (size_t)Scene2DNode::kMaxStops)
+                  {
+                     gs.t = std::clamp(st[0].get<float>(), 0.0f, 1.0f);
+                     s.strokeStops.push_back(gs);
+                  }
+               }
+            Scene2DNode::SortStops(s.strokeStops);
+            if (s.strokeStops.size() < (size_t)params::view2d::min_stroke_stops)
+               s.strokeStops.clear();
+            s.strokeOn = s.strokeOn || s.strokeType > 0;
+         }
+         if (c.contains("width"))
+            s.width = std::clamp(c["width"].get<float>(), 0.0f, Scene2DNode::kAgentStrokeMax);
+      }
+   }
+
+   // A Depth Select an agent asked for while the depth map was still being made: finished when it lands.
+   struct V2DepthJob
+   {
+      bool on = false;
+      float lo = Scene2DNode::kAgentDepthLo, hi = 1.0f, soft = Scene2DNode::kAgentDepthSoft;
+      bool invert = false;
+      int op = 0;
+   };
+   V2DepthJob& V2Depth()
+   {
+      static V2DepthJob j;
+      return j;
+   }
+
+   // Finishes a waiting agent Depth Select; true when the selection changed.
+   bool V2DepthTick(Scene2DNode* doc)
+   {
+      V2DepthJob& j = V2Depth();
+      if (!j.on || doc == nullptr || !doc->LiveSelActive())
+      {
+         j.on = false;
+         return false;
+      }
+      const int state = doc->LiveDepthPoll();
+      if (state == 0)
+         return false;
+      j.on = false;
+      if (state < 0)
+      {
+         doc->LiveSelEnd(false);
+         return false;
+      }
+      doc->DepthPreview(j.lo, j.hi, j.soft, j.invert, j.op);
+      doc->LiveSelEnd(true);
+      return true;
+   }
 
    // Shape gate for one call. `made` holds the kinds the batch's earlier adds will make (layer -1 = the last one).
    void V2Check(Scene2DNode* doc, size_t i, const json& c, std::vector<Kind>& made, V2Err& err)
@@ -14873,15 +20281,56 @@ namespace
       else if (op == "select")
       {
          const std::string how = c.value("shape", std::string("rect"));
-         static const std::vector<std::string> kShapes = { "rect", "ellipse", "all", "none", "invert" };
+         static const std::vector<std::string> kShapes = { "rect", "ellipse", "all", "none", "invert", "expand", "contract",
+                                                           "smooth", "border", "feather", "object", "subject", "color_range",
+                                                           "grow", "similar", "depth" };
+         const bool hasRect = c.contains("rect") && c["rect"].is_array() && c["rect"].size() == 4;
+         const bool hasAt = c.contains("at") && c["at"].is_array() && c["at"].size() == 2;
          if (std::find(kShapes.begin(), kShapes.end(), how) == kShapes.end())
             err.Add(i, "E_ENUM", "'" + how + "' is not a selection shape", V2Near(how, kShapes));
-         else if ((how == "rect" || how == "ellipse") && !(c.contains("rect") && c["rect"].is_array() && c["rect"].size() == 4))
+         else if ((how == "rect" || how == "ellipse") && !hasRect)
             err.Add(i, "E_SHAPE", "'rect' wants [x0, y0, x1, y1] in document px");
+         else if (how == "object" && !hasRect && !hasAt)
+            err.Add(i, "E_SHAPE", "'object' wants 'rect' [x0, y0, x1, y1] (a box) or 'at' [x, y] (a click) in document px");
+         else if (how == "object" && !hasRect && !AiSelect::Available())
+            err.Add(i, "E_MISSING", "a click needs the \"select\" pack (" + AiSelect::Missing() + "); give 'rect' for the classic box");
+         else if ((how == "expand" || how == "contract" || how == "smooth" || how == "border" || how == "feather") &&
+                  c.contains("px") && !c["px"].is_number())
+            err.Add(i, "E_VALUE", "'px' wants a number, 1..100");
+         else if (how == "color_range")
+         {
+            const bool s = c.contains("samples") && c["samples"].is_array() && !c["samples"].empty();
+            const bool k = c.contains("colors") && c["colors"].is_array() && !c["colors"].empty();
+            if (!s && !k)
+               err.Add(i, "E_SHAPE", "'color_range' wants 'samples' [[x, y], ...] (document px) or 'colors' [[r, g, b], ...]");
+            if (s)
+               for (const json& q : c["samples"])
+                  if (!V2Pt(q))
+                     err.Add(i, "E_SHAPE", "each sample is [x, y] in document px");
+            float tmp[4];
+            if (k)
+               for (const json& q : c["colors"])
+                  if (!V2Color(q, tmp))
+                     err.Add(i, "E_VALUE", "each colour is [r, g, b], 0..1");
+            if (c.contains("fuzziness") && !c["fuzziness"].is_number())
+               err.Add(i, "E_VALUE", "'fuzziness' wants a number, 0..200");
+         }
+         else if ((how == "grow" || how == "similar") && c.contains("tolerance") && !c["tolerance"].is_number())
+            err.Add(i, "E_VALUE", "'tolerance' wants a number, 0..255");
+         else if (how == "depth")
+         {
+            if (c.contains("near") && !(V2Nums(c["near"], 2, 2) && c["near"].size() == 2))
+               err.Add(i, "E_VALUE", "'near' wants [lo, hi]: 1 nearest, 0 farthest");
+            if (!AiSelect::DepthAvailable())
+               err.Add(i, "E_MISSING", "depth needs the depth model (Settings > AI models)");
+         }
       }
       else if (op == "fill" || op == "stroke")
       {
-         if (layerKind("layer", true, kind) && kind != Kind::Paint)
+         const int target = op == "stroke" && c.contains("target") && c["target"].is_string() ? V2Pick(kV2Targets, c["target"].get<std::string>()) : 0;
+         if (target < 0)
+            err.Add(i, "E_ENUM", "'target' wants layer, mask or filterMask", V2NamesOf(kV2Targets));
+         if (layerKind("layer", true, kind) && kind != Kind::Paint && target == 0)
             err.Add(i, "E_FIELD_NA", op + " paints on a paint layer");
          float tmp[4];
          if (c.contains("color") && !V2Color(c["color"], tmp))
@@ -14890,9 +20339,132 @@ namespace
             err.Add(i, "E_SHAPE", "'at' wants [x, y] in document px");
          if (op == "stroke" && !(c.contains("points") && c["points"].is_array() && c["points"].size() >= tok::view2d_v2_check_limit && c["points"].size() % tok::view2d_points_period == 0))
             err.Add(i, "E_SHAPE", "'points' wants [x0, y0, x1, y1, ...] in document px");
+         else if (op == "stroke")
+         {
+            const size_t n = c["points"].size() / tok::view2d_points_period;
+            if (c.contains("pressure") && !(V2Nums(c["pressure"], n, 1) && c["pressure"].size() == n))
+               err.Add(i, "E_SHAPE", "'pressure' wants one number (0..1) per point");
+            if (c.contains("tilt") && !(V2Nums(c["tilt"], 2 * n, 2) && c["tilt"].size() == 2 * n))
+               err.Add(i, "E_SHAPE", "'tilt' wants [tx, ty] per point, -1..1");
+            if (c.contains("sourceOffset") && !V2Pt(c["sourceOffset"]))
+               err.Add(i, "E_SHAPE", "'sourceOffset' wants [dx, dy] in document px (clone and heal)");
+            V2BrushCheck(i, c, err, false);
+         }
+         if (op == "fill" && c.contains("sampleAll") && !c["sampleAll"].is_boolean())
+            err.Add(i, "E_VALUE", "'sampleAll' wants true or false");
+      }
+      else if (op == "brush")
+         V2BrushCheck(i, c, err, true);
+      else if (op == "gradient")
+      {
+         if (layerKind("layer", true, kind) && kind != Kind::Paint)
+            err.Add(i, "E_FIELD_NA", "gradient paints on a paint layer");
+         if (!(c.contains("from") && V2Pt(c["from"])) || !(c.contains("to") && V2Pt(c["to"])))
+            err.Add(i, "E_SHAPE", "'from' and 'to' want [x, y] in document px");
+         float tmp[4];
+         if (c.contains("colors") && (!c["colors"].is_array() || c["colors"].size() != 2 || !V2Color(c["colors"][0], tmp) ||
+                                      !V2Color(c["colors"][1], tmp)))
+            err.Add(i, "E_VALUE", "'colors' wants two colours [[r, g, b], [r, g, b]]");
+         for (const char* k : { "color", "colorB" })
+            if (c.contains(k) && !V2Color(c[k], tmp))
+               err.Add(i, "E_VALUE", std::string("'") + k + "' wants [r, g, b], 0..1");
+         if (c.contains("kind") && (!c["kind"].is_string() || V2Pick(kV2Gradients, c["kind"].get<std::string>()) < 0))
+            err.Add(i, "E_ENUM", "not a gradient kind", V2Near(c["kind"].is_string() ? c["kind"].get<std::string>() : "", V2NamesOf(kV2Gradients)));
+         if (c.contains("extend") && (!c["extend"].is_string() || V2Pick(kV2Extends, c["extend"].get<std::string>()) < 0))
+            err.Add(i, "E_ENUM", "not a way past the ends", V2NamesOf(kV2Extends));
+      }
+      else if (op == "path" || op == "svg")
+      {
+         if (c.contains("above"))
+            layerKind("above", false, kind);
+         if (op == "path")
+         {
+            std::vector<Scene2DNode::Shape> shapes;
+            std::string why;
+            if (!V2PathShapes(c, shapes, why))
+               err.Add(i, "E_SHAPE", why.empty() ? std::string("the path data does not parse") : why);
+            float tmp[4];
+            for (const char* k : { "fill", "stroke" })
+               if (c.contains(k) && !c[k].is_boolean() && !c[k].is_null() && !V2Color(c[k], tmp))
+                  err.Add(i, "E_VALUE", std::string("'") + k + "' wants a colour [r, g, b(, a)] or false");
+            if (c.contains("width") && !c["width"].is_number())
+               err.Add(i, "E_VALUE", "'width' wants a number, px");
+            made.push_back(Kind::Vector);
+         }
+         else
+         {
+            std::vector<Scene2DNode::SvgItem> items;
+            float w = 0, h = 0;
+            std::string why;
+            if (!c.contains("svg") || !c["svg"].is_string() || c["svg"].get<std::string>().size() > kV2TextMax)
+               err.Add(i, "E_SHAPE", "'svg' wants the SVG text (under 1 MB)");
+            else if (!Scene2DNode::SvgToItems(c["svg"].get<std::string>(), items, w, h, &why) || items.empty())
+               err.Add(i, "E_SHAPE", why.empty() ? std::string("no shapes to import in the SVG") : why);
+            if (c.contains("at") && !V2Pt(c["at"]))
+               err.Add(i, "E_SHAPE", "'at' wants [x, y] in document px (the SVG's top left)");
+            if (c.contains("scale") && !(c["scale"].is_number() && c["scale"].get<float>() > 0.0f))
+               err.Add(i, "E_VALUE", "'scale' wants a number above 0");
+            made.push_back(items.size() > 1 ? Kind::Group : Kind::Vector);
+         }
+      }
+      else if (op == "mask")
+      {
+         static const std::vector<std::string> kActs = { "add", "fromSelection", "invert", "apply", "remove" };
+         const std::string a = c.value("action", std::string());
+         layerKind("layer", true, kind);
+         if (V2Index(kActs, a) < 0)
+            err.Add(i, "E_ENUM", "'action' wants one of these", V2Near(a, kActs));
+      }
+      else if (op == "effect")
+      {
+         static const std::vector<std::string> kActs = { "add", "set", "remove" };
+         const std::string a = c.value("action", std::string("add"));
+         Kind lk = Kind::Fill;
+         const bool hasLayer = layerKind("layer", true, lk);
+         if (V2Index(kActs, a) < 0)
+            err.Add(i, "E_ENUM", "'action' wants add, set or remove", V2Near(a, kActs));
+         if (a == "add" && !(c.contains("name") && c["name"].is_string() && V2Index(V2AdjNames(), c["name"].get<std::string>()) >= 0))
+            err.Add(i, "E_ENUM", "'name' wants an adjustment", V2Near(c.value("name", std::string()), V2AdjNames()));
+         if ((a == "remove" || (a == "set" && !(hasLayer && lk == Kind::Adjust))) && !(c.contains("index") && c["index"].is_number_integer()))
+            err.Add(i, "E_SHAPE", "'index' wants the effect's place in the layer's stack (0 = first)");
+         if (hasLayer && c.contains("index") && c["index"].is_number_integer() && c["layer"].get<int>() != -1)
+         {
+            const Layer* l = doc != nullptr ? doc->FindLayer(c["layer"].get<int>()) : nullptr;
+            const int ix = c["index"].get<int>();
+            if (l != nullptr && (ix < 0 || ix >= (int)l->effects.size()))
+               err.Add(i, "E_LAYER", "layer " + std::to_string(l->id) + " has " + std::to_string(l->effects.size()) + " effects");
+         }
+         if (c.contains("blend") && (!c["blend"].is_string() || V2Index(V2EffBlendNames(), c["blend"].get<std::string>()) < 0))
+            err.Add(i, "E_ENUM", "not an effect blend", V2EffBlendNames());
+         if (c.contains("points") && !V2Nums(c["points"], 4, 2))
+            err.Add(i, "E_VALUE", "'points' wants curve points [x0, y0, x1, y1, ...], 0..1");
+         if (c.contains("levels") && !(V2Nums(c["levels"], 4, 4) && c["levels"].size() == 4))
+            err.Add(i, "E_VALUE", "'levels' wants [inBlack, inWhite, outBlack, outWhite], 0..1");
+         if (c.contains("params") && !V2Nums(c["params"], 0, 1))
+            err.Add(i, "E_VALUE", "'params' wants numbers");
+         float tmp[4];
+         for (const char* k : { "colorA", "colorB" })
+            if (c.contains(k) && !V2Color(c[k], tmp))
+               err.Add(i, "E_VALUE", std::string("'") + k + "' wants [r, g, b], 0..1");
+      }
+      else if (op == "style")
+      {
+         layerKind("layer", true, kind);
+         if (!(c.contains("name") && c["name"].is_string() && V2Index(V2FxNames(), c["name"].get<std::string>()) >= 0))
+            err.Add(i, "E_ENUM", "'name' wants a layer style", V2Near(c.value("name", std::string()), V2FxNames()));
+         float tmp[4];
+         if (c.contains("color") && !V2Color(c["color"], tmp))
+            err.Add(i, "E_VALUE", "'color' wants [r, g, b(, a)], 0..1");
+         if (c.contains("position") && (!c["position"].is_string() || V2Pick(kV2StrokePos, c["position"].get<std::string>()) < 0))
+            err.Add(i, "E_ENUM", "'position' wants outside, inside or centre");
+         for (const char* k : { "angle", "distance", "size", "spread", "opacity" })
+            if (c.contains(k) && !c[k].is_number())
+               err.Add(i, "E_VALUE", std::string("'") + k + "' wants a number");
       }
       else
-         err.Add(i, "E_OP", "'" + op + "' is not an op", V2Near(op, { "add", "set", "move", "remove", "select", "fill", "stroke" }));
+         err.Add(i, "E_OP", "'" + op + "' is not an op",
+                 V2Near(op, { "add", "set", "move", "remove", "select", "fill", "stroke", "brush", "gradient", "path", "svg", "mask",
+                              "effect", "style" }));
    }
 
    // Applies one call that passed the gate; false when it still could not (the batch rolls back).
@@ -15006,8 +20578,79 @@ namespace
             doc->Deselect();
          else if (how == "invert")
             doc->InvertSelection();
-         else if (how == "expand" || how == "contract" || how == "smooth" || how == "border")
-            doc->ModifySelection(how == "expand" ? 0 : how == "contract" ? 1 : how == "smooth" ? 2 : how == "feather" ? 5 : 3, std::clamp(c.value("px", 4), 1, 100));
+         else if (how == "expand" || how == "contract" || how == "smooth" || how == "border" || how == "feather")
+            doc->ModifySelection(how == "expand" ? 0 : how == "contract" ? 1 : how == "smooth" ? 2 : how == "feather" ? 5 : 3,
+                                 std::clamp((int)std::lround(c.value("px", 4.0)), 1, 100));
+         else if (how == "object" || how == "subject")
+         {
+            // The same tools as the bar: the whole picture by default, or one paint layer. The analysis can take a
+            // second: the selection then lands after the batch, and the reply says "selection": "analysing".
+            const bool all = c.value("allLayers", true);
+            const int lid = c.contains("layer") ? id("layer") : 0;
+            if (how == "subject")
+               return doc->SelectSubject(sop, all, lid);
+            float r[4];
+            if (c.contains("rect"))
+               for (int k = 0; k < 4; k++)
+                  r[k] = c["rect"][k].get<float>();
+            else
+               r[0] = r[2] = c["at"][0].get<float>(), r[1] = r[3] = c["at"][1].get<float>();
+            if (doc->SelectObjectAi(r[0], r[1], r[2], r[3], sop, all, lid) == 0)
+            {
+               if (r[0] == r[2] && r[1] == r[3])
+                  return doc->SelectObjectPoint(r[0], r[1], sop, all, lid);   // false: clear pixels there
+               doc->SelectObject(r[0], r[1], r[2], r[3], sop, all, lid);
+            }
+         }
+         else if (how == "color_range")
+         {
+            // Samples are document points picked from the picture (or one layer), or colours given outright.
+            const bool all = c.value("allLayers", true);
+            const int lid = c.contains("layer") ? id("layer") : 0;
+            std::vector<SelectMaths::Sample> samples;
+            if (c.contains("samples"))
+               for (const json& q : c["samples"])
+               {
+                  SelectMaths::Sample s;
+                  s.x = q[0].get<float>(), s.y = q[1].get<float>();
+                  if (!doc->Pick(s.x, s.y, s.rgb, 3, all ? 0 : lid))
+                     return false;
+                  samples.push_back(s);
+               }
+            if (c.contains("colors"))
+               for (const json& q : c["colors"])
+               {
+                  SelectMaths::Sample s;
+                  float rgba[4];
+                  V2Color(q, rgba);
+                  std::copy(rgba, rgba + 3, s.rgb);
+                  samples.push_back(s);
+               }
+            SelectMaths::RangeParams rp;
+            rp.fuzziness = std::clamp(c.value("fuzziness", 40.0f), 0.0f, 200.0f);
+            return doc->SelectColorRange(samples, rp, c.value("invert", false), sop, all, lid);
+         }
+         else if (how == "grow" || how == "similar")
+            return doc->GrowSelection(how == "similar", std::clamp(c.value("tolerance", 32), 0, 255), c.value("allLayers", true),
+                                      c.contains("layer") ? id("layer") : 0);
+         else if (how == "depth")
+         {
+            // Near (1) to far (0) on the depth map. The map can take a second: the selection then lands when it is
+            // made, and the reply says "selection": "analysing".
+            const bool all = c.value("allLayers", true);
+            V2DepthJob j;
+            j.on = true;
+            if (c.contains("near"))
+               j.lo = c["near"][0].get<float>(), j.hi = c["near"][1].get<float>();
+            j.soft = std::clamp(c.value("soft", Scene2DNode::kAgentDepthSoft), 0.0f, 1.0f);
+            j.invert = c.value("invert", false);
+            j.op = sop;
+            if (doc->LiveSelActive() || !doc->LiveSelBegin(all, c.contains("layer") ? id("layer") : 0))
+               return false;
+            V2Depth() = j;
+            V2DepthTick(doc);
+            return true;
+         }
          else
          {
             const json& r = c["rect"];
@@ -15024,17 +20667,205 @@ namespace
          const int lid = id("layer");
          if (op == "fill")
             return doc->Bucket(lid, c["at"][0].get<float>(), c["at"][1].get<float>(), rgba, c.value("opacity", 1.0f),
-                               c.value("tolerance", 32), c.value("contiguous", true), false);
-         BrushEngine::Brush b;
-         b.size = c.value("size", tok::view2d_v2_apply);
-         b.hardness = c.value("hardness", 1.0f);
-         std::copy(rgba, rgba + 3, b.color);
+                               c.value("tolerance", 32), c.value("contiguous", true), c.value("sampleAll", false));
+         // The agent's brush with this stroke's overrides; pressure and tilt per point, as a pen sends them.
+         BrushEngine::Brush b = V2Brush();
+         V2BrushFrom(c, b);
+         if (!c.contains("color"))
+            std::copy(V2Brush().color, V2Brush().color + 3, b.color);
+         if (c.contains("sourceOffset"))
+            b.sourceOffset[0] = c["sourceOffset"][0].get<float>(), b.sourceOffset[1] = c["sourceOffset"][1].get<float>();
+         const int target = c.contains("target") ? std::max(0, V2Pick(kV2Targets, c["target"].get<std::string>())) : 0;
          const json& pts = c["points"];
-         if (!doc->BeginPaint(lid, 0, b, pts[0].get<float>(), pts[1].get<float>(), 1.0f))
+         auto pressure = [&](size_t k) { return c.contains("pressure") ? std::clamp(c["pressure"][k].get<float>(), 0.0f, 1.0f) : 1.0f; };
+         auto tilt = [&](size_t k) {
+            if (c.contains("tilt"))
+               doc->SetPaintMeta(c["tilt"][2 * k].get<float>(), c["tilt"][2 * k + 1].get<float>(), 0.0f, (double)k / 120.0);
+         };
+         tilt(0);
+         if (!doc->BeginPaint(lid, target, b, pts[0].get<float>(), pts[1].get<float>(), pressure(0)))
             return false;
-         for (size_t k = 2; k + 1 < pts.size(); k += 2)
-            doc->PaintTo(pts[k].get<float>(), pts[k + 1].get<float>(), 1.0f);
+         for (size_t k = 1; 2 * k + 1 < pts.size(); k++)
+         {
+            tilt(k);
+            doc->PaintTo(pts[2 * k].get<float>(), pts[2 * k + 1].get<float>(), pressure(k));
+         }
          doc->EndPaint();
+         return true;
+      }
+      if (op == "brush")
+      {
+         V2BrushFrom(c, V2Brush());
+         return true;
+      }
+      if (op == "gradient")
+      {
+         float a[4] = { 0, 0, 0, 1 }, b[4] = { 1, 1, 1, 1 };
+         if (c.contains("colors"))
+            V2Color(c["colors"][0], a), V2Color(c["colors"][1], b);
+         if (c.contains("color"))
+            V2Color(c["color"], a);
+         if (c.contains("colorB"))
+            V2Color(c["colorB"], b);
+         const int kind = c.contains("kind") ? V2Pick(kV2Gradients, c["kind"].get<std::string>()) : 1;
+         const int ext = c.contains("extend") ? V2Pick(kV2Extends, c["extend"].get<std::string>()) : 0;
+         return doc->Gradient(id("layer"), c["from"][0].get<float>(), c["from"][1].get<float>(), c["to"][0].get<float>(),
+                              c["to"][1].get<float>(), a, b, kind, std::clamp(c.value("opacity", 1.0f), 0.0f, 1.0f), ext,
+                              c.value("dither", true), c.value("method", std::string()) == "smooth" ? 1 : 0,
+                              std::clamp(c.value("smoothness", 1.0f), 0.0f, 1.0f));
+      }
+      if (op == "path")
+      {
+         std::vector<Scene2DNode::Shape> shapes;
+         std::string why;
+         if (!V2PathShapes(c, shapes, why))
+            return false;
+         V2PathStyle(c, shapes);
+         const int nid = doc->AddPathLayer(shapes, c.contains("above") ? id("above") : 0, c.value("name", std::string()));
+         last = nid;
+         made.push_back(nid);
+         return nid > 0;
+      }
+      if (op == "svg")
+      {
+         const float x = c.contains("at") ? c["at"][0].get<float>() : 0.0f, y = c.contains("at") ? c["at"][1].get<float>() : 0.0f;
+         std::string why;
+         const int nid = doc->ImportSvgEditable(c["svg"].get<std::string>(), c.contains("above") ? id("above") : 0, x, y,
+                                                c.value("scale", 1.0f), &why);
+         last = nid;
+         made.push_back(nid);
+         return nid > 0;
+      }
+      if (op == "mask")
+      {
+         const std::string a = c.value("action", std::string());
+         const int lid = id("layer");
+         if (a == "add")
+            return doc->AddPixelMask(lid);
+         if (a == "fromSelection")
+            return doc->MaskFromSelection(lid);
+         if (a == "invert")
+            return doc->InvertPixelMask(lid);
+         if (a == "apply")
+            return doc->ApplyPixelMask(lid);
+         doc->RemovePixelMask(lid);
+         return true;
+      }
+      if (op == "effect")
+      {
+         Layer* l = doc->FindLayer(id("layer"));
+         if (l == nullptr)
+            return false;
+         const std::string a = c.value("action", std::string("add"));
+         const int ix = c.value("index", -1);
+         if (a == "remove")
+         {
+            if (ix < 0 || ix >= (int)l->effects.size())
+               return false;
+            l->effects.erase(l->effects.begin() + ix);
+            doc->Commit();
+            return true;
+         }
+         Scene2DNode::Effect* e = nullptr;
+         if (a == "add")
+         {
+            l->effects.push_back(NewNativeEffect(V2Index(V2AdjNames(), c["name"].get<std::string>())));
+            e = &l->effects.back();
+         }
+         else if (ix >= 0 && ix < (int)l->effects.size())
+            e = &l->effects[(size_t)ix];
+         // The settings an effect shares with an adjustment layer; `set` without an index edits the layer's own.
+         int* type = e != nullptr ? &e->adjType : &l->adjType;
+         float* amt = e != nullptr ? &e->adjAmt : &l->adjAmt;
+         float* levels = e != nullptr ? e->levels : l->levels;
+         std::vector<float>* curve = e != nullptr ? &e->curve : &l->curve;
+         std::vector<float>* adjP = e != nullptr ? &e->adjP : &l->adjP;
+         float* colA = e != nullptr ? e->colorA : l->colorA;
+         float* colB = e != nullptr ? e->colorB : l->colorB;
+         if (e == nullptr && l->kind != Kind::Adjust)
+            return false;
+         if (a == "set" && c.contains("name"))
+         {
+            const int t = V2Index(V2AdjNames(), c["name"].get<std::string>());
+            if (t >= 0 && t != *type)
+            {
+               *type = t;
+               *amt = Scene2DNode::AdjDefault(t);
+               *adjP = Scene2DNode::AdjParamDefault(t);
+            }
+         }
+         if (c.contains("amount"))
+         {
+            *amt = c["amount"].get<float>();
+            if (e == nullptr)
+               l->adjTo = *amt;
+         }
+         if (c.contains("levels"))
+            for (int k = 0; k < 4; k++)
+               levels[k] = std::clamp(c["levels"][k].get<float>(), 0.0f, 1.0f);
+         if (c.contains("points"))
+         {
+            // Sorted by x with the ends in, as the Curves graph keeps them.
+            std::vector<std::pair<float, float>> p;
+            for (size_t k = 0; k + 1 < c["points"].size(); k += 2)
+               p.push_back({ std::clamp(c["points"][k].get<float>(), 0.0f, 1.0f), std::clamp(c["points"][k + 1].get<float>(), 0.0f, 1.0f) });
+            std::sort(p.begin(), p.end());
+            curve->clear();
+            for (const auto& q : p)
+               curve->insert(curve->end(), { q.first, q.second });
+         }
+         if (c.contains("params"))
+         {
+            const int n = Scene2DNode::AdjParamCount(*type);
+            if ((int)adjP->size() < n)
+               adjP->resize((size_t)n, 0.0f);
+            for (size_t k = 0; k < c["params"].size() && (int)k < n; k++)
+               (*adjP)[k] = c["params"][k].get<float>();
+         }
+         if (c.contains("colorA"))
+            V2Color(c["colorA"], colA);
+         if (c.contains("colorB"))
+            V2Color(c["colorB"], colB);
+         if (e != nullptr)
+         {
+            if (c.contains("opacity"))
+               e->opacity = std::clamp(c["opacity"].get<float>(), 0.0f, 1.0f);
+            if (c.contains("blend"))
+               e->blend = std::max(0, V2Index(V2EffBlendNames(), c["blend"].get<std::string>()));
+            if (c.contains("on"))
+               e->on = c["on"].get<bool>();
+         }
+         doc->Commit();
+         return true;
+      }
+      if (op == "style")
+      {
+         Layer* l = doc->FindLayer(id("layer"));
+         const int f = V2Index(V2FxNames(), c["name"].get<std::string>());
+         if (l == nullptr || f < 0)
+            return false;
+         Scene2DNode::Fx& fx = l->fx[f];
+         fx.on = c.value("on", true);
+         if (c.contains("color"))
+         {
+            const float keep = fx.c[3];
+            V2Color(c["color"], fx.c);
+            if (!(c["color"].is_array() && c["color"].size() == 4))
+               fx.c[3] = keep;
+         }
+         if (c.contains("opacity"))
+            fx.c[3] = std::clamp(c["opacity"].get<float>(), 0.0f, 1.0f);
+         if (c.contains("angle"))
+            fx.angle = c["angle"].get<float>();
+         if (c.contains("distance"))
+            fx.dist = std::max(0.0f, c["distance"].get<float>());
+         if (c.contains("size"))
+            fx.size = std::max(0.0f, c["size"].get<float>());
+         if (c.contains("spread"))
+            fx.spread = std::clamp(c["spread"].get<float>(), 0.0f, 1.0f);
+         if (c.contains("position"))
+            fx.pos = V2Pick(kV2StrokePos, c["position"].get<std::string>());
+         doc->Commit();
          return true;
       }
       return false;
@@ -15058,7 +20889,37 @@ bool View2DRpc(const json& params, json& out, std::string& error)
    }
    if (op == "fields")
    {
-      out = { { "fields", V2FieldNames() }, { "blends", BlendModes::Names() } };
+      out = { { "fields", V2FieldNames() }, { "blends", BlendModes::Names() }, { "presets", V2PresetNames() },
+              { "tips", BrushEngine::TipNames() }, { "tools", V2NamesOf(kV2Tools) }, { "effects", V2AdjNames() },
+              { "effectBlends", V2EffBlendNames() }, { "styles", V2FxNames() }, { "gradients", V2NamesOf(kV2Gradients) },
+              { "brushKeys", kV2BrushKeys },
+              { "limits", { { "calls", kV2CallsMax }, { "points", kV2PointsMax }, { "adds", kV2AddsMax }, { "text", kV2TextMax },
+                            { "look", kV2LookMax } } } };
+      return true;
+   }
+   if (op == "look")
+   {
+      V2DepthTick(doc);
+      return V2Look(doc, params, out, error);
+   }
+   if (op == "undo" || op == "redo")
+   {
+      // Only the agent's own steps: a user's edit on top is theirs to undo.
+      const std::string top = op == "undo" ? UndoLabelAt(0) : RedoLabelAt(0);
+      if (top.rfind("Agent: ", 0) != 0)
+      {
+         out = { { "ok", false },
+                 { "errors", json::array({ { { "code", "E_UNDO" },
+                                             { "message", top.empty() ? "nothing to " + op
+                                                                      : "the last step is not the agent's (" + top + "); the user undoes it" } } }) } };
+         return true;
+      }
+      if (op == "undo")
+         Undo();
+      else
+         Redo();
+      Touch();
+      out = { { "ok", true }, { op, top } };
       return true;
    }
    // Writes: one call or a batch, all through the gate.
@@ -15076,11 +20937,26 @@ bool View2DRpc(const json& params, json& out, std::string& error)
       calls.push_back(params);
    V2Err err;
    std::vector<Kind> made;
+   // Limits: one batch is one undo step a person can still read, and one frame's work.
+   size_t points = 0;
+   for (const json& c : calls)
+      if (c.is_object() && c.contains("points") && c["points"].is_array())
+         points += c["points"].size() / tok::view2d_points_period;
+   if (calls.size() > kV2CallsMax || points > kV2PointsMax)
+   {
+      out = { { "ok", false },
+              { "errors", json::array({ { { "code", "E_LIMIT" },
+                                          { "message", calls.size() > kV2CallsMax ? "a batch takes up to " + std::to_string(kV2CallsMax) + " calls"
+                                                                                  : "a batch takes up to " + std::to_string(kV2PointsMax) + " stroke points" } } }) } };
+      return true;
+   }
    for (size_t i = 0; i < calls.size(); i++)
       if (calls[i].is_object())
          V2Check(doc, i, calls[i], made, err);
       else
          err.Add(i, "E_SHAPE", "each call is an object {op, ...}");
+   if (made.size() > kV2AddsMax)
+      err.Add(calls.size() - 1, "E_LIMIT", "a batch makes up to " + std::to_string(kV2AddsMax) + " layers");
    if (!err.list.empty())
    {
       out = { { "ok", false }, { "errors", err.list } };
@@ -15111,6 +20987,8 @@ bool View2DRpc(const json& params, json& out, std::string& error)
    sSel.erase(std::remove_if(sSel.begin(), sSel.end(), [&](int id) { return doc->FindLayer(id) == nullptr; }), sSel.end());
    Touch();
    out = { { "ok", true }, { "ids", ids }, { "undo", label } };
+   if (doc->AiSelectWaiting() || V2Depth().on)
+      out["selection"] = "analysing";
    return true;
 }
 
@@ -15122,6 +21000,140 @@ static bool Is3DNode(INode* n)
 }
 
 // INFINITE_VIEW2DTEST: the panel's own actions on a real document (the Effects menu, the 3D gizmo). Returns failures.
+// PhotoCraft ledger parity checks that need the panel's own state (View2DParityTests.cpp runs them); "" = all.
+int View2DPanelParityTests(Scene2DNode* doc, const char* only)
+{
+   int fails = 0;
+   const auto want = [&](const char* tag) { return only[0] == '\0' || std::strncmp(tag, only, std::strlen(only)) == 0; };
+   auto expect = [&](const char* what, bool pass) {
+      printf("  [%s] panel: %s\n", pass ? "pass" : "FAIL", what);
+      fails += pass ? 0 : 1;
+   };
+   const size_t keep = sUserPresets.size();
+   if (want("parity.preset"))
+   {
+      // brush_preset_cmds tests rename_checks_names.
+      BrushEngine::Brush b;
+      const int a = SaveUserPreset(b, false), c = SaveUserPreset(b, false);
+      const bool renamed = RenameUserPreset(a, "  Alpha One ") && sUserPresets[(size_t)a].name == "Alpha One";
+      const bool clash = !RenameUserPreset(c, "alpha one");
+      const bool caseOnly = RenameUserPreset(a, "ALPHA ONE") && sUserPresets[(size_t)a].name == "ALPHA ONE";
+      const bool builtinName = !RenameUserPreset(c, BrushEngine::Presets()[0].name) && !RenameUserPreset(c, "   ");
+      const size_t n = sUserPresets.size();
+      const int copy = RenamePreset(-1, BrushEngine::Presets()[0].brush, false, "My Round");
+      expect("parity: Rename Preset refuses another preset's name (any case), takes a case-only rename of itself",
+             renamed && clash && caseOnly && builtinName);
+      expect("parity: renaming a built-in preset makes a saved one under the new name",
+             copy >= 0 && sUserPresets.size() == n + 1 && sUserPresets[(size_t)copy].name == "My Round");
+      expect("parity: a refused rename of a built-in preset leaves no copy behind",
+             RenamePreset(-1, BrushEngine::Presets()[0].brush, false, "my round") < 0 && sUserPresets.size() == n + 1);
+      // brush_preset_size: a preset saved at size 40 with a dual tip of 10 comes back as (40, 10) on a 200 px brush.
+      BrushEngine::Brush d;
+      d.size = 40.0f;
+      d.dualTip = 1;
+      d.dualScale = 0.25f;
+      sSaveCapSize = true;
+      const int dp = SaveUserPreset(d, false);
+      BrushEngine::Brush big = d;
+      big.size = 200.0f;
+      PickUserPreset(dp, big);
+      expect("parity: a brush preset's size and dual tip size are not scaled twice",
+             std::fabs(big.size - 40.0f) < 1e-4f && std::fabs(big.size * big.dualScale - 10.0f) < 1e-4f);
+   }
+   if (want("parity.pencil") && doc != nullptr)
+   {
+      // pencil_auto_erase_exact_tests.rs: the start pixel must be the foreground exactly (alpha aside); a level off is not.
+      const int S = 8;
+      std::vector<uint8_t> px((size_t)S * S * 4);
+      for (size_t i = 0; i < px.size(); i += 4)
+         px[i] = 220, px[i + 1] = 30, px[i + 2] = 30, px[i + 3] = 128;
+      const int id = doc->AddFileLayer(0, "auto erase", 0, 0, S, S, px);
+      doc->Commit();
+      float k[3] = { 0, 0, 0 };
+      const bool got = doc->Pick(S * 0.5f, S * 0.5f, k, 1, id);
+      const float red[3] = { 220 / 255.0f, 30 / 255.0f, 30 / 255.0f }, off[3] = { 221 / 255.0f, 30 / 255.0f, 30 / 255.0f };
+      expect("parity: Pencil Auto Erase matches the exact foreground on a half-transparent pixel",
+             got && PencilOnForeground(k, red));
+      expect("parity: Pencil Auto Erase paints the foreground when it is one level off", got && !PencilOnForeground(k, off));
+      doc->RemoveLayer(id);
+      doc->Commit();
+   }
+   if (want("parity.replace") && doc != nullptr)
+   {
+      // replace_color_range.rs selected_work_bounds_...: a selection with a hole still edits everywhere but the hole,
+      // a selection hanging off the canvas edits only its part on the layer, none edits the whole layer.
+      using SN = Scene2DNode;
+      // Replace Color works on a layer that fills the document, unmoved.
+      const int W = std::max(doc->Doc().w, 40), H = std::max(doc->Doc().h, 40);
+      std::vector<uint8_t> px((size_t)W * H * 4);
+      for (size_t i = 0; i < px.size(); i += 4)
+         px[i] = 217, px[i + 1] = 26, px[i + 2] = 26, px[i + 3] = 255;
+      const int id = doc->AddFileLayer(0, "replace colour", 0, 0, W, H, px);
+      doc->Commit();
+      auto reset = [&]() {
+         const float red[3] = { 217 / 255.0f, 26 / 255.0f, 26 / 255.0f };
+         doc->Deselect();
+         doc->FillPixels(id, red, 1.0f);
+         doc->Commit();
+      };
+      auto changed = [&](float x, float y) {
+         float c[3] = {};
+         doc->Pick(x, y, c, 1, id);
+         return c[0] < 0.5f;   // red turned towards cyan
+      };
+      auto run = [&]() {
+         SelectMaths::Sample k;
+         k.rgb[0] = 217 / 255.0f, k.rgb[1] = k.rgb[2] = 26 / 255.0f;
+         k.x = k.y = 5.0f;
+         SelectMaths::RangeParams cp;
+         cp.fuzziness = 40.0f;
+         return doc->ReplaceColor(id, { k }, cp, 180.0f, 0.0f, 0.0f);
+      };
+      reset();
+      doc->SelectRect(0, 0, (float)doc->Doc().w, (float)doc->Doc().h, SN::kSelNew, 0.0f, false);
+      doc->SelectRect(12, 12, 15, 15, SN::kSelSub, 0.0f, false);
+      const bool hole = run() && changed(5, 5) && changed(35, 35) && !changed(13.5f, 13.5f);
+      reset();
+      doc->SelectRect(-20, -20, 10, 10, SN::kSelNew, 0.0f, false);
+      const bool edge = run() && changed(5, 5) && !changed(20, 20) && !changed(35, 5);
+      reset();
+      const bool none = run() && changed(5, 5) && changed(35, 35);
+      printf("  parity replace colour: hole %d edge %d none %d\n", (int)hole, (int)edge, (int)none);
+      expect("parity: Replace Color edits the selected pixels around a hole, a selection past the edge, or the whole layer",
+             hole && edge && none);
+      doc->Deselect();
+      doc->RemoveLayer(id);
+      doc->Commit();
+   }
+   if (want("parity.fillmask") && doc != nullptr)
+   {
+      // pattern_fill_cmds.rs create_preview_and_commit_honor_default_masks_option: the option decides whether a new
+      // fill layer has a mask, made in the same undo step as the layer.
+      const bool was = Scene2DNode::sDefaultFillMasks;
+      doc->Deselect();
+      bool ok = true;
+      for (int on = 0; on < 2; on++)
+      {
+         Scene2DNode::sDefaultFillMasks = on != 0;
+         const size_t undo0 = gUndoStack.size();
+         AddFill(doc);
+         const Layer* l = Active(doc);
+         const bool masked = l != nullptr && l->kind == Kind::Fill && l->HasPixelMask();
+         const int id = l != nullptr ? l->id : 0;
+         const bool oneStep = gUndoStack.size() == undo0 + 1;   // the layer and its mask are one undo step
+         doc->RemoveLayer(id);
+         doc->Commit();
+         RollbackUndoTo(undo0);
+         printf("  parity fill mask: option %d -> mask %d, one undo step %d\n", on, (int)masked, (int)oneStep);
+         ok = ok && masked == (on != 0) && id != 0 && oneStep;
+      }
+      Scene2DNode::sDefaultFillMasks = was;
+      expect("parity: Default Masks on Fill Layers decides whether a new fill layer has a mask; undo removes it", ok);
+   }
+   sUserPresets.resize(keep);
+   return fails;
+}
+
 int View2DPanelSelfCheck(Scene2DNode* doc)
 {
    int fails = 0;
@@ -15133,6 +21145,59 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
    {
       expect("a document to test on", false);
       return fails;
+   }
+   // Edit > Define Custom Shape: a path kept fitted to its box and drawn back into any box.
+   {
+      Shape tri;
+      tri.type = Shape::kPath;
+      tri.closed = true;
+      const float pts[3][2] = { { 10, 10 }, { 30, 10 }, { 20, 40 } };
+      for (const auto& p : pts)
+         for (int r = 0; r < 3; r++)
+         {
+            tri.pts.push_back(p[0]);
+            tri.pts.push_back(p[1]);
+         }
+      const size_t n0 = CustomShapes().size();
+      const int made = DefineCustomShape(tri);
+      Shape out;
+      out.x0 = 100, out.y0 = 100, out.x1 = 200, out.y1 = 300;
+      if (made >= 0)
+         FitCustomShape(CustomShapes()[(size_t)made], out);
+      expect("Define Custom Shape keeps a path and draws it into a new box",
+             made == (int)n0 && CustomShapes().size() == n0 + 1 && CustomShapes().back().closed && out.pts.size() == 18 &&
+             std::fabs(out.pts[12] - 150.0f) < 0.01f && std::fabs(out.pts[13] - 300.0f) < 0.01f && std::fabs(out.pts[6] - 200.0f) < 0.01f);
+      Shape line;
+      line.type = Shape::kRect;
+      expect("Define Custom Shape takes only paths", DefineCustomShape(line) < 0);
+      CustomShapes().resize(n0);
+   }
+   // Edit > Define Brush Preset: the picture becomes a tip, saved and picked.
+   {
+      const BrushEngine::Brush was = sBrush;
+      const int pick0 = sUserPick;
+      LoadUserPresets();
+      const size_t n0 = sUserPresets.size();
+      doc->CookIfNeeded(1 << 27);
+      const bool made = DefineBrushPreset(doc);
+      expect("Define Brush Preset makes a picture tip and a saved preset",
+             made && sBrush.sampledTip > 0 && BrushEngine::SampledTipTexture(sBrush.sampledTip) != 0 && sUserPresets.size() == n0 + 1 &&
+             sUserPresets.back().brush.sampledTip == sBrush.sampledTip && std::fabs(sBrush.spacing - params::view2d::kTipSpacing) < 1e-6f);
+      const std::string text = UserPresetText();
+      ParseUserPresets(text);
+      expect("a saved picture tip comes back from the preset file",
+             sUserPresets.size() == n0 + 1 && sUserPresets.back().brush.sampledTip == sBrush.sampledTip);
+      sUserPresets.resize(n0);
+      sBrush = was;
+      sUserPick = pick0;
+   }
+   // View > Proof Colours / Gamut Warning: the canvas shows a display-only copy; the document's texture stays its own.
+   {
+      doc->CookIfNeeded((1 << 27) + 1);
+      const unsigned own = doc->GetOutputTexture();
+      const unsigned off = ProofTexture(doc, false, false, 1), on = ProofTexture(doc, true, true, 1);
+      expect("Proof Colours draws through its own texture and leaves the document's alone",
+             own != 0 && off == own && on != 0 && on != own && doc->GetOutputTexture() == own);
    }
    // Canvas rotate: a turned view maps screen to document and back exactly, turning about the pointer keeps the
    // document point under it fixed, and Esc during a turn puts the view back.
@@ -15158,6 +21223,37 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
       expect("Esc during a turn puts the view back", std::fabs(sViewAngle - 30.0f * 3.14159265f / 180.0f) < 1e-5f && std::fabs(sPan.x - panTurn.x) < 1e-3f && std::fabs(sPan.y - panTurn.y) < 1e-3f);
       sOp = Op();
       sZoom = zoom0, sPan = pan0, sViewAngle = angle0, sViewMn = mn0, sViewMx = mx0;
+   }
+   // Effect Add sheet: every entry makes its node, every "Effects" entry is a filter of that name, and every
+   // group is a listed tab (catches a key that names another node, as "wind" names the Wind synth).
+   {
+      int badNode = 0, badFilter = 0, badGroup = 0;
+      for (const NodeEffectEntry& ne : kNodeEffects)
+      {
+         bool inGroup = false;
+         for (const char* g : kEffGroups)
+            inGroup = inGroup || std::strcmp(g, ne.group) == 0;
+         badGroup += inGroup ? 0 : 1;
+         std::unique_ptr<INode> made(NodeFactory::Instance().MakeNode(ne.type));
+         if (made == nullptr)
+         {
+            printf("  panel: no node for effect %s (%s)\n", ne.label, ne.type);
+            badNode++;
+            continue;
+         }
+         if (std::strcmp(ne.category, "Effects") == 0)
+         {
+            auto* fn = dynamic_cast<FilterNode*>(made.get());
+            if (fn == nullptr || fn->Def().name != ne.type)
+            {
+               printf("  panel: effect %s (%s) is not that filter\n", ne.label, ne.type);
+               badFilter++;
+            }
+         }
+      }
+      expect("every Add-sheet effect makes its node", badNode == 0);
+      expect("every Add-sheet filter is the filter it names", badFilter == 0);
+      expect("every Add-sheet effect sits in a listed group", badGroup == 0);
    }
    // Swatches round-trip through their saved text; recent colours keep ten, newest first, no repeats.
    {
@@ -15534,6 +21630,8 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
       auto undoBack = [&]() {
          Undo();
          doc = FindDoc();
+         if (doc != nullptr)
+            doc->Layers();   // the rebuilt node parses its text on the next frame; the const getters read the parse
          return doc != nullptr;
       };
       auto about = [](float a, float b) { return std::fabs(a - b) < 2.0f; };
@@ -15609,6 +21707,64 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          doc->Deselect();
          doc->Commit();
       }
+      // Off-canvas selection (PhotoCraft selection_off_canvas): a marquee moved past the edge keeps the part
+      // outside; Add and Subtract keep it, New and Intersect drop it; undo brings it back.
+      {
+         using S = Scene2DNode;
+         auto ext = [&](int ex0, int ey0, int ex1, int ey1)
+         {
+            int a = 0, b = 0, c = 0, d = 0;
+            return doc->SelectionExtent(a, b, c, d) && a == ex0 && b == ey0 && c == ex1 && d == ey1;
+         };
+         auto box = [&]() { doc->SelectRect(10, 50, 110, 120, S::kSelNew, 0, false); };
+         box();
+         doc->ShiftSelection(-60, 0);
+         expect("off-canvas: a marquee moved past the edge keeps the part outside",
+                ext(-50, 50, 50, 120) && doc->SelectionAt(0, 60) > 0.5f && doc->SelectionAt(60, 60) < 0.5f);
+         doc->ShiftSelection(60, 0);
+         expect("off-canvas: moved back, the whole marquee returns", ext(10, 50, 110, 120) && doc->SelectionAt(10, 60) > 0.5f);
+         doc->ShiftSelection(-60, 0);
+         doc->Commit();
+         const std::string t0 = doc->DocText();
+         const size_t u0 = gUndoStack.size();
+         SelStep("Move selection outline");
+         doc->ShiftSelection(60, 0);
+         Undo();
+         doc = FindDoc();
+         if (doc != nullptr)
+            doc->Layers();   // the frame after an undo parses the restored text
+         expect("off-canvas: undo brings back the part outside", doc != nullptr && doc->DocText() == t0 && ext(-50, 50, 50, 120) &&
+                                                                    gUndoStack.size() == u0);
+         if (doc == nullptr)
+            return fails;
+         doc->SelectRect(200, 200, 220, 220, S::kSelAdd, 0, false);
+         doc->ShiftSelection(60, 0);
+         expect("off-canvas: Add keeps the part outside", doc->SelectionAt(10, 60) > 0.5f && doc->SelectionAt(270, 210) > 0.5f);
+         box();
+         doc->ShiftSelection(-60, 0);
+         doc->SelectRect(0, 50, 20, 120, S::kSelSub, 0, false);
+         doc->ShiftSelection(60, 0);
+         expect("off-canvas: Subtract keeps the part outside", doc->SelectionAt(15, 60) > 0.5f && doc->SelectionAt(65, 60) < 0.5f &&
+                                                                 doc->SelectionAt(90, 60) > 0.5f);
+         box();
+         doc->ShiftSelection(-60, 0);
+         doc->SelectRect(200, 200, 220, 220, S::kSelNew, 0, false);
+         expect("off-canvas: Replace drops the part outside", ext(200, 200, 220, 220));
+         box();
+         doc->ShiftSelection(-60, 0);
+         doc->SelectRect(0, 0, 30, 200, S::kSelIntersect, 0, false);
+         expect("off-canvas: Intersect drops the part outside", ext(0, 50, 30, 120));
+         box();
+         doc->ShiftSelection(-200, 0);
+         const bool gone = !doc->HasSelection();
+         doc->ShiftSelection(200, 0);
+         expect("off-canvas: moved wholly off and back, it returns", gone && ext(10, 50, 110, 120));
+         doc->ShiftSelection(-60, 0);
+         doc->Deselect();
+         doc->ShiftSelection(60, 0);
+         expect("off-canvas: Deselect forgets the part outside", !doc->HasSelection());
+         doc->Commit();
+      }
       // Bug 8: Patch in Destination mode ("selection is source") moves the marquee with the pixels.
       {
          const int p = doc->AddPaintLayer();
@@ -15629,6 +21785,2312 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          sPatchSrc = keepSrc;
          sPatchClear = keepClear;
          doc->Deselect();
+         doc->RemoveLayer(p);
+         doc->Commit();
+      }
+      // ai-tools 1.5-1.6 maths, on made-up pixels: Color Range rules and the Select and Mask edge sliders.
+      {
+         namespace SM = SelectMaths;
+         auto pic = [](std::initializer_list<std::array<int, 3>> cols) {
+            std::vector<uint8_t> px;
+            for (const auto& c : cols)
+               px.insert(px.end(), { (uint8_t)c[0], (uint8_t)c[1], (uint8_t)c[2], 255 });
+            return px;
+         };
+         auto sample = [](int r, int g, int b, float x, bool sub) {
+            SM::Sample k;
+            k.rgb[0] = r / 255.0f, k.rgb[1] = g / 255.0f, k.rgb[2] = b / 255.0f;
+            k.x = x + 0.5f, k.y = 0.5f, k.subtract = sub;
+            return k;
+         };
+         std::vector<uint8_t> m;
+         SM::RangeParams rp;
+         const std::vector<uint8_t> row = pic({ { 200, 0, 0 }, { 201, 0, 0 }, { 0, 200, 0 }, { 0, 0, 200 } });
+         rp.fuzziness = 0.0f;
+         SM::ColorRange(row.data(), 4, 1, { sample(200, 0, 0, 0, false) }, rp, m);
+         expect("ai: color range fuzziness zero takes the exact colour only", m[0] == 255 && m[1] == 0 && m[2] == 0);
+         rp.fuzziness = 40.0f;
+         SM::ColorRange(row.data(), 4, 1, { sample(200, 0, 0, 0, false), sample(200, 0, 0, 0, true) }, rp, m);
+         const bool cut = m[0] == 0;
+         SM::ColorRange(row.data(), 4, 1, { sample(200, 0, 0, 0, false), sample(200, 0, 0, 0, true), sample(200, 0, 0, 0, false) }, rp, m);
+         expect("ai: color range subtract follows the click order", cut && m[0] == 255);
+         SM::ColorRange(row.data(), 4, 1, { sample(200, 0, 0, 0, false), sample(0, 0, 200, 3, false) }, rp, m);
+         expect("ai: color range takes several samples", m[0] == 255 && m[3] == 255 && m[2] == 0);
+         const std::vector<uint8_t> ramp = pic({ { 200, 0, 0 }, { 200, 30, 30 }, { 200, 60, 60 }, { 200, 120, 120 } });
+         SM::ColorRange(ramp.data(), 4, 1, { sample(200, 0, 0, 0, false) }, rp, m);
+         expect("ai: color range falls off with colour distance", m[0] == 255 && m[1] > m[2] && m[2] >= m[3] && m[1] < 255 && m[3] < 128);
+         std::vector<uint8_t> wide(64 * 4, 0);
+         for (int x = 0; x < 64; x++)
+            wide[x * 4] = 200, wide[x * 4 + 3] = 255;
+         rp.localized = true;
+         rp.localRange = 10.0f;
+         SM::ColorRange(wide.data(), 64, 1, { sample(200, 0, 0, 0, false) }, rp, m);
+         expect("ai: localized color range reaches only near its sample", m[0] == 255 && m[63] == 0);
+         rp = SM::RangeParams();
+         auto w = [&](SM::Range r, int R, int G, int B) {
+            const float c[3] = { R / 255.0f, G / 255.0f, B / 255.0f };
+            return SM::RangeWeight(r, c, rp);
+         };
+         expect("ai: hue families take their own colours", w(SM::Range::Reds, 220, 20, 20) > 0.95f && w(SM::Range::Reds, 20, 220, 20) < 0.05f &&
+                                                           w(SM::Range::Blues, 20, 20, 220) > 0.95f && w(SM::Range::Greens, 20, 220, 20) > 0.95f &&
+                                                           w(SM::Range::Yellows, 220, 220, 20) > 0.95f && w(SM::Range::Reds, 128, 128, 128) < 0.05f);
+         expect("ai: hue families weigh dull colours less", w(SM::Range::Reds, 160, 120, 120) < w(SM::Range::Reds, 220, 20, 20));
+         expect("ai: tonal ranges split by lightness", w(SM::Range::Highlights, 250, 250, 250) > 0.95f && w(SM::Range::Highlights, 10, 10, 10) < 0.05f &&
+                                                       w(SM::Range::Shadows, 10, 10, 10) > 0.95f && w(SM::Range::Midtones, 128, 128, 128) > 0.95f &&
+                                                       w(SM::Range::Midtones, 250, 250, 250) < 0.05f);
+         expect("ai: skin tones take skin, not cream or white", w(SM::Range::Skin, 224, 172, 140) > 0.8f && w(SM::Range::Skin, 255, 253, 208) < 0.05f &&
+                                                                w(SM::Range::Skin, 255, 255, 255) < 0.05f);
+         // Shift Edge and Contrast on a soft ramp.
+         std::vector<uint8_t> soft(32);
+         for (int x = 0; x < 32; x++)
+            soft[x] = (uint8_t)std::lround(x * 255.0 / 31.0);
+         std::vector<uint8_t> out = soft, hard = soft;
+         SM::AdjustEdge(out, 32, 1, 0, 0, 0, 50.0f);
+         SM::AdjustEdge(hard, 32, 1, 0, 0, 80.0f, 0);
+         expect("ai: shift edge moves a soft edge out and contrast hardens it", out[16] > soft[16] + 40 && hard[24] == 255 && hard[7] == 0 && soft[24] < 255);
+         std::vector<uint8_t> all(64 * 64, 255), keep;
+         std::vector<uint8_t> grey(64 * 64 * 4, 128);
+         keep = all;
+         SM::Refine(grey.data(), keep, 64, 64, { 20.0f, true, 30.0f, 0, 0, 0 });
+         expect("ai: refine keeps a solid selection whole", keep == all);
+         // Decontaminate: a dark fringe in the soft edge takes the subject's colour.
+         std::vector<uint8_t> fr(16 * 4), fm(16);
+         for (int x = 0; x < 16; x++)
+         {
+            const bool subj = x < 8;
+            fm[x] = subj ? 255 : x == 8 ? 128 : 0;
+            const int v = subj ? 220 : 20;
+            fr[x * 4] = (uint8_t)v, fr[x * 4 + 1] = (uint8_t)(subj ? 40 : 20), fr[x * 4 + 2] = (uint8_t)(subj ? 40 : 20), fr[x * 4 + 3] = 255;
+         }
+         SM::Decontaminate(fr.data(), fm, 16, 1, 1.0f);
+         expect("ai: decontaminate pulls a dark fringe to the subject colour", fr[8 * 4] > 150 && fr[0] == 220 && fr[12 * 4] == 20);
+      }
+      // ai-tools 1.5-1.6: Select and Mask and Color Range on a red square (100..200) over green.
+      {
+         namespace SM = SelectMaths;
+         const int p = doc->AddPaintLayer();
+         doc->SelectRect(0, 0, (float)W, (float)H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, green, 1.0f);
+         doc->SelectRect(100, 100, 200, 200, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, red, 1.0f);
+         doc->Commit();
+         doc->SelectRect(92, 92, 208, 208, Scene2DNode::kSelNew, 0, false);
+         SM::RefineParams rp;
+         rp.radius = 20.0f;
+         const bool began = doc->LiveSelBegin(false, p);
+         doc->RefinePreview(rp);
+         expect("ai: refine edge snaps a rough box to the square", began && doc->SelectionAt(150, 150) > 0.95f &&
+                                                                   doc->SelectionAt(95, 150) < 0.2f && doc->SelectionAt(105, 150) > 0.8f);
+         doc->LiveSelEnd(false);
+         expect("ai: cancelling select and mask puts the selection back", doc->SelectionAt(95, 150) > 0.95f);
+         SM::Sample k;
+         std::copy(red, red + 3, k.rgb);
+         k.x = k.y = 150.0f;
+         SM::RangeParams cr;
+         doc->Deselect();
+         doc->SelectColorRange({ k }, cr, false, Scene2DNode::kSelNew, false, p);
+         expect("ai: color range takes the sampled colour", doc->SelectionAt(150, 150) > 0.95f && doc->SelectionAt(50, 50) < 0.05f);
+         doc->SelectRect(0, 0, 150, (float)H, Scene2DNode::kSelNew, 0, false);
+         doc->SelectColorRange({ k }, cr, false, Scene2DNode::kSelNew, false, p);
+         expect("ai: color range inside a selection looks only there", doc->SelectionAt(125, 150) > 0.95f && doc->SelectionAt(175, 150) < 0.05f);
+         cr.range = SM::Range::Reds;
+         doc->Deselect();
+         doc->SelectColorRange({}, cr, false, Scene2DNode::kSelNew, false, p);
+         expect("ai: the Reds range takes red, not green", doc->SelectionAt(150, 150) > 0.95f && doc->SelectionAt(50, 50) < 0.05f);
+         doc->Deselect();
+         doc->SelectColorRange({}, cr, true, Scene2DNode::kSelNew, false, p);
+         expect("ai: inverted range flips it", doc->SelectionAt(150, 150) < 0.05f && doc->SelectionAt(50, 50) > 0.95f);
+         doc->SelectRect(0, 0, 150, (float)H, Scene2DNode::kSelNew, 0, false);
+         doc->SelectColorRange({}, cr, true, Scene2DNode::kSelNew, false, p);
+         expect("ai: inverted range stays inside the prior selection", doc->SelectionAt(50, 50) > 0.95f && doc->SelectionAt(125, 150) < 0.05f &&
+                                                                       doc->SelectionAt(175, 50) < 0.05f);
+         {
+            // A new range keeps inside the selection; an Add sample reaches past it (PhotoCraft eyedropper rule).
+            SM::RangeParams one;
+            doc->SelectRect(0, 0, 150, (float)H, Scene2DNode::kSelNew, 0, false);
+            doc->SelectColorRange({ k }, one, false, Scene2DNode::kSelAdd, false, p);
+            expect("ai: color range add reaches past the selection", doc->SelectionAt(175, 150) > 0.95f &&
+                                                                     doc->SelectionAt(50, 50) > 0.95f && doc->SelectionAt(175, 50) < 0.05f);
+            // The preset ranges follow the same rule: a new one stays in the selection, an Add reaches the canvas.
+            SM::RangeParams reds;
+            reds.range = SM::Range::Reds;
+            doc->SelectRect(0, 0, 150, (float)H, Scene2DNode::kSelNew, 0, false);
+            doc->SelectColorRange({}, reds, false, Scene2DNode::kSelNew, false, p);
+            const bool scoped = doc->SelectionAt(125, 150) > 0.95f && doc->SelectionAt(175, 150) < 0.05f;
+            doc->SelectRect(0, 0, 50, (float)H, Scene2DNode::kSelNew, 0, false);
+            doc->SelectColorRange({}, reds, false, Scene2DNode::kSelAdd, false, p);
+            expect("ai: a preset range is scoped to the selection, an added one reaches the canvas",
+                   scoped && doc->SelectionAt(175, 150) > 0.95f && doc->SelectionAt(25, 50) > 0.95f && doc->SelectionAt(75, 50) < 0.05f);
+            SM::RangeParams greens;
+            greens.range = SM::Range::Greens;
+            doc->Deselect();
+            doc->SelectColorRange({}, greens, false, Scene2DNode::kSelNew, false, p);
+            expect("ai: the Greens range takes green, not red", doc->SelectionAt(50, 50) > 0.95f && doc->SelectionAt(150, 150) < 0.05f);
+            // Sample All Layers reads the visible picture, not the empty layer on top.
+            const int top = doc->AddPaintLayer();
+            doc->Commit();
+            doc->Deselect();
+            doc->SelectColorRange({ k }, one, false, Scene2DNode::kSelNew, false, top);
+            const float own = doc->SelectionAt(150, 150);
+            doc->Deselect();
+            static int rangeFrame = 7100000;   // Sample All Layers reads the drawn picture: draw it first
+            doc->CookIfNeeded(++rangeFrame);
+            doc->SelectColorRange({ k }, one, false, Scene2DNode::kSelNew, true, top);
+            const float vis = doc->SelectionAt(150, 150);
+            expect("ai: color range samples the visible layers, not the active one", own < 0.05f && vis > 0.95f &&
+                                                                                     doc->SelectionAt(50, 50) < 0.05f);
+            if (!(own < 0.05f && vis > 0.95f))
+               fprintf(stderr, "PROBE range all layers: own %.2f vis %.2f\n", own, vis);
+            doc->RemoveLayer(top);
+            doc->Commit();
+         }
+         {
+            // Object selection by a click, without the select pack (PhotoCraft object_selection_point rows).
+            doc->Deselect();
+            const bool patch = doc->SelectObjectPoint(150, 150, Scene2DNode::kSelNew, false, p);
+            expect("ai: an object click on an opaque picture takes the colour patch", patch && doc->SelectionAt(150, 150) > 0.95f &&
+                                                                                    doc->SelectionAt(50, 50) < 0.05f);
+            const int top = doc->AddPaintLayer();
+            doc->Commit();
+            doc->Deselect();
+            const bool none = doc->SelectObjectPoint(40, 40, Scene2DNode::kSelNew, false, top);
+            expect("ai: an object click on an empty layer finds nothing and says so", !none && !doc->HasSelection());
+            const float blue[3] = { 0, 0, 1 };
+            doc->SelectRect(20, 20, 60, 60, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(top, red, 1.0f);
+            doc->SelectRect(120, 20, 160, 60, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(top, blue, 1.0f);
+            doc->Commit();
+            doc->Deselect();
+            const bool hit = doc->SelectObjectPoint(40, 40, Scene2DNode::kSelNew, false, top);
+            expect("ai: an object click selects the shape under it, not its neighbour", hit && doc->SelectionAt(30, 30) > 0.95f &&
+                                                                                     doc->SelectionAt(140, 40) < 0.05f && doc->SelectionAt(80, 40) < 0.05f);
+            doc->SelectObjectPoint(140, 40, Scene2DNode::kSelAdd, false, top);
+            const bool both = doc->SelectionAt(30, 30) > 0.95f && doc->SelectionAt(140, 40) > 0.95f;
+            doc->SelectObjectPoint(40, 40, Scene2DNode::kSelSub, false, top);
+            expect("ai: object clicks honour add and subtract", both && doc->SelectionAt(30, 30) < 0.05f && doc->SelectionAt(140, 40) > 0.95f);
+            const bool clear = doc->SelectObjectPoint(90, 40, Scene2DNode::kSelNew, false, top);
+            expect("ai: an object click on transparency selects nothing", !clear && !doc->HasSelection());
+            {
+               // A grey ramp on the clear layer is one object from either end; Sample All Layers finds it too once
+               // the opaque layer under it is hidden; and a solid grey box stands out from a faint grey wash.
+               const float g0[4] = { 0.1f, 0.1f, 0.1f, 1 }, g1[4] = { 0.9f, 0.9f, 0.9f, 1 };
+               doc->SelectRect(20, 100, 180, 140, Scene2DNode::kSelNew, 0, false);
+               doc->Gradient(top, 20, 120, 180, 120, g0, g1, 0);
+               doc->Commit();
+               doc->Deselect();
+               const bool a = doc->SelectObjectPoint(25, 120, Scene2DNode::kSelNew, false, top) && doc->SelectionAt(175, 120) > 0.95f &&
+                              doc->SelectionAt(100, 150) < 0.05f;
+               doc->Deselect();
+               const bool b = doc->SelectObjectPoint(175, 120, Scene2DNode::kSelNew, false, top) && doc->SelectionAt(25, 120) > 0.95f;
+               expect("ai: a grey ramp on a clear layer is found from both ends", a && b);
+               if (Scene2DNode::Layer* pl = doc->FindLayer(p))
+               {
+                  pl->visible = false;
+                  doc->Commit();
+                  static int rampFrame = 7200000;
+                  doc->CookIfNeeded(++rampFrame);
+                  doc->Deselect();
+                  const bool c = doc->SelectObjectPoint(25, 120, Scene2DNode::kSelNew, true, top) && doc->SelectionAt(175, 120) > 0.95f &&
+                                 doc->SelectionAt(100, 150) < 0.05f;
+                  expect("ai: sampling all layers still finds the ramp", c);
+                  if (Scene2DNode::Layer* pl2 = doc->FindLayer(p))
+                     pl2->visible = true;
+                  doc->Commit();
+               }
+               const int wash = doc->AddPaintLayer();
+               const float grey[3] = { 0.5f, 0.5f, 0.5f };
+               doc->SelectAll();
+               doc->FillPixels(wash, grey, 0.3f);
+               doc->SelectRect(60, 60, 100, 100, Scene2DNode::kSelNew, 0, false);
+               doc->FillPixels(wash, grey, 1.0f);
+               doc->Commit();
+               doc->Deselect();
+               const bool d = doc->SelectObjectPoint(80, 80, Scene2DNode::kSelNew, false, wash) && doc->SelectionAt(70, 70) > 0.95f &&
+                              doc->SelectionAt(30, 30) < 0.05f;
+               expect("ai: a solid grey box is found on a faint grey layer", d);
+               // A soft disc: the click keeps its edge soft (Hard Edge off), the middle whole, the outside out.
+               const int disc = doc->AddPaintLayer();
+               const float discRed[3] = { 0.9f, 0.1f, 0.1f };
+               doc->SelectEllipse(130, 20, 190, 80, Scene2DNode::kSelNew, 6.0f, true);
+               doc->FillPixels(disc, discRed, 1.0f);
+               doc->Commit();
+               doc->Deselect();
+               const bool e = doc->SelectObjectPoint(160, 50, Scene2DNode::kSelNew, false, disc);
+               const float mid = doc->SelectionAt(160, 50), out = doc->SelectionAt(160, 95);
+               float rim = 0;
+               for (int x = 160; x < 200; ++x)
+               {
+                  const float v = doc->SelectionAt(x, 50);
+                  if (v > 0.1f && v < 0.9f)
+                     rim = v;
+               }
+               if (!(e && mid > 0.95f && out < 0.05f && rim > 0))
+                  fprintf(stderr, "PROBE disc e=%d mid=%.2f out=%.2f rim=%.2f\n", e, mid, out, rim);
+               expect("ai: an object click on a soft disc keeps its soft edge", e && mid > 0.95f && out < 0.05f && rim > 0);
+               doc->RemoveLayer(disc);
+               doc->Commit();
+               // Select Subject: a centred disc on a plain ground is the subject, the ground is not; with the
+               // selected layer read, and the composite when no pixel layer is picked.
+               const int subj = doc->AddPaintLayer();
+               const float ground[3] = { 0.85f, 0.85f, 0.8f };
+               doc->SelectAll();
+               doc->FillPixels(subj, ground, 1.0f);
+               doc->SelectEllipse(W * 0.35f, H * 0.3f, W * 0.65f, H * 0.7f, Scene2DNode::kSelNew, 0, true);
+               doc->FillPixels(subj, discRed, 1.0f);
+               doc->Commit();
+               doc->Deselect();
+               auto subject = [&](bool all, int layer) {
+                  doc->Deselect();
+                  if (!doc->SelectSubject(Scene2DNode::kSelNew, all, layer))
+                     return -1;
+                  for (int i = 0; i < 300 && doc->AiSelectWaiting(); i++)
+                  {
+                     doc->AiSelectPoll();
+                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                  }
+                  doc->AiSelectPoll();
+                  return doc->SelectionAt((int)(W * 0.5f), (int)(H * 0.5f)) > 0.9f && doc->SelectionAt(8, 8) < 0.1f ? 1 : 0;
+               };
+               const int own = subject(false, subj);
+               static int subjFrame = 7300000;
+               doc->CookIfNeeded(++subjFrame);
+               const int comp = subject(false, 0);
+               if (own != 1 || comp != 1)
+                  fprintf(stderr, "PROBE select subject: own %d composite %d\n", own, comp);
+               expect("ai: select subject takes the centred object, not the ground", own == 1);
+               expect("ai: select subject reads the selected layer, else the composite", own == 1 && comp == 1);
+               doc->RemoveLayer(subj);
+               doc->Commit();
+               doc->Deselect();
+               doc->RemoveLayer(wash);
+               doc->Commit();
+            }
+            doc->RemoveLayer(top);
+            doc->Commit();
+         }
+         doc->SelectRect(100, 100, 200, 200, Scene2DNode::kSelNew, 4.0f, false);
+         const int copy = doc->RefineOutput(2, p, 1.0f);
+         const Scene2DNode::Layer* cl = copy != 0 ? doc->FindLayer(copy) : nullptr;
+         expect("ai: select and mask output makes a masked copy", cl != nullptr && cl->HasPixelMask() && copy != p);
+         if (copy != 0)
+            doc->RemoveLayer(copy);
+         // ai-tools 1.7 Depth Select on a made-up map: the top half near (0.9), the bottom half far (0.1).
+         doc->Deselect();
+         std::vector<float> dm((size_t)W * H);
+         for (int y = 0; y < H; y++)
+            std::fill(dm.begin() + (size_t)y * W, dm.begin() + (size_t)(y + 1) * W, y < H / 2 ? 0.9f : 0.1f);
+         doc->LiveSelBegin(false, p);
+         doc->SetLiveDepth(dm);
+         expect("ai: depth map reads the right way up", std::fabs(doc->LiveDepthAt(10, 10) - 0.9f) < 1e-4f &&
+                                                        std::fabs(doc->LiveDepthAt(10, (float)H - 10) - 0.1f) < 1e-4f);
+         doc->DepthPreview(0.7f, 1.0f, 0.05f, false, Scene2DNode::kSelNew);
+         doc->LiveSelEnd(true);
+         expect("ai: depth select takes the near half only", doc->SelectionAt(10, 10) > 0.95f && doc->SelectionAt(10, (float)H - 10) < 0.05f);
+         doc->LiveSelBegin(false, p);
+         doc->SetLiveDepth(dm);
+         doc->DepthPreview(0.7f, 1.0f, 0.05f, true, Scene2DNode::kSelNew);
+         doc->LiveSelEnd(false);
+         expect("ai: cancelled depth select keeps the old selection", doc->SelectionAt(10, 10) > 0.95f);
+         doc->Deselect();
+         doc->RemoveLayer(p);
+         doc->Commit();
+      }
+      // ai-tools 1.6 Quick Select with edges: a red square (100..200) over green; a dab of radius 12 near its left
+      // edge (it reaches 2.5 x the radius: 90..150 across).
+      {
+         const int p = doc->AddPaintLayer();
+         doc->SelectRect(0, 0, W, H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, green, 1.0f);
+         doc->SelectRect(100, 100, 200, 200, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, red, 1.0f);
+         doc->Deselect();
+         doc->Commit();
+         picture(doc);
+         auto dab = [&](bool all, int on) {
+            doc->Deselect();
+            if (doc->QuickSelectBegin(all, on))
+            {
+               doc->QuickSelectDab(120, 150, 12, false);
+               doc->QuickSelectEnd();
+            }
+         };
+         auto grew = [&]() { return doc->SelectionAt(102, 150) > 0.9f && doc->SelectionAt(120, 176) > 0.9f && doc->SelectionAt(95, 150) < 0.1f; };
+         dab(false, p);
+         expect("ai: quick select grows to the square's edge and stops there", grew());
+         doc->QuickSelectBegin(false, p);
+         doc->QuickSelectDab(120, 150, 12, true);
+         doc->QuickSelectEnd();
+         expect("ai: quick select's subtract takes the region back out", doc->SelectionAt(120, 150) < 0.1f && doc->SelectionAt(102, 150) < 0.1f);
+         const int g = doc->AddLayer(Kind::Group, 0, p).id;
+         doc->Commit();
+         dab(true, g);
+         expect("parity: a group with sample all layers reads the composite", grew());
+         dab(false, g);
+         expect("parity: a group without sample all layers selects only the brush disc",
+                doc->SelectionAt(120, 150) > 0.9f && doc->SelectionAt(102, 150) < 0.1f);
+         Layer& adj = doc->AddLayer(Kind::Adjust, 0, p);
+         adj.adjType = Scene2DNode::kAdjBrightness;
+         adj.adjAmt = adj.adjTo = 0.0f;
+         const int aid = adj.id;
+         doc->Commit();
+         picture(doc);
+         dab(false, aid);
+         expect("parity: an adjustment layer reads the composite", grew());
+         const int v = doc->AddVectorLayer();
+         doc->Commit();
+         picture(doc);
+         dab(false, v);
+         expect("parity: an artboard or a frame still reads the composite", grew());
+         doc->Deselect();
+         for (int id : { v, aid, g, p })
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+      }
+      // ledger-gaps Block A: Grow / Similar. Columns 0..100 red, 100..200 purple (between red and blue), 200..300 blue,
+      // 300..400 grey, 400..500 red again (not touching the first red).
+      {
+         const int p = doc->AddPaintLayer();
+         const float red[3] = { 1, 0, 0 }, purple[3] = { 0.5f, 0, 0.5f }, blue[3] = { 0, 0, 1 }, grey[3] = { 0.5f, 0.5f, 0.5f };
+         const float* cols[5] = { red, purple, blue, grey, red };
+         for (int k = 0; k < 5; k++)
+         {
+            doc->SelectRect((float)k * 100, 0, (float)(k + 1) * 100, (float)H, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(p, cols[k], 1.0f);
+         }
+         doc->Deselect();
+         doc->Commit();
+         picture(doc);
+         expect("parity: grow needs a selection", !doc->GrowSelection(false, 32, false, p));
+         doc->SelectRect(20, 20, 40, 40, Scene2DNode::kSelNew, 0, false);
+         doc->SelectRect(220, 20, 240, 40, Scene2DNode::kSelAdd, 0, false);
+         doc->GrowSelection(false, 32, false, p);
+         expect("parity: grow takes the touching pixels of each selected colour",
+                doc->SelectionAt(50, 500) > 0.95f && doc->SelectionAt(250, 500) > 0.95f && doc->SelectionAt(450, 500) < 0.05f);
+         expect("parity: grow and similar multi color does not select the intermediate hull",
+                doc->SelectionAt(150, 500) < 0.05f && doc->SelectionAt(350, 500) < 0.05f);
+         doc->SelectRect(20, 20, 40, 40, Scene2DNode::kSelNew, 0, false);
+         doc->GrowSelection(true, 32, false, p);
+         expect("parity: similar takes the matching colour everywhere", doc->SelectionAt(50, 500) > 0.95f && doc->SelectionAt(450, 500) > 0.95f &&
+                                                                       doc->SelectionAt(150, 500) < 0.05f && doc->SelectionAt(250, 500) < 0.05f);
+         doc->SelectRect(20, 20, 40, 40, Scene2DNode::kSelNew, 0, false);
+         doc->GrowSelection(true, 255, false, p);
+         expect("parity: similar at full tolerance takes every colour", doc->SelectionAt(150, 500) > 0.95f && doc->SelectionAt(350, 500) > 0.95f);
+         // Focus Area: sharp 3 px checks on the left half, a slow wave on the right.
+         {
+            const int fw = 300, fh = 100;
+            std::vector<uint8_t> f((size_t)fw * fh * 4);
+            for (int y = 0; y < fh; y++)
+               for (int x = 0; x < fw; x++)
+               {
+                  uint8_t* c = &f[((size_t)y * fw + x) * 4];
+                  const int v = x < fw / 2 ? (((x / 3 + y / 3) & 1) != 0 ? 220 : 40) : (int)std::lround(128 + 60 * std::sin(x * 0.02));
+                  c[0] = c[1] = c[2] = (uint8_t)v;
+                  c[3] = 255;
+               }
+            std::vector<float> map;
+            std::vector<uint8_t> sel;
+            SelectMaths::FocusMap(f.data(), fw, fh, 0.1f, map);
+            SelectMaths::FocusSelect(map, fw, fh, 0.5f, sel);
+            int sharp = 0, soft = 0;
+            for (int y = 0; y < fh; y++)
+               for (int x = 0; x < fw; x++)
+               {
+                  sharp += x < fw / 2 - 10 && sel[(size_t)y * fw + x] >= 128;
+                  soft += x > fw / 2 + 10 && sel[(size_t)y * fw + x] >= 128;
+               }
+            expect("parity: focus area command selects the sharp half, not the soft one", sharp > (fw / 2 - 10) * fh * 9 / 10 && soft == 0);
+            SelectMaths::FocusSelect(map, fw, fh, 1.0f, sel);
+            expect("parity: focus area's full range takes everything", std::all_of(sel.begin(), sel.end(), [](uint8_t v) { return v == 255; }));
+         }
+         doc->SelectRect(20, 20, 40, 40, Scene2DNode::kSelNew, 0, false);
+         doc->LiveSelBegin(false, p);
+         doc->FocusPreview(0.5f, 0.1f, false, Scene2DNode::kSelNew);
+         doc->LiveSelEnd(false);
+         expect("parity: a cancelled focus area keeps the old selection", doc->SelectionAt(30, 30) > 0.95f && doc->SelectionAt(60, 60) < 0.05f);
+         doc->Deselect();
+         doc->RemoveLayer(p);
+         doc->Commit();
+      }
+      // ledger-gaps Block A: mask view, Apply Mask (soft and disabled), Invert on the targeted mask, Reveal Selection.
+      {
+         const float red[3] = { 1, 0, 0 };
+         auto redLayer = [&]() {
+            const int id = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(id, red, 1.0f);
+            return id;
+         };
+         auto maskAt = [&](int id, int x, int y) {
+            std::vector<uint8_t> m;
+            return doc->MaskInDoc(id, m) ? (int)m[(size_t)((int)H - 1 - y) * (size_t)W + x] : -1;
+         };
+         const int p = redLayer();
+         doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 20.0f, false);   // a feathered edge down the middle
+         doc->MaskFromSelection(p);
+         doc->Deselect();
+         doc->Commit();
+         SelectOnly(p);
+         const std::vector<uint8_t> before = picture(doc);
+         ToggleMaskView(doc);
+         expect("parity: backslash command toggles the overlay", sMaskView == p && doc->MaskViewTexture(p) != 0);
+         expect("parity: a mask view never alters pixels", picture(doc) == before);
+         ToggleMaskView(doc);
+         expect("parity: backslash again turns the overlay off", sMaskView == 0);
+         {
+            // The view ends with its layer or mask: another layer made active, or the mask gone.
+            ToggleMaskView(doc);
+            const int other = doc->AddPaintLayer();
+            SelectOnly(other);
+            const bool endsWithLayer = MaskViewLayer(doc) == 0;
+            doc->RemoveLayer(other);
+            SelectOnly(p);
+            const int q = redLayer();
+            doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+            doc->MaskFromSelection(q);
+            doc->Deselect();
+            doc->Commit();
+            SelectOnly(q);
+            ToggleMaskView(doc);
+            const bool shown = sMaskView == q;
+            doc->RemovePixelMask(q);
+            const bool endsWithMask = MaskViewLayer(doc) == 0;
+            expect("parity: the mask view ends with its layer or mask", endsWithLayer && shown && endsWithMask);
+            doc->RemoveLayer(q);
+            doc->Commit();
+            SelectOnly(p);
+         }
+         const int soft = maskAt(p, (int)W / 2, 100);
+         // Apply: the alpha takes the mask as it shows, soft edge and all.
+         const size_t u0 = gUndoStack.size();
+         sPending.what = Pending::ApplyMask;
+         RunPending(doc);
+         std::vector<uint8_t> px;
+         int pw = 0, ph = 0;
+         doc->ReadPaint(p, px, pw, ph);
+         auto alphaAt = [&](int x, int y) { return (int)px[((size_t)(ph - 1 - y) * pw + x) * 4 + 3]; };
+         const Layer* pl = doc->FindLayer(p);
+         expect("parity: applying a feathered mask preserves its soft composite",
+                pl != nullptr && !pl->HasPixelMask() && soft > 20 && soft < 235 && std::abs(alphaAt((int)W / 2, 100) - soft) <= 1 &&
+                alphaAt(10, 100) == 255 && alphaAt((int)W - 10, 100) == 0 && gUndoStack.size() == u0 + 1 &&
+                gUndoStack.back().label == "Apply layer mask");
+         // A disabled mask hides nothing, so applying it keeps every pixel.
+         const int q = redLayer();
+         doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+         doc->MaskFromSelection(q);
+         doc->Deselect();
+         doc->FindLayer(q)->pmaskOn = false;
+         doc->Commit();
+         doc->ApplyPixelMask(q);
+         doc->ReadPaint(q, px, pw, ph);
+         expect("parity: applying a disabled feathered mask does not hide pixels",
+                !doc->FindLayer(q)->HasPixelMask() && alphaAt((int)W - 10, 100) == 255 && alphaAt(10, 100) == 255);
+         // Reveal Selection makes the mask and drops the selection, so Invert on the mask flips all of it.
+         const int r = redLayer();
+         doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+         SelectOnly(r);
+         sPending.what = Pending::MaskFromSel;
+         RunPending(doc);
+         expect("parity: reveal selection drops the selection so invert flips the whole mask (reveal)",
+                !doc->HasSelection() && sEditMask && maskAt(r, 10, 100) == 255 && maskAt(r, (int)W - 10, 100) == 0);
+         sPending.what = Pending::InvertMask;
+         RunPending(doc);
+         expect("parity: invert with the mask targeted inverts the mask", maskAt(r, 10, 100) == 0 && maskAt(r, (int)W - 10, 100) == 255 &&
+                                                                          gUndoStack.back().label == "Invert mask");
+         SelectOnly(r);
+         ToggleMaskView(doc);
+         SelectOnly(q);
+         expect("parity: the view ends with its layer or mask (layer)", MaskViewLayer(doc) == 0);
+         SelectOnly(r);
+         ToggleMaskView(doc);
+         doc->RemovePixelMask(r);
+         expect("parity: the view ends with its layer or mask (mask)", MaskViewLayer(doc) == 0);
+         sEditMask = sEditFxMask = false;
+         for (int id : { r, q, p })
+            doc->RemoveLayer(id);
+         doc->Deselect();
+         doc->Commit();
+      }
+      // Block A commands: mask From Transparency, Hide Selection, Mask All Objects, Select and Mask's Refine Edge
+      // Brush (with object / subject edits and on a layer mask), Quick Selection's Enhance Edge.
+      {
+         const int Wi = (int)W, Hi = (int)H;
+         const float red[3] = { 1, 0, 0 };
+         auto maskAt = [&](int id, int x, int y) {
+            std::vector<uint8_t> m;
+            return doc->MaskInDoc(id, m) ? (int)m[(size_t)(Hi - 1 - y) * (size_t)Wi + x] : -1;
+         };
+         auto redLayer = [&]() {
+            const int id = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(id, red, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            return id;
+         };
+         {
+            // From Transparency: a layer wider than the canvas, opaque only in the 30 px left of it and in the left
+            // half; its alpha becomes the mask and its pixels opaque. Moved 40 px right, the strip that lay past
+            // the edge shows, so the mask kept it.
+            const int lw = Wi + 80;
+            std::vector<uint8_t> rgba((size_t)lw * Hi * 4, 0);
+            for (int y = 0; y < Hi; y++)
+               for (int x = 0; x < lw; x++)
+                  if (x < 30 || (x >= 40 && x < 40 + Wi / 2))
+                  {
+                     uint8_t* c = &rgba[((size_t)y * lw + x) * 4];
+                     c[0] = 255;
+                     c[3] = 255;
+                  }
+            const int t = doc->AddFileLayer(0, "Alpha", -40, 0, lw, Hi, rgba);
+            doc->Commit();
+            SelectOnly(t);
+            const size_t u0 = gUndoStack.size();
+            sPending.what = Pending::MaskFromAlpha;
+            RunPending(doc);
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            doc->ReadPaint(t, px, pw, ph);
+            bool opaque = px.size() == (size_t)lw * Hi * 4;
+            for (size_t i = 3; opaque && i < px.size(); i += 4)
+               opaque = px[i] == 255;
+            const bool masked = maskAt(t, 10, 100) == 255 && maskAt(t, Wi - 10, 100) == 0;
+            if (Layer* tl = doc->FindLayer(t))
+               tl->x += 40;
+            doc->Commit();
+            const bool kept = maskAt(t, 10, 100) == 255 && maskAt(t, 35, 100) == 0;
+            if (!(opaque && masked && kept))
+               fprintf(stderr, "PROBE from transparency: opaque %d masked %d kept %d (%d %d)\n", opaque, masked, kept, maskAt(t, 10, 100), maskAt(t, 35, 100));
+            expect("parity: mask from transparency moves the alpha into the mask, past the canvas too",
+                   opaque && masked && kept && gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Mask from transparency");
+            doc->RemoveLayer(t);
+            doc->Commit();
+         }
+         {
+            // A layer 20 px past the right edge: Hide Selection with a feathered selection hides only the selection,
+            // and applying that feathered mask keeps the off-canvas pixels it reveals (PhotoCraft
+            // applying_a_feathered_mask_keeps_off_canvas_pixels_it_reveals).
+            std::vector<uint8_t> rgba((size_t)Wi * Hi * 4, 0);
+            for (size_t i = 0; i < (size_t)Wi * Hi; i++)
+            {
+               rgba[i * 4] = 255;
+               rgba[i * 4 + 3] = 255;
+            }
+            const int t = doc->AddFileLayer(0, "Past the edge", 20, 0, Wi, Hi, rgba);
+            doc->Commit();
+            doc->SelectRect(30, 30, 60, 60, Scene2DNode::kSelNew, 2.0f, false);
+            const bool hid = doc->MaskHideSelection(t);
+            doc->Deselect();
+            const int offMask = maskAt(t, 10, 100), holeMask = maskAt(t, 45, 45);
+            const bool applied = doc->ApplyPixelMask(t);
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            doc->ReadPaint(t, px, pw, ph);
+            auto a = [&](int lx, int ly) { return pw > lx && ph > ly ? (int)px[((size_t)(ph - 1 - ly) * pw + lx) * 4 + 3] : -1; };
+            fprintf(stderr, "PROBE feathered mask off canvas: hid %d applied %d mask %d hole %d alpha past edge %d hole %d\n", (int)hid,
+                    (int)applied, offMask, holeMask, a(Wi - 5, 100), a(25, 45));
+            expect("parity: applying a feathered mask keeps off-canvas pixels it reveals",
+                   hid && applied && holeMask < 5 && a(Wi - 5, 100) == 255 && a(25, 45) < 5);
+            doc->RemoveLayer(t);
+            doc->Commit();
+         }
+         {
+            // Hide Selection: every selected layer gets a mask hiding the selection, one undo step, no selection left.
+            const int a = redLayer(), b = redLayer();
+            doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+            sSel = { a, b };
+            const size_t u0 = gUndoStack.size();
+            sPending.what = Pending::HideSel;
+            RunPending(doc);
+            const bool both = maskAt(a, 10, 100) == 0 && maskAt(a, Wi - 10, 100) == 255 && maskAt(b, 10, 100) == 0 && maskAt(b, Wi - 10, 100) == 255;
+            expect("parity: hide selection masks every selected layer in one step",
+                   both && !doc->HasSelection() && gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Hide selection");
+            doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+            expect("parity: hide selection needs a layer without a mask", !doc->MaskHideSelection(a));
+            doc->Deselect();
+            for (int id : { a, b })
+               doc->RemoveLayer(id);
+            doc->Commit();
+            sEditMask = sEditFxMask = false;
+         }
+         {
+            // Mask All Objects: the centred disc lands in the mask; the selection there before stays.
+            const int subj = doc->AddPaintLayer();
+            const float ground[3] = { 0.85f, 0.85f, 0.8f };
+            doc->SelectAll();
+            doc->FillPixels(subj, ground, 1.0f);
+            doc->SelectEllipse(W * 0.35f, H * 0.3f, W * 0.65f, H * 0.7f, Scene2DNode::kSelNew, 0, true);
+            doc->FillPixels(subj, red, 1.0f);
+            doc->Commit();
+            doc->SelectRect(0, 0, 20, 20, Scene2DNode::kSelNew, 0, false);
+            SelectOnly(subj);
+            sPending.what = Pending::MaskObjects;
+            RunPending(doc);
+            for (int i = 0; i < 300 && doc->AiSelectWaiting(); i++)
+            {
+               doc->AiSelectPoll();
+               std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            doc->AiSelectPoll();
+            const int mid = maskAt(subj, Wi / 2, Hi / 2), corner = maskAt(subj, Wi - 8, Hi - 8);
+            const bool selKept = doc->SelectionAt(10, 10) > 0.95f && doc->SelectionAt(Wi / 2, Hi / 2) < 0.05f;
+            if (!(mid > 230 && corner >= 0 && corner < 25 && selKept))
+               fprintf(stderr, "PROBE mask all objects: mid %d corner %d sel %d\n", mid, corner, selKept);
+            expect("parity: mask all objects masks the subject and keeps the selection", mid > 230 && corner >= 0 && corner < 25 && selKept);
+            doc->Deselect();
+            doc->RemoveLayer(subj);
+            doc->Commit();
+         }
+         {
+            // Refine Edge Brush: black left of x = W/2, white right; the selection stops 8 px into the white. A
+            // stroke over the edge at y 100 pulls it back to the picture's edge there; far from the stroke it stays.
+            const int e = doc->AddPaintLayer();
+            const float black[3] = { 0, 0, 0 }, white[3] = { 1, 1, 1 };
+            doc->SelectAll();
+            doc->FillPixels(e, white, 1.0f);
+            doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(e, black, 1.0f);
+            doc->Commit();
+            SelectOnly(e);
+            const bool keepAll = sAllLayers;
+            sAllLayers = false;
+            sRefine = SelectMaths::RefineParams();
+            sRefineOut = 0;
+            sRefineDecon = false;
+            const float edge = W / 2 + 8;
+            doc->SelectRect(0, 0, edge, H, Scene2DNode::kSelNew, 0, false);
+            LiveOpen(doc, 1);
+            const bool open = sLiveDlg == 1;
+            sRefineBrush = true;
+            sRefineBrushSize = 40;
+            ImVec2 stroke;
+            stroke.x = W / 2 + 4;
+            stroke.y = 100;
+            RangeClick(doc, stroke, false, false);
+            sOp = Op();
+            LivePreview(doc);
+            const float near = doc->SelectionAt(Wi / 2 + 5, 100), far = doc->SelectionAt(Wi / 2 + 5, 20), inside = doc->SelectionAt(Wi / 2 - 6, 100);
+            if (!(open && near < 0.5f && far > 0.95f && inside > 0.5f))
+               fprintf(stderr, "PROBE refine brush: open %d near %.2f far %.2f inside %.2f\n", open, near, far, inside);
+            expect("parity: the refine edge brush redraws the edge where it strokes, nowhere else", open && near < 0.5f && far > 0.95f && inside > 0.5f);
+            // Its edit reaches the output: Layer Mask.
+            sRefineOut = 1;
+            LiveClose(doc, true);
+            const int mNear = maskAt(e, Wi / 2 + 5, 100), mFar = maskAt(e, Wi / 2 + 5, 20);
+            expect("parity: the refine edge brush's edit reaches the layer mask output", mNear >= 0 && mNear < 128 && mFar > 240);
+            sRefineOut = 0;
+            sRefineBrush = false;
+            doc->RemovePixelMask(e);
+            doc->Deselect();
+            // An object click and Select Subject inside Select and Mask add to the selection it refines.
+            const int o = doc->AddPaintLayer();
+            doc->SelectEllipse(W * 0.6f, H * 0.3f, W * 0.8f, H * 0.5f, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(o, red, 1.0f);
+            doc->Commit();
+            SelectOnly(o);
+            doc->SelectRect(0, 0, 20, 20, Scene2DNode::kSelNew, 0, false);
+            LiveOpen(doc, 1);
+            doc->SelectObjectPoint(W * 0.7f, H * 0.4f, Scene2DNode::kSelNew, false, o);
+            const bool changed = doc->LiveBaseChanged();
+            LivePreview(doc);
+            const bool both = doc->SelectionAt(10, 10) > 0.95f && doc->SelectionAt((int)(W * 0.7f), (int)(H * 0.4f)) > 0.95f;
+            LiveClose(doc, true);
+            const bool keptBoth = doc->SelectionAt(10, 10) > 0.95f && doc->SelectionAt((int)(W * 0.7f), (int)(H * 0.4f)) > 0.95f;
+            if (!(changed && both && keptBoth))
+               fprintf(stderr, "PROBE refine object: changed %d both %d kept %d\n", changed, both, keptBoth);
+            expect("parity: an object click inside select and mask adds to what it refines", changed && both && keptBoth);
+            doc->RemoveLayer(o);
+            doc->Commit();
+            // On a targeted layer mask with no selection, Select and Mask refines the mask and writes it back.
+            doc->SelectRect(0, 0, W / 2, H, Scene2DNode::kSelNew, 0, false);
+            doc->MaskFromSelection(e);
+            doc->Deselect();
+            doc->Commit();
+            SelectOnly(e);
+            sEditMask = true;
+            LiveOpen(doc, 1);
+            const bool onMask = sRefineMask == e && doc->SelectionAt(10, 100) > 0.95f;
+            sRefine.feather = 8;
+            LivePreview(doc);
+            LiveClose(doc, true);
+            const int softEdge = maskAt(e, Wi / 2 - 2, 100);
+            const Layer* el = doc->FindLayer(e);
+            if (!(onMask && softEdge > 20 && softEdge < 250 && !doc->HasSelection() && el != nullptr && el->pmaskOn))
+               fprintf(stderr, "PROBE refine mask: on %d soft %d sel %d\n", onMask, softEdge, doc->HasSelection());
+            expect("parity: select and mask refines a layer mask with no selection",
+                   onMask && softEdge > 20 && softEdge < 250 && maskAt(e, 10, 100) > 240 && !doc->HasSelection() && el != nullptr && el->pmaskOn);
+            sRefine = SelectMaths::RefineParams();
+            sEditMask = false;
+            sAllLayers = keepAll;
+            // Quick Selection's Enhance Edge: subtracting from Select All, the hole's edge is refined (it differs
+            // from the plain stroke's near the hole) and nothing far from it changes.
+            auto hole = [&](bool enhance) {
+               doc->SelectAll();
+               doc->QuickSelectBegin(false, e);
+               doc->QuickSelectDab(W / 2, 100, 12, true);
+               doc->QuickSelectEnd(enhance ? 2.0f : 0.0f, 15.0f);
+               std::vector<float> v;
+               for (int y = 70; y < 130; y++)
+                  for (int x = Wi / 2 - 30; x < Wi / 2 + 30; x++)
+                     v.push_back(doc->SelectionAt(x, y));
+               return v;
+            };
+            const std::vector<float> plain = hole(false), enh = hole(true);
+            const bool holed = doc->SelectionAt(Wi / 2, 100) < 0.1f && doc->SelectionAt(10, 10) > 0.95f && doc->SelectionAt(Wi - 10, Hi - 10) > 0.95f;
+            expect("parity: quick selection subtracts from select all, and enhance edge refines the hole's edge",
+                   holed && plain != enh && plain.size() == enh.size());
+            doc->Deselect();
+            doc->RemoveLayer(e);
+            doc->Commit();
+         }
+      }
+      // Block B: Levels' and Curves' eyedroppers. A colour-cast layer under the adjustment; the pick reads the adjusted
+      // picture (the layer below the adjustment, through it), the point is set from the colour before it, and the
+      // picture then shows white, black or a neutral grey of the same luma. Survives the document text round trip.
+      {
+         auto expectS = [&](const std::string& what, bool pass) { expect(what.c_str(), pass); };
+         auto castDoc = [&](const float c[3], int type) {
+            const int base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, c, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, type);
+            return std::make_pair(base, sSel.empty() ? 0 : sSel.back());
+         };
+         int pickFrame = 1 << 20;
+         auto pickAt = [&](float out[3]) {
+            doc->CookIfNeeded(++pickFrame);
+            return doc->Pick(W * 0.5f, H * 0.5f, out, 3, 0);
+         };
+         // The pick reads the picture as the eyedropper does: before this point is set (Photoshop samples the
+         // picture the adjustment is editing, not its own preview of the point).
+         auto setPointFrom = [&](int adj, int point, float c[3]) {
+            Layer* a = doc->FindLayer(adj);
+            if (a == nullptr)
+               return false;
+            Scene2DNode::PointFromPick(a->adjType, a->adjAmt, a->levels, a->levelsCh, a->adjP, a->curve, a->curveCh, c, point);
+            doc->Commit();
+            return true;
+         };
+         auto setPoint = [&](int adj, int point) {
+            float c[3];
+            return pickAt(c) && setPointFrom(adj, point, c);
+         };
+         auto luma = [](const float c[3]) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+         auto neutral = [](const float c[3], float tol) {
+            return std::fabs(c[0] - c[1]) <= tol && std::fabs(c[1] - c[2]) <= tol && std::fabs(c[0] - c[2]) <= tol;
+         };
+         auto drop = [&](std::pair<int, int> ids) {
+            doc->RemoveLayer(ids.second);
+            doc->RemoveLayer(ids.first);
+            doc->Commit();
+         };
+         const float warm[3] = { 0.62f, 0.47f, 0.31f };
+         for (int type : { Scene2DNode::kAdjLevels, Scene2DNode::kAdjCurves })
+         {
+            const char* nm = type == Scene2DNode::kAdjLevels ? "levels" : "curves";
+            float before[3], after[3];
+            auto ids = castDoc(warm, type);
+            const bool w = pickAt(before) && setPointFrom(ids.second, 3, before) && pickAt(after);
+            if (const Layer* a = doc->FindLayer(ids.second))
+            {
+               fprintf(stderr, "PROBE %s white: before %.3f %.3f %.3f after %.3f %.3f %.3f amt %.3f lin %d\n", nm, before[0], before[1], before[2],
+                       after[0], after[1], after[2], a->adjAmt, (int)doc->Doc().linear);
+               for (int ch = 0; ch < 3; ch++)
+               {
+                  fprintf(stderr, "PROBE   ch%d levels %.3f %.3f %.3f %.3f g %.3f curve", ch, a->levelsCh[ch][0], a->levelsCh[ch][1], a->levelsCh[ch][2],
+                          a->levelsCh[ch][3], a->adjP.size() > 3 ? a->adjP[(size_t)ch] : -1.0f);
+                  for (float v : a->curveCh[ch])
+                     fprintf(stderr, " %.3f", v);
+                  fprintf(stderr, "\n");
+               }
+            }
+            expectS(std::string("parity: ") + nm + " white eyedropper makes the sample white",
+                   w && after[0] > 0.97f && after[1] > 0.97f && after[2] > 0.97f);
+            drop(ids);
+            ids = castDoc(warm, type);
+            const bool b = setPoint(ids.second, 1) && pickAt(after);
+            expectS(std::string("parity: ") + nm + " black eyedropper makes the sample black",
+                   b && after[0] < 0.03f && after[1] < 0.03f && after[2] < 0.03f);
+            // Black then white on the same adjustment: the input references move, black stays below white.
+            float lightSpot[3] = { 0.95f, 0.9f, 0.85f };
+            const bool both = setPointFrom(ids.second, 3, lightSpot);
+            const Layer* bl = doc->FindLayer(ids.second);
+            bool ordered = bl != nullptr;
+            if (ordered && type == Scene2DNode::kAdjLevels)
+               for (int ch = 0; ch < 3; ch++)
+                  ordered = ordered && bl->levelsCh[ch][0] < bl->levelsCh[ch][1];
+            if (ordered && type == Scene2DNode::kAdjCurves)
+               for (int ch = 0; ch < 3; ch++)
+                  for (size_t i = 2; i + 1 < bl->curveCh[ch].size(); i += 2)
+                     ordered = ordered && bl->curveCh[ch][i] > bl->curveCh[ch][i - 2] && bl->curveCh[ch][i + 1] >= bl->curveCh[ch][i - 1];
+            expectS(std::string("parity: ") + nm + " black and white eyedroppers move the input references in order", both && ordered);
+            drop(ids);
+            // The grey point, from a dark and from a light cast: neutral, luma kept.
+            const float dark[3] = { 0.26f, 0.18f, 0.11f }, light[3] = { 0.86f, 0.77f, 0.66f };
+            for (const float* c : { dark, light })
+            {
+               ids = castDoc(c, type);
+               const bool g = pickAt(before) && setPoint(ids.second, 2) && pickAt(after);
+               if (!(g && neutral(after, 0.025f) && std::fabs(luma(after) - luma(before)) < 0.03f))
+               {
+                  fprintf(stderr, "PROBE %s grey: before %.3f %.3f %.3f after %.3f %.3f %.3f\n", nm, before[0], before[1], before[2], after[0], after[1], after[2]);
+                  if (const Layer* a = doc->FindLayer(ids.second))
+                     for (int ch = 0; ch < 3; ch++)
+                     {
+                        fprintf(stderr, "PROBE   ch%d curve", ch);
+                        for (float v : a->curveCh[ch])
+                           fprintf(stderr, " %.3f", v);
+                        fprintf(stderr, "  master");
+                        for (float v : a->curve)
+                           fprintf(stderr, " %.3f", v);
+                        fprintf(stderr, "\n");
+                     }
+               }
+               expectS(std::string("parity: ") + nm + (c == dark ? " neutral grey keeps the luma of a dark cast" : " neutral grey keeps the luma of a light cast"),
+                      g && neutral(after, 0.025f) && std::fabs(luma(after) - luma(before)) < 0.03f);
+               drop(ids);
+            }
+            // Near black and near white grey samples: the points stay in range and in order, the text round-trips.
+            const float nb[3] = { 0.02f, 0.015f, 0.01f }, nw[3] = { 0.985f, 0.975f, 0.96f };
+            bool sane = true, trip = true;
+            for (const float* c : { nb, nw })
+            {
+               ids = castDoc(c, type);
+               sane = sane && setPoint(ids.second, 2) && pickAt(after);
+               for (float v : after)
+                  sane = sane && std::isfinite(v) && v >= 0.0f && v <= 1.0f;
+               if (const Layer* a = doc->FindLayer(ids.second))
+               {
+                  for (int ch = 0; ch < 3; ch++)
+                  {
+                     if (type == Scene2DNode::kAdjLevels)   // Levels keeps a gamma per channel in adjP; Curves only a flag
+                        sane = sane && a->adjP.size() >= 3 && std::isfinite(a->adjP[(size_t)ch]);
+                     for (size_t i = 2; i < a->curveCh[ch].size(); i += 2)
+                        sane = sane && a->curveCh[ch][i] > a->curveCh[ch][i - 2];
+                  }
+                  const std::string t0 = doc->DocText();
+                  doc->Commit();
+                  trip = trip && doc->DocText() == t0;
+               }
+               drop(ids);
+            }
+            if (!sane)
+               fprintf(stderr, "PROBE %s near: after %.3f %.3f %.3f\n", nm, after[0], after[1], after[2]);
+            expectS(std::string("parity: ") + nm + " grey eyedropper handles near black and near white samples", sane);
+            expectS(std::string("parity: ") + nm + " eyedropper points round-trip through the document text", trip);
+         }
+      }
+      // Block B: the eyedroppers' refusals and fallbacks (PhotoCraft adjust_params tests). A black / white pick past
+      // the room the curve keeps makes a plateau with every point kept; a grey pick between two tight points makes a
+      // plateau between them; bad samples and points are refused; Curves picks drive a destructive Apply; a layer pick
+      // reads the picture below the layer, so a second click keeps the curve.
+      {
+         using SN = Scene2DNode;
+         float lv[4] = { 0, 1, 0, 1 }, lvCh[3][4] = { { 0, 1, 0, 1 }, { 0, 1, 0, 1 }, { 0, 1, 0, 1 } };
+         const float k = 1.0f / 255.0f;
+         auto five = [&]() { return std::vector<float>{ 0, 0, 64 * k, 50 * k, 128 * k, 100 * k, 192 * k, 200 * k, 1, 1 }; };
+         bool endOk = true;
+         for (int pass = 0; pass < 2; pass++)
+         {
+            const bool black = pass == 0;
+            const float v = black ? 0.995f : 0.005f, smp[3] = { v, v, v };
+            std::vector<float> adjP = SN::AdjParamDefault(SN::kAdjCurves), master = five();
+            std::vector<float> ch[3] = { five(), five(), five() };
+            endOk = endOk && SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, smp, black ? 1 : 3);
+            const std::vector<float> ref = five();
+            for (const std::vector<float>& c : ch)
+            {
+               bool kept = c.size() == ref.size();
+               for (size_t i = 0; kept && i < c.size(); i += 2)
+                  kept = std::fabs(c[i] - ref[i]) < 1e-5f;
+               const bool plateau = kept && (black ? c[7] == 0.0f && c[9] == 0.0f : c[1] == 1.0f && c[3] == 1.0f);
+               if (!plateau)
+               {
+                  fprintf(stderr, "PROBE end fallback %s:", black ? "black" : "white");
+                  for (float f : c)
+                     fprintf(stderr, " %.3f", f);
+                  fprintf(stderr, "\n");
+               }
+               endOk = endOk && plateau;
+            }
+            endOk = endOk && master == ref;
+         }
+         expect("parity: endpoint eyedroppers fall back when serialization collapses curve points", endOk);
+         {
+            const std::vector<float> tight = { 0, 0, 100 * k, 100 * k, 100.51f * k, 100 * k, 1, 1 };
+            std::vector<float> adjP = SN::AdjParamDefault(SN::kAdjCurves), master = { 0, 0, 1, 1 };
+            std::vector<float> ch[3] = { tight, tight, tight };
+            const float raw[3] = { 100.25f * k, 100.1f * k, 100.4f * k };
+            const float shown[3] = { 100 * k, 100 * k, 100 * k };   // the flat pair shows every raw sample at 100
+            const float target = 0.2126f * raw[0] + 0.7152f * raw[1] + 0.0722f * raw[2];
+            bool ok = SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, shown, 2);
+            for (const std::vector<float>& c : ch)
+            {
+               const bool kept = c.size() == 8 && c[2] == tight[2] && c[4] == tight[4];
+               ok = ok && kept && c[3] == c[5] && std::fabs(c[3] - target) < 0.001f;
+               fprintf(stderr, "PROBE grey fallback: n %zu plateau %.5f %.5f target %.5f\n", c.size() / 2, c.size() > 5 ? c[3] : -1.0f,
+                       c.size() > 5 ? c[5] : -1.0f, target);
+            }
+            expect("parity: gray point fallback keeps tightly spaced points round trip safe", ok);
+         }
+         {
+            const float grey4[3] = { 0.4f, 0.4f, 0.4f }, nan3[3] = { std::nanf(""), 0, 0 };
+            std::vector<float> adjP = SN::AdjParamDefault(SN::kAdjCurves), master = { 0, 0, 1, 1 };
+            std::vector<float> ch[3] = { { 0, 0, 1, 1 }, { 0, 0, 1, 1 }, { 0, 0, 1, 1 } };
+            adjP[0] = 1.0f;   // luma only, Photoshop's Grayscale curve
+            const bool lumaBW = SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, grey4, 1) &&
+                                SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, grey4, 3);
+            const std::vector<float> before = master;
+            const bool lumaGrey = SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, grey4, 2);
+            adjP[0] = 0.0f;
+            const bool nanPick = SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, nan3, 1);
+            const bool badPoint = SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, grey4, 0) ||
+                                  SN::PointFromPick(SN::kAdjCurves, 1.0f, lv, lvCh, adjP, master, ch, grey4, 4);
+            std::vector<float> hueP = SN::AdjParamDefault(SN::kAdjHue);
+            const bool hue = SN::PointFromPick(SN::kAdjHue, 1.0f, lv, lvCh, hueP, master, ch, grey4, 3);
+            expect("parity: curves eyedropper support is explicit and bad samples fail",
+                   lumaBW && !lumaGrey && master == before && !nanPick && !badPoint && !hue);
+         }
+         int ef = 1 << 23;
+         const float tan6[3] = { 0.6f, 0.5f, 0.4f };
+         auto curvesOver = [&](int& base) {
+            base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, tan6, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, SN::kAdjCurves);
+            return sSel.empty() ? 0 : sSel.back();
+         };
+         auto pickAt = [&](float x, float y, float out[3]) {
+            doc->CookIfNeeded(++ef);
+            return doc->Pick(x, y, out, 1, 0);
+         };
+         auto pointFrom = [&](int adj, const float c[3], int point, bool isInput = false) {
+            Layer* a = doc->FindLayer(adj);
+            const bool ok = a != nullptr && SN::PointFromPick(a->adjType, a->adjAmt, a->levels, a->levelsCh, a->adjP, a->curve, a->curveCh, c, point, isInput);
+            doc->Commit();
+            return ok;
+         };
+         {
+            int base = 0;
+            const int adj = curvesOver(base);
+            float c[3] = { -1, -1, -1 }, got[3] = { -1, -1, -1 };
+            const bool white = pickAt(2.5f, 2.5f, c) && pointFrom(adj, c, 3) && ApplyAdjustmentBelow(doc, adj) && pickAt(2.5f, 2.5f, got) &&
+                               got[0] > 0.99f && got[1] > 0.99f && got[2] > 0.99f;
+            const int adj2 = (AddAdjust(doc, SN::kAdjCurves), sSel.empty() ? 0 : sSel.back());
+            const float one[3] = { 1, 1, 1 };
+            const bool black = pointFrom(adj2, one, 1) && ApplyAdjustmentBelow(doc, adj2) && pickAt(2.5f, 2.5f, got) && got[0] < 0.01f &&
+                               got[1] < 0.01f && got[2] < 0.01f;
+            float o[3];
+            const bool outside = pickAt((float)W + 99, 1.5f, o) || pickAt(-1.0f, 1.5f, o);
+            const int adj3 = (AddAdjust(doc, SN::kAdjCurves), sSel.empty() ? 0 : sSel.back());
+            const float nan3[3] = { std::nanf(""), 0.5f, 0.5f }, half[3] = { 0.5f, 0.5f, 0.5f };
+            const bool refused = !pointFrom(adj3, nan3, 1) && !pointFrom(adj3, half, 7);
+            fprintf(stderr, "PROBE curves command: white %d black %d outside %d refused %d\n", (int)white, (int)black, (int)outside, (int)refused);
+            expect("parity: curves eyedropper param drives the command", white && black && !outside && refused);
+            doc->RemoveLayer(adj3);
+            doc->RemoveLayer(base);
+            doc->Commit();
+         }
+         {
+            int base = 0;
+            const int adj = curvesOver(base);
+            const size_t steps = gUndoStack.size();
+            float c[3] = { -1, -1, -1 }, got[3] = { -1, -1, -1 };
+            PushUndoCheckpoint("Adjust from picture");
+            bool ok = pickAt(2.5f, 2.5f, c) && pointFrom(adj, c, 3) && gUndoStack.size() == steps + 1 && pickAt(2.5f, 2.5f, got) &&
+                      got[0] > 0.99f && got[1] > 0.99f && got[2] > 0.99f;
+            std::vector<float> first[3];
+            if (const Layer* a = doc->FindLayer(adj))
+               for (int i = 0; i < 3; i++)
+                  first[i] = a->curveCh[i];
+            PushUndoCheckpoint("Adjust from picture");
+            doc->CookIfNeeded(++ef);
+            ok = ok && PickUnderAdj(doc, adj, 2.5f, 2.5f, c, 1) && pointFrom(adj, c, 3, true);
+            if (const Layer* a = doc->FindLayer(adj))
+               for (int i = 0; i < 3; i++)
+               {
+                  bool same = a->curveCh[i].size() == first[i].size();
+                  for (size_t j = 0; same && j < first[i].size(); j++)
+                     same = std::fabs(a->curveCh[i][j] - first[i][j]) < 2e-3f;
+                  if (!same)
+                     fprintf(stderr, "PROBE layer pick moved channel %d\n", i);
+                  ok = ok && same;
+               }
+            ok = ok && undoBack() && undoBack() && gUndoStack.size() == steps;
+            float o[3];
+            const bool outside = pickAt((float)W + 99, 1.5f, o);
+            AddAdjust(doc, SN::kAdjHue);
+            const int hueId = sSel.empty() ? 0 : sSel.back();
+            const float half[3] = { 0.5f, 0.5f, 0.5f };
+            const bool hue = pointFrom(hueId, half, 3);
+            expect("parity: layer eyedropper samples below the curves layer", ok && !outside && !hue);
+            doc->RemoveLayer(hueId);
+            doc->RemoveLayer(adj);
+            doc->RemoveLayer(base);
+            doc->Commit();
+         }
+      }
+      // Block B: the eyedropper's N by N box on real pixels (PhotoCraft sample_zoom_box_tests): black with one white
+      // pixel; at 100 % a 3 by 3 is 4 x 4 (x-1..x+2) and reads 16, a 5 by 5 is 6 x 6 (x-2..x+3) and reads 7.
+      {
+         const int cx = W / 2, cy = H / 2;
+         const float black[3] = { 0, 0, 0 }, white[3] = { 1, 1, 1 };
+         const int pl = doc->AddPaintLayer();
+         doc->SelectAll();
+         doc->FillPixels(pl, black, 1.0f);
+         doc->SelectRect((float)cx, (float)cy, (float)cx + 1, (float)cy + 1, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(pl, white, 1.0f);
+         doc->Deselect();
+         doc->Commit();
+         doc->CookIfNeeded(1 << 24);
+         bool ok = true;
+         auto read = [&](int x, int y, int size) {
+            float c[3] = { -1, -1, -1 };
+            doc->Pick(x + 0.5f, y + 0.5f, c, size, 0, 1.0f);
+            return (int)std::lround(c[0] * 255.0f);
+         };
+         for (int d = -3; d <= 2; d++)
+         {
+            const int want = d >= -2 && d <= 1 ? 16 : 0;
+            const int gx = read(cx + d, cy, 3), gy = read(cx, cy + d, 3);
+            if (gx != want || gy != want)
+               fprintf(stderr, "PROBE pick box 3: d %d got %d %d want %d\n", d, gx, gy, want);
+            ok = ok && gx == want && gy == want;
+         }
+         for (int d = -4; d <= 3; d++)
+         {
+            const int want = d >= -3 && d <= 2 ? 7 : 0;
+            const int g = read(cx + d, cy, 5);
+            if (g != want)
+               fprintf(stderr, "PROBE pick box 5: d %d got %d want %d\n", d, g, want);
+            ok = ok && g == want;
+         }
+         expect("parity: the probe at 100 percent reads 16 for 3 by 3 and 7 for 5 by 5", ok);
+         doc->RemoveLayer(pl);
+         doc->Commit();
+      }
+      // Block B: the gradient's interpolation method (PhotoCraft gradient_alpha_method_tests and
+      // paint_gradient_sample_tests): without one the ramp is straight; Smooth at 100 % follows Photoshop's measured
+      // black-to-white curve every tenth and keeps an opaque gradient opaque; the unmeasured methods and Smooth at 50 %
+      // keep the straight opacity.
+      {
+         const float x0 = std::floor(W * 0.125f), L = std::floor(W * 0.075f) * 10.0f, gy = std::floor(H * 0.5f);
+         auto draw = [&](const float* a, const float* b, int method, float smooth, std::vector<uint8_t>& px, int& pw) {
+            const int pl = doc->AddPaintLayer();
+            doc->Deselect();
+            int ph = 0;
+            bool ok = doc->Gradient(pl, x0, gy, x0 + L, gy, a, b, 1, 1.0f, 0, false, method, smooth) && doc->ReadPaint(pl, px, pw, ph) &&
+                      pw > 0 && ph > (int)gy && px.size() >= (size_t)pw * ph * 4;
+            if (ok)   // keep the middle row only (surface rows run bottom first)
+               px = std::vector<uint8_t>(px.begin() + (size_t)(ph - 1 - (int)gy) * pw * 4, px.begin() + (size_t)(ph - (int)gy) * pw * 4);
+            doc->RemoveLayer(pl);
+            doc->Commit();
+            return ok;
+         };
+         auto at = [&](const std::vector<uint8_t>& row, float x, int ch) { return (int)row[(size_t)std::floor(x) * 4 + ch]; };
+         const float fg[4] = { 0.2f, 0.3f, 0.8f, 1.0f }, clear[4] = { 0.2f, 0.3f, 0.8f, 0.0f };
+         std::vector<uint8_t> row;
+         int pw = 0;
+         bool straight = draw(fg, clear, 0, 1.0f, row, pw);
+         const int want[3] = { 191, 128, 64 };
+         for (int q = 1; q <= 3; q++)
+            straight = straight && std::abs(at(row, x0 + L * q / 4.0f, 3) - want[q - 1]) <= 2;
+         fprintf(stderr, "PROBE gradient straight: %d (alpha %d %d %d)\n", (int)straight, row.empty() ? -1 : at(row, x0 + L / 4, 3),
+                 row.empty() ? -1 : at(row, x0 + L / 2, 3), row.empty() ? -1 : at(row, x0 + L * 0.75f, 3));
+         expect("parity: without a method the ramp stays straight", straight);
+         bool kept = true;
+         const std::pair<int, float> others[] = { { 2, 1.0f }, { 3, 1.0f }, { 4, 1.0f }, { 1, 0.5f } };
+         for (const auto& m : others)
+         {
+            std::vector<uint8_t> r;
+            bool ok = draw(fg, clear, m.first, m.second, r, pw);
+            for (int q = 1; q <= 3; q++)
+               ok = ok && std::abs(at(r, x0 + L * q / 4.0f, 3) - want[q - 1]) <= 1;
+            if (!ok)
+               fprintf(stderr, "PROBE gradient method %d smooth %.1f moved the opacity\n", m.first, m.second);
+            kept = kept && ok;
+         }
+         expect("parity: unmeasured methods and smoothness keep todays ramp", kept);
+         const float k0[4] = { 0, 0, 0, 1 }, k1[4] = { 1, 1, 1, 1 };
+         std::vector<uint8_t> sm, st;
+         bool opaque = draw(k0, k1, 1, 1.0f, sm, pw) && draw(k0, k1, 0, 1.0f, st, pw);
+         bool differs = false;
+         for (int x = (int)x0; opaque && x < (int)(x0 + L); x++)
+         {
+            opaque = opaque && at(sm, (float)x, 3) == 255;
+            differs = differs || at(sm, (float)x, 0) != at(st, (float)x, 0);
+         }
+         expect("parity: opaque gradients paint the same with a method", opaque && differs);
+         const int linear[11] = { 0, 2, 17, 42, 70, 99, 129, 162, 196, 228, 255 };
+         bool tenths = !sm.empty();
+         for (int i = 0; tenths && i <= 10; i++)
+         {
+            const int got = at(sm, std::min(x0 + L * i / 10.0f, (float)pw - 1), 0);
+            if (std::abs(got - linear[i]) > 1)
+               fprintf(stderr, "PROBE smooth tenth %d: got %d want %d\n", i, got, linear[i]);
+            tenths = tenths && std::abs(got - linear[i]) <= 1;
+         }
+         expect("parity: linear values stay within one level", tenths);
+      }
+      // Block B: absolute Selective Colour against Photoshop 27.11 (PhotoCraft's measured table: range, cyan, grey,
+      // Photoshop's red, within 1.5 levels).
+      {
+         struct M { int range; float cyan; int grey, want; };
+         const M table[] = { { 7, 0.5f, 64, 32 }, { 7, 0.5f, 192, 129 }, { 7, -0.5f, 192, 223 }, { 7, -0.5f, 64, 128 },
+                             { 6, -0.5f, 192, 224 }, { 6, -0.5f, 240, 253 }, { 8, 0.5f, 64, 32 }, { 8, 0.5f, 16, 2 } };
+         bool all = true;
+         int sc = 1 << 21;
+         for (const M& m : table)
+         {
+            const float g = m.grey / 255.0f, grey[3] = { g, g, g };
+            const int base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, grey, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, Scene2DNode::kAdjSelective);
+            const int adj = sSel.empty() ? 0 : sSel.back();
+            float out[3] = { -1, -1, -1 };
+            if (Layer* a = doc->FindLayer(adj))
+            {
+               a->adjP = Scene2DNode::AdjParamDefault(Scene2DNode::kAdjSelective);
+               a->adjP[36] = 0.0f;
+               a->adjP[(size_t)m.range * 4] = m.cyan;
+               doc->Commit();
+               doc->CookIfNeeded(++sc);
+               doc->Pick(W * 0.5f, H * 0.5f, out, 3, 0);
+            }
+            const float got = out[0] * 255.0f;
+            if (std::fabs(got - m.want) > 1.5f)
+            {
+               all = false;
+               fprintf(stderr, "PROBE selective abs: range %d cyan %.2f grey %d got %.1f want %d\n", m.range, m.cyan, m.grey, got, m.want);
+            }
+            doc->RemoveLayer(adj);
+            doc->RemoveLayer(base);
+            doc->Commit();
+         }
+         expect("parity: absolute selective colour matches Photoshop's measured table", all);
+      }
+      // Block B: Apply to Layer Below bakes an adjustment layer into the paint layer under it as one undo step; a
+      // selection limits it; selective colour gives the same picture as a layer and baked.
+      {
+         int sc = 1 << 22;
+         const float g = 0.25f, grey[3] = { g, g, g };
+         auto bakeCase = [&](int type, bool sel, const float* fill, auto setUp, float px0[3], float px1[3], float live[3], bool& oneStep,
+                             bool& gone, bool& back) {
+            const int base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, fill, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, type);
+            const int adj = sSel.empty() ? 0 : sSel.back();
+            if (Layer* a = doc->FindLayer(adj))
+               setUp(*a);
+            doc->Commit();
+            doc->CookIfNeeded(++sc);
+            doc->Pick(W * 0.25f, H * 0.5f, live, 3, 0);
+            if (sel)
+            {
+               doc->SelectRect(0, 0, W * 0.5f, (float)H, Scene2DNode::kSelNew, 0, false);
+               doc->Commit();
+            }
+            const size_t u0 = gUndoStack.size();
+            const bool ok = ApplyAdjustmentBelow(doc, adj);
+            oneStep = ok && gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Apply adjustment";
+            gone = doc->FindLayer(adj) == nullptr && doc->FindLayer(base) != nullptr;
+            doc->Deselect();
+            doc->Commit();
+            doc->CookIfNeeded(++sc);
+            doc->Pick(W * 0.25f, H * 0.5f, px0, 3, 0);
+            doc->Pick(W * 0.75f, H * 0.5f, px1, 3, 0);
+            float after[3] = { -1, -1, -1 };
+            back = undoBack() && doc->FindLayer(adj) != nullptr;
+            if (back)
+            {
+               doc->CookIfNeeded(++sc);
+               doc->Pick(W * 0.25f, H * 0.5f, after, 3, 0);
+               back = std::fabs(after[0] - live[0]) < 0.01f;
+            }
+            fprintf(stderr, "PROBE apply below type %d sel %d: ok %d step %d gone %d in %.3f out %.3f live %.3f back %d\n", type, (int)sel,
+                    (int)ok, (int)oneStep, (int)gone, px0[0], px1[0], live[0], (int)back);
+            doc->RemoveLayer(adj);
+            doc->RemoveLayer(base);
+            doc->Deselect();
+            doc->Commit();
+         };
+         auto none = [](Layer&) {};
+         float a0[3], a1[3], al[3], b0[3], b1[3], bl[3];
+         bool s1 = false, g1 = false, k1 = false, s2 = false, g2 = false, k2 = false;
+         bakeCase(Scene2DNode::kAdjInvert, false, grey, none, a0, a1, al, s1, g1, k1);
+         bakeCase(Scene2DNode::kAdjBrightness, false, grey, [](Layer& a) { a.adjAmt = a.adjTo = 1.5f; }, b0, b1, bl, s2, g2, k2);
+         const bool inv = std::fabs(a0[0] - 0.75f) < 0.02f && std::fabs(a1[0] - 0.75f) < 0.02f;
+         const bool bright = std::fabs(b0[0] - bl[0]) < 0.02f && b0[0] > g + 0.02f;
+         expect("parity: destructive adjustments all depths and modes one undo step", inv && bright && s1 && g1 && k1 && s2 && g2 && k2);
+         float c0[3], c1[3], cl[3];
+         bool s3 = false, g3 = false, k3 = false;
+         bakeCase(Scene2DNode::kAdjInvert, true, grey, none, c0, c1, cl, s3, g3, k3);
+         expect("parity: destructive adjustments respect selection",
+                s3 && g3 && k3 && std::fabs(c0[0] - 0.75f) < 0.02f && std::fabs(c1[0] - g) < 0.02f);
+         const float red[3] = { 0.9f, 0.1f, 0.1f };
+         auto reds = [](Layer& a) {
+            a.adjP = Scene2DNode::AdjParamDefault(Scene2DNode::kAdjSelective);
+            a.adjP[36] = 0.0f;
+            a.adjP[3] = 0.6f;   // reds: black +60%, absolute
+         };
+         float d0[3], d1[3], dl[3];
+         bool s4 = false, g4 = false, k4 = false;
+         bakeCase(Scene2DNode::kAdjSelective, false, red, reds, d0, d1, dl, s4, g4, k4);
+         const bool darker = dl[0] < red[0] - 0.1f && std::fabs(d0[0] - dl[0]) < 0.02f && std::fabs(d0[1] - dl[1]) < 0.02f &&
+                             std::fabs(d0[2] - dl[2]) < 0.02f;
+         expect("parity: selective color layer and destructive", s4 && g4 && k4 && darker);
+      }
+      // Block B: Match Color (PhotoCraft tone.rs match_color). A bluish two-tone layer matched to a flat #e05010 picture
+      // turns orange (red up, blue down); fade 100 changes nothing; an empty source fails; no source with no options is a
+      // no-op; the menu path is one "Match Color" undo step.
+      {
+         const int ml = doc->AddPaintLayer();
+         const float blueA[3] = { 0.2f, 0.3f, 0.8f }, blueB[3] = { 0.4f, 0.5f, 0.9f };
+         doc->SelectRect(0, 0, W * 0.5f, (float)H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(ml, blueA, 1.0f);
+         doc->SelectRect(W * 0.5f, 0, W * 0.5f, (float)H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(ml, blueB, 1.0f);
+         doc->Deselect();
+         doc->Commit();
+         int mc = 1 << 23;
+         auto at = [&](float fx, float out[3]) {
+            doc->CookIfNeeded(++mc);
+            doc->Pick(W * fx, H * 0.5f, out, 1, 0);
+         };
+         float before[3], same[3], after[3], self[3], neut[3];
+         at(0.25f, before);
+         std::vector<uint8_t> orange(16 * 16 * 4);
+         for (size_t i = 0; i < 16 * 16; i++)
+         {
+            orange[i * 4 + 0] = 0xe0;
+            orange[i * 4 + 1] = 0x50;
+            orange[i * 4 + 2] = 0x10;
+            orange[i * 4 + 3] = 255;
+         }
+         auto d = [](const float* a, const float* b) { return std::max({ std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[2] - b[2]) }); };
+         const bool faded = doc->MatchColor(ml, orange.data(), 16 * 16, 100.0f, 100.0f, 100.0f, false);
+         at(0.25f, same);
+         const bool noop = doc->MatchColor(ml, nullptr, 0);
+         at(0.25f, self);
+         std::string err;
+         const bool empty = !doc->MatchColor(ml, orange.data(), 0, 100.0f, 100.0f, 0.0f, false, &err) && !err.empty();
+         std::vector<uint8_t> clear(16 * 16 * 4, 0);
+         const bool clearFails = !doc->MatchColor(ml, clear.data(), 16 * 16);
+         const bool matched = doc->MatchColor(ml, orange.data(), 16 * 16);
+         at(0.25f, after);
+         const bool warm = after[0] > before[0] + 0.3f && after[2] < before[2] - 0.3f && std::fabs(after[0] - 0xe0 / 255.0f) < 0.06f;
+         fprintf(stderr, "PROBE match color: before %.3f %.3f %.3f after %.3f %.3f %.3f fade %.4f self %.4f empty %d clear %d\n", before[0],
+                 before[1], before[2], after[0], after[1], after[2], d(same, before), d(self, before), (int)empty, (int)clearFails);
+         expect("parity: match color from another document",
+                faded && d(same, before) < 2.0f / 255.0f && noop && d(self, before) < 2.0f / 255.0f && empty && clearFails && matched && warm);
+         const size_t u0 = gUndoStack.size();
+         const bool viaMenu = MatchColorFrom(doc, ml, nullptr, 0.0f, true);
+         at(0.25f, neut);
+         const bool neutral = viaMenu && gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Match Color" &&
+                              std::fabs(neut[0] - neut[2]) < std::fabs(after[0] - after[2]);
+         fprintf(stderr, "PROBE match color neutralize: %.3f %.3f %.3f step %d\n", neut[0], neut[1], neut[2], (int)neutral);
+         expect("parity: match color neutralize is one undo step", neutral);
+         doc->RemoveLayer(ml);
+         doc->Commit();
+      }
+      // Block B: .3dl lookups and the folder list. A Lustre file whose Mesh line declares a 3-wide cube and 12-bit
+      // output inverts (64,128,192) to Photoshop's (191,127,63); a 10-bit-shaper file with 12-bit codes reads its range
+      // from the codes; the folder list keeps .cube / .3dl files by name, without hidden files or folders.
+      {
+         const std::string dir = AppPaths::TempDir() + "/v2d_lut_test";
+         std::error_code ec;
+         std::filesystem::remove_all(AppPaths::FsPath(dir), ec);
+         AppPaths::EnsureDir(dir);
+         std::string mesh = "3DMESH\nMesh 1 12\n0 512 1023\n";
+         for (int r = 0; r < 3; ++r)
+            for (int g = 0; g < 3; ++g)
+               for (int b = 0; b < 3; ++b)
+               {
+                  const int c[3] = { r, g, b };
+                  for (int k = 0; k < 3; ++k)
+                     mesh += std::to_string((int)std::lround(4095.0 - 4095.0 * c[k] / 2.0)) + (k < 2 ? " " : "\n");
+               }
+         std::string plain = "0 1023\n";
+         for (int r = 0; r < 2; ++r)
+            for (int g = 0; g < 2; ++g)
+               for (int b = 0; b < 2; ++b)
+                  plain += std::to_string((1 - r) * 4095) + " " + std::to_string((1 - g) * 4095) + " " + std::to_string((1 - b) * 4095) + "\n";
+         auto put = [&](const std::string& name, const std::string& text)
+         {
+            std::ofstream o(AppPaths::FsPath(dir + "/" + name));
+            o << text;
+         };
+         put("inverse.3dl", mesh);
+         put("Plain.3DL", plain);
+         put("b.cube", "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+         put("notes.txt", "x");
+         put(".hidden.cube", "x");
+         std::filesystem::create_directory(AppPaths::FsPath(dir + "/sub.cube"), ec);
+         int n = 0;
+         std::vector<float> rgb;
+         const bool plainOk = Scene2DNode::ReadCube(dir + "/Plain.3DL", n, rgb) && n == 2 && rgb.size() == 24 &&
+                              std::fabs(rgb[0] - 1.0f) < 1e-4f && std::fabs(rgb[3 * 1 + 0]) < 1e-4f &&   // red fastest: node 1 is r=1
+                              std::fabs(rgb[3 * 1 + 1] - 1.0f) < 1e-4f;
+         if (!plainOk)
+            fprintf(stderr, "PROBE 3dl plain: n %d size %zu first %.3f %.3f %.3f\n", n, rgb.size(), rgb.size() > 2 ? rgb[0] : -1.f,
+                    rgb.size() > 4 ? rgb[3] : -1.f, rgb.size() > 4 ? rgb[4] : -1.f);
+         expect("parity: a .3dl without a Mesh line reads its range from its codes", plainOk);
+         float out[3] = { -1, -1, -1 };
+         {
+            const float c[3] = { 64 / 255.0f, 128 / 255.0f, 192 / 255.0f };
+            const int base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, c, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, Scene2DNode::kAdjLookup);
+            const int adj = sSel.empty() ? 0 : sSel.back();
+            if (Layer* a = doc->FindLayer(adj))
+            {
+               a->adjFile = dir + "/inverse.3dl";
+               doc->Commit();
+               doc->CookIfNeeded(1 << 22);
+               doc->Pick(W * 0.5f, H * 0.5f, out, 3, 0);
+            }
+            doc->RemoveLayer(adj);
+            doc->RemoveLayer(base);
+            doc->Commit();
+         }
+         const float want[3] = { 191, 127, 63 };
+         bool meshOk = true;
+         for (int k = 0; k < 3; ++k)
+            meshOk = meshOk && std::fabs(out[k] * 255.0f - want[k]) <= 1.5f;
+         if (!meshOk)
+            fprintf(stderr, "PROBE 3dl mesh: got %.1f %.1f %.1f\n", out[0] * 255, out[1] * 255, out[2] * 255);
+         expect("parity: a Lustre .3dl honours its Mesh header", meshOk);
+         std::string names;
+         for (const auto& [nm, file] : Scene2DNode::FolderLuts(dir))
+            names += nm + ",";
+         const bool listOk = names == "b.cube,inverse.3dl,Plain.3DL," && Scene2DNode::FolderLuts("").empty() &&
+                             Scene2DNode::FolderLuts(dir + "/missing").empty();
+         if (!listOk)
+            fprintf(stderr, "PROBE lut folder: %s\n", names.c_str());
+         expect("parity: the lookup folder lists LUT files by name", listOk);
+         std::filesystem::remove_all(AppPaths::FsPath(dir), ec);
+      }
+      // Block A: Hue/Saturation's ranges (PhotoCraft doc/adjust.rs and compose tone tests, Photoshop's own render).
+      {
+         using S = Scene2DNode;
+         const std::vector<float> def = S::AdjParamDefault(S::kAdjHue);
+         const float* reds = &def[S::kHueRangeBase + 3];
+         const float* blues = &def[S::kHueRangeBase + 4 * S::kHueRangeStride + 3];
+         const float odd[4] = { 10, 10, 10, 10 };
+         const float nan[4] = { NAN, NAN, NAN, NAN };
+         const bool w = S::HueRangeWeight(reds, 0) == 1.0f && S::HueRangeWeight(reds, 350) == 1.0f &&
+                        std::fabs(S::HueRangeWeight(reds, 30) - 0.5f) < 1e-5f && std::fabs(S::HueRangeWeight(reds, 330) - 0.5f) < 1e-5f &&
+                        S::HueRangeWeight(reds, 60) == 0.0f && S::HueRangeWeight(reds, 180) == 0.0f && S::HueRangeWeight(blues, 240) == 1.0f &&
+                        S::HueRangeWeight(blues, 120) == 0.0f && std::isfinite(S::HueRangeWeight(odd, 10)) &&
+                        std::isfinite(S::HueRangeWeight(odd, 200)) && std::isfinite(S::HueRangeWeight(nan, 10));
+         if (!w)
+            fprintf(stderr, "PROBE hue weights: r0 %.3f r350 %.3f r30 %.3f r330 %.3f r60 %.3f b240 %.3f\n", S::HueRangeWeight(reds, 0),
+                    S::HueRangeWeight(reds, 350), S::HueRangeWeight(reds, 30), S::HueRangeWeight(reds, 330), S::HueRangeWeight(reds, 60),
+                    S::HueRangeWeight(blues, 240));
+         expect("parity: hue range weights match Photoshop's default ranges", w);
+         float b[4] = { 100, 90, 200, 150 };
+         S::CanonicalHueBounds(b);
+         const bool ordered = b[0] <= b[1] && b[1] <= b[2] && b[2] <= b[3] && b[3] - b[0] < 360.0f;
+         if (!ordered)
+            fprintf(stderr, "PROBE hue bounds: %.1f %.1f %.1f %.1f\n", b[0], b[1], b[2], b[3]);
+         expect("parity: hue range sliders stay ordered", ordered);
+         // Reds Lightness -11 (-57 4 82 175), Yellows +100 (12 45 75 105), Magentas +100 (-117 -50 39 104), master
+         // Lightness +17: Photoshop renders three dull magentas as greys, and a grey moves by the master alone.
+         struct R { int range; float light, b0, b1, b2, b3; };
+         const R rs[3] = { { 0, -0.11f, -57, 4, 82, 175 }, { 1, 1.0f, 12, 45, 75, 105 }, { 5, 1.0f, -117, -50, 39, 104 } };
+         struct M { int in[3], want[3]; };
+         const M ms[4] = { { { 126, 97, 120 }, { 148, 148, 148 } }, { { 131, 103, 125 }, { 152, 152, 152 } },
+                           { { 95, 69, 90 }, { 122, 122, 122 } }, { { 102, 102, 102 }, { 128, 128, 128 } } };
+         bool all = true;
+         // Photoshop's numbers are an 8-bit gamma document's: the default (linear, light above 1.0) takes the 32-bit path.
+         const bool keepLinear = doc->Doc().linear, keepHead = doc->Doc().headroom;
+         doc->Doc().linear = doc->Doc().headroom = false;
+         for (const M& m : ms)
+         {
+            const float c[3] = { m.in[0] / 255.0f, m.in[1] / 255.0f, m.in[2] / 255.0f };
+            const int base = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(base, c, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            AddAdjust(doc, S::kAdjHue);
+            const int adj = sSel.empty() ? 0 : sSel.back();
+            float out[3] = { -1, -1, -1 };
+            if (Layer* a = doc->FindLayer(adj))
+            {
+               a->adjAmt = a->adjTo = 0.0f;
+               a->adjP = def;
+               a->adjP[1] = 0.17f;
+               for (const R& r : rs)
+               {
+                  float* q = &a->adjP[(size_t)(S::kHueRangeBase + r.range * S::kHueRangeStride)];
+                  q[2] = r.light;
+                  q[3] = r.b0; q[4] = r.b1; q[5] = r.b2; q[6] = r.b3;
+               }
+               doc->Commit();
+               doc->CookIfNeeded((1 << 22) + 1 + (int)(&m - ms));
+               doc->Pick(W * 0.5f, H * 0.5f, out, 3, 0);
+            }
+            for (int k = 0; k < 3; k++)
+               if (std::fabs(out[k] * 255.0f - m.want[k]) > 2.0f)
+                  all = false;
+            if (!all)
+               fprintf(stderr, "PROBE hue dull: in %d %d %d got %.1f %.1f %.1f want %d\n", m.in[0], m.in[1], m.in[2], out[0] * 255, out[1] * 255,
+                       out[2] * 255, m.want[0]);
+            doc->RemoveLayer(adj);
+            doc->RemoveLayer(base);
+            doc->Commit();
+         }
+         doc->Doc().linear = keepLinear;
+         doc->Doc().headroom = keepHead;
+         doc->Commit();
+         expect("parity: hue ranges apply in full to dull colours (Photoshop's render)", all);
+      }
+      // Block B: Sample All Layers for Blur, Sharpen and Smudge. Red left, blue right on the layer below; the strokes
+      // go on an empty layer above. With All layers they lay the picture's blur / smear there; without, nothing.
+      {
+         const float red[3] = { 1, 0, 0 }, blue[3] = { 0, 0, 1 };
+         const int under = doc->AddPaintLayer();
+         doc->SelectAll();
+         doc->FillPixels(under, blue, 1.0f);
+         doc->SelectRect(0, 0, W * 0.5f, H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(under, red, 1.0f);
+         doc->Deselect();
+         doc->Commit();
+         const int top = doc->AddPaintLayer();
+         doc->Commit();
+         int saFrame = 1 << 22;
+         auto strokeOn = [&](int mode, bool all, float x0, float x1) {
+            doc->CookIfNeeded(++saFrame);
+            BrushEngine::Brush b;
+            b.mode = mode;
+            b.size = 24.0f;
+            b.opacity = 1.0f;
+            b.flow = 1.0f;
+            b.sampleAll = all;
+            if (!doc->BeginPaint(top, 0, b, x0, H * 0.5f, 1.0f))
+               return false;
+            for (int i = 1; i <= 12; i++)
+               doc->PaintTo(x0 + (x1 - x0) * i / 12.0f, H * 0.5f, 1.0f);
+            doc->EndPaint();
+            doc->Commit();
+            return true;
+         };
+         auto topAt = [&](float x, float y, uint8_t out[4]) {
+            std::vector<uint8_t> px;
+            int w = 0, h = 0;
+            if (!doc->ReadPaint(top, px, w, h) || w <= 0 || h <= 0)
+               return false;
+            const int ix = std::clamp((int)x, 0, w - 1), iy = std::clamp(h - 1 - (int)y, 0, h - 1);
+            std::copy_n(&px[((size_t)iy * w + ix) * 4], 4, out);
+            return true;
+         };
+         auto clearTop = [&]() {
+            doc->SelectAll();
+            doc->ClearPixels(top);
+            doc->Deselect();
+            doc->Commit();
+         };
+         uint8_t p0[4] = {}, p1[4] = {};
+         const float mx = W * 0.5f, my = H * 0.5f;
+         for (int mode : { (int)BrushEngine::kBlur, (int)BrushEngine::kSharpen })
+         {
+            const char* nm = mode == BrushEngine::kBlur ? "blur" : "sharpen";
+            const bool on = strokeOn(mode, true, mx - 20, mx + 20) && topAt(mx, my, p0);
+            clearTop();
+            const bool off = strokeOn(mode, false, mx - 20, mx + 20) && topAt(mx, my, p1);
+            clearTop();
+            if (!(on && off && p0[3] > 200 && p1[3] == 0))
+               fprintf(stderr, "PROBE sample all %s: on %d %d %d %d off %d %d %d %d\n", nm, p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]);
+            expect(std::string("parity: sample all layers ") .append(nm).append(" works on an empty layer").c_str(),
+                   on && off && p0[3] > 200 && p1[3] == 0 && (mode != BrushEngine::kBlur || (p0[0] > 30 && p0[2] > 30)));
+         }
+         const bool sm = strokeOn(BrushEngine::kSmudge, true, mx - 40, mx + 30) && topAt(mx + 26, my, p0);
+         if (!(sm && p0[3] > 60 && p0[0] > p0[2]))
+            fprintf(stderr, "PROBE sample all smudge: %d %d %d %d\n", p0[0], p0[1], p0[2], p0[3]);
+         expect("parity: sample all layers smudge drags colour from below", sm && p0[3] > 60 && p0[0] > p0[2]);
+         doc->RemoveLayer(top);
+         doc->RemoveLayer(under);
+         doc->Commit();
+      }
+      // ledger-gaps Block A: the painted filter mask. A red layer under an Invert effect shows cyan; black on its
+      // filter mask brings the red back there. A layer mask hides the bottom band, so a copy can tell the two apart.
+      {
+         const float red[3] = { 1, 0, 0 };
+         const int Wi = (int)W, Hi = (int)H;
+         const int p = doc->AddPaintLayer();
+         doc->SelectAll();
+         doc->FillPixels(p, red, 1.0f);
+         doc->SelectRect(0, 0, W, H - 60, Scene2DNode::kSelNew, 0, false);
+         doc->MaskFromSelection(p);
+         doc->Deselect();
+         doc->FindLayer(p)->effects.push_back(NewNativeEffect(Scene2DNode::kAdjInvert));
+         doc->Commit();
+         SelectOnly(p);
+         sEditMask = sEditFxMask = false;
+         auto fmAt = [&](int x, int y) {
+            std::vector<uint8_t> m;
+            return doc->FilterMaskPixels(p, m) ? (int)m[(size_t)(Hi - 1 - y) * Wi + x] : -1;
+         };
+         auto isRed = [&](const std::vector<uint8_t>& px, int x, int y) {
+            const uint8_t* c = &px[((size_t)(Hi - 1 - y) * Wi + x) * 4];
+            return c[0] > 200 && c[1] < 60 && c[2] < 60;
+         };
+         auto isCyan = [&](const std::vector<uint8_t>& px, int x, int y) {
+            const uint8_t* c = &px[((size_t)(Hi - 1 - y) * Wi + x) * 4];
+            return c[0] < 60 && c[1] > 200 && c[2] > 200;
+         };
+         auto layerRed = [&](int x, int y) {
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            if (!doc->ReadPaint(p, px, pw, ph) || x >= pw || y >= ph)
+               return false;
+            const uint8_t* c = &px[((size_t)(ph - 1 - y) * pw + x) * 4];
+            return c[0] > 250 && c[1] < 5 && c[3] == 255;
+         };
+         size_t u0 = gUndoStack.size();
+         sPending.what = Pending::AddFxMask;
+         RunPending(doc);
+         const std::vector<uint8_t> fx0 = picture(doc);
+         expect("filter mask: added white, the brush targets it, one undo step",
+                doc->FindLayer(p)->HasFilterMask() && sEditFxMask && !sEditMask && fmAt(200, 100) == 255 &&
+                gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Add filter mask" && isCyan(fx0, 200, 100));
+         int target = -1;
+         expect("parity: a shown filter mask takes the paint", PaintTarget(doc, target, false) == p && target == 3);
+         // A black stroke through the real canvas path.
+         const int keepTool = sTool;
+         float keepFg[3];
+         std::copy(sFg, sFg + 3, keepFg);
+         sTool = kBrush;
+         BrushEngine::Brush& br = ToolBrush();
+         const BrushEngine::Brush keepBrush = br;
+         br.mode = 0;
+         br.size = 40.0f;
+         br.hardness = 1.0f;
+         br.opacity = br.flow = 1.0f;
+         br.pressureSize = br.pressureOpacity = false;
+         br.lockAlpha = false;
+         sFg[0] = sFg[1] = sFg[2] = 0.0f;
+         sHaveLast = false;
+         u0 = gUndoStack.size();
+         const float sx0 = 100.0f, sy0 = 100.0f, sy1 = 200.0f;
+         BeginStroke(doc, ImVec2(sx0, sy0), false);
+         for (int i = 1; i <= 32; i++)
+            doc->PaintTo(100.0f + 200.0f * i / 32.0f, 100.0f, 1.0f);
+         EndStroke(doc);
+         const std::vector<uint8_t> fx1 = picture(doc);
+         expect("parity: painting the filter mask hides the filters there in one undo step",
+                fmAt(200, 100) == 0 && fmAt(200, 300) == 255 && isRed(fx1, 200, 100) && isCyan(fx1, 200, 300) &&
+                layerRed(200, 100) && gUndoStack.size() == u0 + 1);
+         // Clear and Cut with the filter mask targeted act on the mask, never on the layer's colour pixels.
+         doc->SelectRect(W - 300, 300, W - 100, 400, Scene2DNode::kSelNew, 0, false);
+         const bool cleared = ClearOrFill(doc, 0);
+         const std::vector<uint8_t> fx2 = picture(doc);
+         doc->SelectRect(W - 300, 500, W - 100, 600, Scene2DNode::kSelNew, 0, false);
+         sPending.what = Pending::Cut;
+         RunPending(doc);
+         expect("parity: a shown filter mask wins over color selection for cut and clear",
+                cleared && fmAt(Wi - 200, 350) == 0 && layerRed(Wi - 200, 350) && isRed(fx2, Wi - 200, 350) && isCyan(fx2, Wi - 400, 350) &&
+                fmAt(Wi - 200, 550) == 0 && layerRed(Wi - 200, 550) && sClip.size() == 1 && Active(doc) == doc->FindLayer(p));
+         // Copy where the layer mask hides (the bottom band) but the filter mask is white: the clip is the white grey,
+         // opaque, with no layer mask riding along.
+         doc->SelectRect(W - 300, H - 40, W - 100, H - 10, Scene2DNode::kSelNew, 0, false);
+         sPending.what = Pending::Copy;
+         RunPending(doc);
+         bool clipOk = sClip.size() == 1 && sClip[0].kind == Kind::Paint && !sClip[0].HasPixelMask() && !sClip[0].HasFilterMask();
+         if (clipOk)
+         {
+            const std::vector<int> pasted = doc->PasteLayers(sClip, p, 0, 0);
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            clipOk = pasted.size() == 1 && doc->ReadPaint(pasted[0], px, pw, ph) && pw == Wi && ph == Hi;
+            if (clipOk)
+            {
+               const uint8_t* in = &px[((size_t)(ph - 1 - (Hi - 25)) * pw + (Wi - 200)) * 4];
+               const uint8_t* out = &px[((size_t)(ph - 1 - 100) * pw + 200) * 4];
+               clipOk = in[0] == 255 && in[3] == 255 && out[3] == 0;
+            }
+            for (int id : pasted)
+               doc->RemoveLayer(id);
+         }
+         expect("parity: copying the filter mask never copies the layer mask", clipOk);
+         // Blur: a hard edge in the mask goes soft.
+         doc->SelectRect(0, 700, W / 2, H - 60, Scene2DNode::kSelNew, 0, false);
+         doc->FillFilterMask(p, 0.0f);
+         doc->Deselect();
+         const int hard = fmAt(Wi / 2 + 2, 800);
+         sFxMaskBlur = 8.0f;
+         u0 = gUndoStack.size();
+         sPending.what = Pending::BlurFxMask;
+         RunPending(doc);
+         const int soft = fmAt(Wi / 2 + 2, 800);
+         expect("parity: blurring the filter mask feathers it", hard == 255 && soft > 20 && soft < 235 && fmAt(200, 800) == 0 &&
+                                                               fmAt(Wi - 200, 800) == 255 && gUndoStack.size() == u0 + 1 &&
+                                                               gUndoStack.back().label == "Blur filter mask");
+         // A node layer (smart object) with the filter mask targeted: the brush paints the mask and the layer stays a
+         // live node layer (no rasterised copy, no new layer); Duplicate still copies the whole layer with its mask.
+         Layer& nl = doc->AddLayer(Kind::Node, 0, p);
+         const int n = nl.id;
+         nl.effects.push_back(NewNativeEffect(Scene2DNode::kAdjInvert));
+         doc->Commit();
+         SelectOnly(n);
+         sPending.what = Pending::AddFxMask;
+         RunPending(doc);
+         const size_t layers0 = doc->Layers().size();
+         sHaveLast = false;
+         BeginStroke(doc, ImVec2(sx0, sy1), false);
+         doc->PaintTo(300, 200, 1.0f);
+         EndStroke(doc);
+         std::vector<uint8_t> nm;
+         const bool painted = doc->FilterMaskPixels(n, nm) && nm[(size_t)(Hi - 1 - 200) * Wi + 200] == 0;
+         sPending.what = Pending::Duplicate;
+         RunPending(doc);
+         const Layer* dup = Active(doc);
+         expect("parity: the filter mask target leaves the smart object commands alone",
+                painted && doc->FindLayer(n) != nullptr && doc->FindLayer(n)->kind == Kind::Node && doc->Layers().size() == layers0 + 1 &&
+                dup != nullptr && dup->id != n && dup->kind == Kind::Node && dup->HasFilterMask() && dup->fmtiles == doc->FindLayer(n)->fmtiles);
+         // Saved and loaded with the document.
+         const std::string text = doc->DocText();
+         expect("filter mask: saved with the document", text.find("fmask " + std::to_string(p) + " ") != std::string::npos);
+         sPending.what = Pending::RemoveFxMask;
+         SelectOnly(p);
+         RunPending(doc);
+         expect("filter mask: delete removes it", !doc->FindLayer(p)->HasFilterMask() && !sEditFxMask);
+         br = keepBrush;
+         std::copy(keepFg, keepFg + 3, sFg);
+         sTool = keepTool;
+         sEditMask = sEditFxMask = false;
+         for (int id : { dup != nullptr ? dup->id : 0, n, p })
+            if (id != 0)
+               doc->RemoveLayer(id);
+         doc->Deselect();
+         doc->Commit();
+      }
+      // Copy Merged with a selection keeps the selected area where it is (the render is top-down, the selection is
+      // not): a selection near the top copies the top.
+      {
+         const float green[3] = { 0, 1, 0 };
+         const int g = doc->AddPaintLayer();
+         doc->SelectAll();
+         doc->FillPixels(g, green, 1.0f);
+         doc->SelectRect(0, 0, W, 100, Scene2DNode::kSelNew, 0, false);
+         doc->Commit();
+         const int m = MergedLayer(doc, { g }, true, 0);
+         std::vector<uint8_t> px;
+         int pw = 0, ph = 0;
+         bool ok = m != 0 && doc->ReadPaint(m, px, pw, ph) && ph == (int)H;
+         if (ok)
+            ok = px[((size_t)(ph - 1 - 50) * pw + 10) * 4 + 3] == 255 && px[((size_t)(ph - 1 - ((int)H - 50)) * pw + 10) * 4 + 3] == 0;
+         expect("copy merged with a selection keeps the selected area in place", ok);
+         for (int id : { m, g })
+            if (id != 0)
+               doc->RemoveLayer(id);
+         doc->Deselect();
+         doc->Commit();
+      }
+      // Content-aware move (ledger-gaps section 13 Q1; PhotoCraft content_aware_move tests mirrored). The solve on a
+      // 128 x 64 picture, top row first: a grey ramp with a blue 12 px object at (20, 26), selected (16, 22, 20, 20).
+      {
+         using CP = Scene2DNode::CamParams;
+         const int cw = 128, ch = 64;
+         auto ramp = [&](std::vector<uint8_t>& px) {
+            px.assign((size_t)cw * ch * 4, 255);
+            for (int y = 0; y < ch; y++)
+               for (int x = 0; x < cw; x++)
+                  px[((size_t)y * cw + x) * 4] = px[((size_t)y * cw + x) * 4 + 1] = px[((size_t)y * cw + x) * 4 + 2] = (uint8_t)(60 + x);
+         };
+         auto box = [&](std::vector<uint8_t>& m, int x0, int y0, int w, int h, uint8_t v) {
+            for (int y = y0; y < y0 + h; y++)
+               for (int x = x0; x < x0 + w; x++)
+                  m[(size_t)y * cw + x] = v;
+         };
+         auto paint = [&](std::vector<uint8_t>& px, int x0, int y0, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+            for (int y = y0; y < y0 + h; y++)
+               for (int x = x0; x < x0 + w; x++)
+               {
+                  uint8_t* c = &px[((size_t)y * cw + x) * 4];
+                  c[0] = r;
+                  c[1] = g;
+                  c[2] = b;
+               }
+         };
+         auto blue = [&](const std::vector<uint8_t>& px, int x, int y) {
+            const uint8_t* c = &px[((size_t)y * cw + x) * 4];
+            return c[2] > 200 && c[0] < 40 && c[1] < 40;
+         };
+         auto allBlue = [&](const std::vector<uint8_t>& px, int x0, int y0, int x1, int y1) {
+            for (int y = y0; y <= y1; y++)
+               for (int x = x0; x <= x1; x++)
+                  if (!blue(px, x, y))
+                     return false;
+            return true;
+         };
+         auto anyBlue = [&](const std::vector<uint8_t>& px, int x0, int y0, int x1, int y1) {
+            for (int y = y0; y <= y1; y++)
+               for (int x = x0; x <= x1; x++)
+                  if (blue(px, x, y))
+                     return true;
+            return false;
+         };
+         std::vector<uint8_t> src, sel((size_t)cw * ch, 0), out, write, selOut;
+         ramp(src);
+         paint(src, 20, 26, 12, 12, 0, 0, 255);
+         box(sel, 16, 22, 20, 20, 255);
+         CP mv;
+         mv.dx = 70;
+         std::string e = Scene2DNode::ContentAwareSolve(src, cw, ch, sel, mv, out, write, selOut);
+         std::vector<uint8_t> shifted((size_t)cw * ch, 0);
+         box(shifted, 86, 22, 20, 20, 255);
+         expect("content-aware move: the object lands, its old place is filled, far pixels and the selection follow",
+                e.empty() && allBlue(out, 93, 30, 98, 35) && !anyBlue(out, 16, 22, 35, 41) &&
+                std::equal(&out[0], &out[4], &src[0]) && std::equal(&out[((size_t)60 * cw + 120) * 4], &out[((size_t)60 * cw + 120) * 4 + 4], &src[((size_t)60 * cw + 120) * 4]) &&
+                selOut == shifted && write[(size_t)30 * cw + 25] != 0 && write[(size_t)5 * cw + 5] == 0);
+         CP ex;
+         ex.extend = true;
+         ex.dx = 60;
+         ex.dy = -10;
+         e = Scene2DNode::ContentAwareSolve(src, cw, ch, sel, ex, out, write, selOut);
+         expect("content-aware extend keeps the original and copies it", e.empty() && allBlue(out, 20, 26, 31, 37) && allBlue(out, 83, 20, 88, 25));
+         std::vector<uint8_t> o3, o7, o2, o1;
+         CP s3 = mv, s7 = mv, s2 = mv, s1 = mv;
+         s3.structure = 3;
+         s7.structure = 7;
+         s2.structure = 2;
+         s1.structure = 1;
+         Scene2DNode::ContentAwareSolve(src, cw, ch, sel, s3, o3, write, selOut);
+         Scene2DNode::ContentAwareSolve(src, cw, ch, sel, s7, o7, write, selOut);
+         Scene2DNode::ContentAwareSolve(src, cw, ch, sel, s2, o2, write, selOut);
+         Scene2DNode::ContentAwareSolve(src, cw, ch, sel, s1, o1, write, selOut);
+         auto same = [&](const std::vector<uint8_t>& a, int x, int y, int sx, int sy) {   // a at (x, y) == src at (sx, sy)
+            return std::equal(&a[((size_t)y * cw + x) * 4], &a[((size_t)y * cw + x) * 4 + 4], &src[((size_t)sy * cw + sx) * 4]);
+         };
+         expect("content-aware move: structure 3 and 7 give the same picture", !o3.empty() && o3 == o7);
+         expect("content-aware move: structure 2 rebuilds the edge and keeps the centre", same(o2, 95, 31, 25, 31) && !same(o2, 87, 31, 17, 31));
+         expect("content-aware move: structure 1 rebuilds the centre too", !o1.empty() && !blue(o1, 95, 31));
+         // Colour: a light left half and a dark right half; the content moved from light to dark.
+         std::vector<uint8_t> two((size_t)cw * ch * 4, 255), sel2((size_t)cw * ch, 0);
+         for (int y = 0; y < ch; y++)
+            for (int x = 0; x < cw; x++)
+               two[((size_t)y * cw + x) * 4] = two[((size_t)y * cw + x) * 4 + 1] = two[((size_t)y * cw + x) * 4 + 2] = x < 64 ? 204 : 51;
+         box(sel2, 10, 20, 20, 20, 255);
+         auto centreAfter = [&](int color) {
+            CP c;
+            c.dx = 80;
+            c.color = color;
+            std::vector<uint8_t> o, w2, s2o;
+            Scene2DNode::ContentAwareSolve(two, cw, ch, sel2, c, o, w2, s2o);
+            return o.empty() ? -1 : (int)o[((size_t)30 * cw + 100) * 4];
+         };
+         const int c0 = centreAfter(0), c3 = centreAfter(3), c10 = centreAfter(10);
+         expect("content-aware move: colour 0 and 3 keep the content, 10 takes its new place's light",
+                std::abs(c0 - 204) <= 2 && std::abs(c3 - 204) <= 2 && std::abs(c10 - 51) <= 8);
+         // An overlapping move to the canvas edge.
+         std::vector<uint8_t> selE((size_t)cw * ch, 0);
+         box(selE, 100, 22, 20, 20, 255);
+         CP ov;
+         ov.dx = 8;
+         expect("content-aware move: an overlapping move to the canvas edge works",
+                Scene2DNode::ContentAwareSolve(src, cw, ch, selE, ov, out, write, selOut).empty() && selOut[(size_t)30 * cw + 127] != 0);
+         // Refusals.
+         auto refused = [&](CP p, const std::vector<uint8_t>& s) { return !Scene2DNode::ContentAwareSolve(src, cw, ch, s, p, out, write, selOut).empty(); };
+         CP bad = mv;
+         int nRef = 0;
+         bad.structure = 0; nRef += refused(bad, sel);
+         bad = mv; bad.structure = 8; nRef += refused(bad, sel);
+         bad = mv; bad.color = 11; nRef += refused(bad, sel);
+         bad = mv; bad.scaleX = 0.5f; nRef += refused(bad, sel);
+         bad = mv; bad.scaleY = 20000; nRef += refused(bad, sel);
+         bad = mv; bad.rotate = 40000; nRef += refused(bad, sel);
+         bad = mv; bad.dx = NAN; nRef += refused(bad, sel);
+         bad = mv; bad.dx = 0; nRef += refused(bad, sel);                    // no offset, no transform
+         bad = mv; bad.dx = 200; nRef += refused(bad, sel);                  // a plain move off the canvas
+         bad = mv; bad.dx = 1000; bad.scaleX = 50; nRef += refused(bad, sel);   // a transformed landing off the canvas
+         bad = mv; nRef += refused(bad, std::vector<uint8_t>((size_t)cw * ch, 0));   // nothing selected
+         bad = mv; bad.patch = true; bad.rotate = 10; nRef += refused(bad, sel);     // patch takes no transform
+         expect("content-aware move refuses bad settings, no offset, off-canvas landings and no selection", nRef == 12);
+         // Transform: a red bar 20 x 4 turned 90 and widened 125% stands upright where it lands.
+         std::vector<uint8_t> bar((size_t)cw * ch * 4, 255), selB((size_t)cw * ch, 0);
+         for (size_t i = 0; i < bar.size(); i += 4)
+            bar[i] = bar[i + 1] = bar[i + 2] = 128;
+         paint(bar, 20, 30, 20, 4, 255, 0, 0);
+         box(selB, 16, 20, 28, 24, 255);
+         CP tr;
+         tr.dx = 50;
+         tr.rotate = 90;
+         tr.scaleX = 125;
+         std::vector<uint8_t> ot;
+         e = Scene2DNode::ContentAwareSolve(bar, cw, ch, selB, tr, ot, write, selOut);
+         auto red = [&](int x, int y) { const uint8_t* c = &ot[((size_t)y * cw + x) * 4]; return c[0] > 200 && c[1] < 60; };
+         expect("content-aware move: rotate 90 with width 125% turns the bar upright", e.empty() && red(80, 24) && red(80, 40) && !red(88, 32) && !red(72, 32));
+         // Patch: the selection over the object is mended from the clean ramp 40 px right; the selection stays.
+         CP pa;
+         pa.patch = true;
+         pa.dx = 40;
+         e = Scene2DNode::ContentAwareSolve(src, cw, ch, sel, pa, out, write, selOut);
+         expect("content-aware patch mends the selection from where it was dragged and keeps the selection",
+                e.empty() && !anyBlue(out, 16, 22, 35, 41) && same(out, 25, 31, 65, 31) && selOut == sel);
+         {
+            // Color: a flat grey patch moved from a grey 90 half into a grey 170 (or green) half.
+            const int w2 = 128, h2 = 64;
+            auto halves = [&](uint8_t r, uint8_t g, uint8_t b) {
+               std::vector<uint8_t> px((size_t)w2 * h2 * 4);
+               for (int y = 0; y < h2; y++)
+                  for (int x = 0; x < w2; x++)
+                  {
+                     uint8_t* c = &px[((size_t)y * w2 + x) * 4];
+                     const bool right = x >= w2 / 2;
+                     c[0] = right ? r : 90; c[1] = right ? g : 90; c[2] = right ? b : 90; c[3] = 255;
+                  }
+               return px;
+            };
+            std::vector<uint8_t> s2((size_t)w2 * h2, 0), o, wr, so;
+            for (int y = 20; y < 44; y++)
+               for (int x = 12; x < 36; x++)
+                  s2[(size_t)y * w2 + x] = 255;
+            auto mid = [&](const std::vector<uint8_t>& grey, int color, int x, int ch2) {
+               CP c;
+               c.dx = 64;
+               c.color = color;
+               if (!Scene2DNode::ContentAwareSolve(grey, w2, h2, s2, c, o, wr, so).empty())
+                  return -1;
+               return (int)o[((size_t)32 * w2 + x) * 4 + ch2];
+            };
+            const std::vector<uint8_t> light = halves(170, 170, 170), green = halves(90, 170, 90);
+            const int m0 = mid(light, 0, 88, 0), m5 = mid(light, 5, 88, 0), m7 = mid(light, 7, 88, 0), m10 = mid(light, 10, 88, 0);
+            expect("content-aware move: a brightness change shifts the middle only past color five",
+                   std::abs(m0 - 90) <= 3 && std::abs(m5 - 90) <= 3 && m7 > m5 + 15 && m7 < m10 - 15);
+            expect("content-aware move: a flat patch matches the new surroundings at color ten", std::abs(m10 - 170) <= 4);
+            const int gm = mid(green, 10, 88, 1), gr = mid(green, 10, 88, 0), ge = mid(green, 10, 77, 1);
+            expect("content-aware move: at color ten a hue change leaves the middle and blends the edge",
+                   std::abs(gm - 90) <= 3 && std::abs(gr - 90) <= 3 && ge > 95 && ge < 168);
+            if (!(std::abs(gm - 90) <= 3 && ge > 95 && ge < 168) || m7 <= m5 + 15)
+               fprintf(stderr, "PROBE cam colour: m0 %d m5 %d m7 %d m10 %d gm %d gr %d ge %d\n", m0, m5, m7, m10, gm, gr, ge);
+         }
+      }
+      // Content-aware move through the tool on the document: one undo step with the selection, a transparent
+      // layer's old place goes clear, and Sample All Layers moves the picture onto an empty layer.
+      {
+         const float grey[3] = { 0.5f, 0.5f, 0.5f }, blueC[3] = { 0, 0, 1 };
+         const int p = doc->AddPaintLayer();
+         doc->SelectAll();
+         doc->FillPixels(p, grey, 1.0f);
+         doc->SelectRect(100, 100, 160, 160, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, blueC, 1.0f);
+         doc->SelectRect(90, 90, 170, 170, Scene2DNode::kSelNew, 0, false);
+         SelectOnly(p);
+         doc->Commit();
+         const int keepTool = sTool;
+         const bool keepExt = sCamExtend, keepAll = sCamAll;
+         sTool = kCAMove;
+         sCamExtend = sCamAll = false;
+         const int iw = (int)W, ih = (int)H;
+         auto at = [&](const std::vector<uint8_t>& px, int x, int y) { return &px[((size_t)(ih - 1 - y) * iw + x) * 4]; };
+         const std::string t0 = doc->DocText();
+         size_t u0 = gUndoStack.size();
+         bool ok = CamApply(doc, CamParamsNow(200, 0));
+         std::vector<uint8_t> pic = picture(doc);
+         float lo[2], hi[2];
+         const bool moved = doc->SelectionBounds(lo, hi) && std::fabs(lo[0] - 290) < 1.5f && std::fabs(hi[0] - 370) < 1.5f;
+         expect("content-aware move tool: the object moves, its place is filled, the selection follows, one undo step",
+                ok && at(pic, 330, 130)[2] > 200 && at(pic, 330, 130)[0] < 40 && at(pic, 130, 130)[2] < 200 && moved &&
+                gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Content-Aware Move");
+         Undo();
+         doc = FindDoc();
+         expect("content-aware move tool: one undo brings back the pixels and the selection", doc != nullptr && doc->DocText() == t0);
+         if (doc == nullptr)
+            return fails;
+         {
+            // The held drop's preview: the result on its own picture, the document untouched; a big selection
+            // coarse first, then exact; scaled and extended landings inside the size limit; a faint sparse
+            // selection still shows.
+            std::vector<uint8_t> pe, pc;
+            int ew = 0, eh = 0, cw2 = 0, ch2 = 0;
+            float er[4], cr2[4];
+            Scene2DNode::CamParams q = CamParamsNow(200, 0);
+            const size_t u1 = gUndoStack.size();
+            const bool exact = doc->ContentAwarePreview(p, q, 0, pe, ew, eh, er);
+            auto pv = [&](const std::vector<uint8_t>& px, int pw2, const float* r, float x, float y) {
+               const int ix = (int)std::lround((x - r[0]) * pw2 / std::max(1.0f, r[2] - r[0]));
+               const int iy = (int)std::lround((y - r[1]) * pw2 / std::max(1.0f, r[2] - r[0]));
+               return &px[((size_t)iy * pw2 + ix) * 4];
+            };
+            const bool shows = exact && er[0] <= 95 && er[2] >= 365 && pv(pe, ew, er, 330, 130)[2] > 200 && pv(pe, ew, er, 330, 130)[0] < 40;
+            expect("content-aware move: the preview shows the result and leaves the document alone",
+                   shows && doc->DocText() == t0 && gUndoStack.size() == u1);
+            const bool coarse = doc->ContentAwarePreview(p, q, 1000, pc, cw2, ch2, cr2);
+            expect("content-aware move: a big selection previews coarse first, then exact",
+                   coarse && exact && cw2 * ch2 * 4 < ew * eh && std::fabs(cr2[0] - er[0]) < 6 && std::fabs(cr2[2] - er[2]) < 6);
+            Scene2DNode::CamParams t2 = q;
+            t2.extend = true;
+            t2.scaleX = 200;
+            t2.rotate = 0;
+            const bool tx = doc->ContentAwarePreview(p, t2, 1000, pc, cw2, ch2, cr2);
+            expect("content-aware move: a coarse preview handles transform, extend and the size limit",
+                   tx && cw2 * ch2 <= 4000 && cr2[2] - cr2[0] > 140 && cr2[0] > 200 && doc->DocText() == t0);
+            doc->Deselect();
+            for (int y = 92; y < 168; y += 12)
+               for (int x = 92; x < 168; x += 12)
+                  doc->SelectRect((float)x, (float)y, (float)x + 1, (float)y + 1, Scene2DNode::kSelAdd, 0, false);
+            doc->ModifySelection(4, 1);
+            const bool faint = doc->ContentAwarePreview(p, q, 400, pc, cw2, ch2, cr2) && cw2 > 0;
+            if (!(shows && coarse && tx && faint))
+               fprintf(stderr, "PROBE cam preview: exact %d [%.0f %.0f %.0f %.0f] %dx%d coarse %d %dx%d tx %d faint %d\n", exact, er[0], er[1], er[2],
+                       er[3], ew, eh, coarse, cw2, ch2, tx, faint);
+            expect("content-aware move: a coarse preview keeps a faint sparse selection", faint);
+            doc->SelectRect(90, 90, 170, 170, Scene2DNode::kSelNew, 0, false);
+         }
+         // Refused with nothing selected: no step.
+         doc->Deselect();
+         u0 = gUndoStack.size();
+         expect("content-aware move tool: nothing selected is refused without a step", !CamApply(doc, CamParamsNow(200, 0)) && gUndoStack.size() == u0);
+         // A transparent layer: only the blue square, moved; its old place goes clear.
+         const int t = doc->AddPaintLayer();
+         doc->SelectRect(100, 300, 160, 360, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(t, blueC, 1.0f);
+         doc->SelectRect(90, 290, 170, 370, Scene2DNode::kSelNew, 0, false);
+         SelectOnly(t);
+         doc->Commit();
+         ok = CamApply(doc, CamParamsNow(200, 0));
+         std::vector<uint8_t> tp;
+         int pw = 0, ph = 0;
+         ok = ok && doc->ReadPaint(t, tp, pw, ph) && pw == iw;
+         expect("content-aware move on a transparent layer leaves its old place clear",
+                ok && at(tp, 130, 330)[3] < 8 && at(tp, 330, 330)[3] == 255 && at(tp, 330, 330)[2] > 200);
+         // Sample All Layers onto an empty layer above: the moved object and its fill land there, nothing else.
+         const int s = doc->AddPaintLayer();
+         doc->SelectRect(90, 90, 170, 170, Scene2DNode::kSelNew, 0, false);
+         SelectOnly(s);
+         doc->Commit();
+         sCamAll = true;
+         const std::vector<uint8_t> comp0 = picture(doc);   // Sample All Layers reads the composite, which the app draws every frame
+         ok = CamApply(doc, CamParamsNow(200, 0));
+         std::vector<uint8_t> sp;
+         ok = ok && doc->ReadPaint(s, sp, pw, ph) && pw == iw;
+         expect("content-aware move with Sample All Layers paints the picture onto an empty layer, nothing else",
+                ok && at(sp, 330, 130)[3] == 255 && at(sp, 330, 130)[2] > 200 && at(sp, 130, 130)[3] == 255 && at(sp, 130, 130)[2] < 200 &&
+                at(sp, 600 < iw ? 600 : iw - 1, 600 < ih ? 600 : ih - 1)[3] == 0);
+         sTool = keepTool;
+         sCamExtend = keepExt;
+         sCamAll = keepAll;
+         for (int id : { s, t, p })
+            doc->RemoveLayer(id);
+         doc->Deselect();
+         doc->Commit();
+      }
+      // ai-tools 1.8 Remove: red marks on a left-to-right grey gradient. The picture after a Remove is compared
+      // with the gradient as it was (the read runs bottom row first, so rows compare as they are).
+      {
+         const int p = doc->AddPaintLayer();
+         const float g0[4] = { 0.1f, 0.1f, 0.1f, 1.0f }, g1[4] = { 0.9f, 0.9f, 0.9f, 1.0f };
+         doc->Deselect();
+         doc->Gradient(p, 0, 0, W, 0, g0, g1, 1, 1.0f, 0, false);
+         doc->Commit();
+         const std::vector<uint8_t> ref = picture(doc);
+         const int iw = (int)W, ih = (int)H;
+         auto worst = [&](const std::vector<uint8_t>& a, int x0, int y0, int x1, int y1) {   // doc rect, top row first
+            int e = 0;
+            if (a.size() != ref.size() || a.size() != (size_t)iw * ih * 4)
+               return 999;
+            for (int y = std::max(0, y0); y < std::min(ih, y1); y++)
+               for (int x = std::max(0, x0); x < std::min(iw, x1); x++)
+                  for (int c = 0; c < 3; c++)
+                  {
+                     const size_t i = ((size_t)(ih - 1 - y) * iw + x) * 4 + c;
+                     e = std::max(e, std::abs((int)a[i] - (int)ref[i]));
+                  }
+            return e;
+         };
+         auto mark = [&](float x0, float y0, float x1, float y1) {
+            doc->SelectRect(x0, y0, x1, y1, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(p, red, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+         };
+         auto line = [&](float x0, float y0, float x1, float y1, float r) {
+            Scene2DNode::RemoveStroke st;
+            st.size = r * 2.0f;
+            for (int k = 0; k <= 20; k++)
+            {
+               st.xy.push_back(x0 + (x1 - x0) * k / 20.0f);
+               st.xy.push_back(y0 + (y1 - y0) * k / 20.0f);
+            }
+            return st;
+         };
+         auto ring = [&](float cx, float cy, float R, float r) {
+            Scene2DNode::RemoveStroke st;
+            st.size = r * 2.0f;
+            for (int k = 0; k <= 48; k++)
+            {
+               st.xy.push_back(cx + R * std::cos(k * 6.2831853f / 48.0f));
+               st.xy.push_back(cy + R * std::sin(k * 6.2831853f / 48.0f));
+            }
+            return st;
+         };
+         SelectOnly(p);
+         sAllLayers = false;
+         sRemoveNewLayer = false;
+         // A wide square and a 2 px scratch, removed by two strokes of their own sizes, waiting and applied together.
+         mark(120, 120, 180, 180);
+         mark(30, 60, 270, 62);
+         size_t u0 = gUndoStack.size();
+         sRemoveQueue = { line(150, 150, 150, 150, 44.0f), line(30, 61, 270, 61, 3.0f) };
+         RunRemove(doc);
+         std::vector<uint8_t> out = picture(doc);
+         expect("parity: removes thin and wide holes from a gradient", worst(out, 0, 0, iw, ih) <= 8);
+         expect("parity: thin scratches take their surroundings", worst(out, 30, 58, 270, 65) <= 6);
+         expect("parity: several strokes apply as one job and one undo step",
+                gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Remove Tool" && sRemoveQueue.empty());
+         expect("parity: remove strokes each keep their own brush", worst(out, 100, 100, 200, 200) <= 8);
+         // A ring round a square takes the square with it.
+         mark(130, 130, 170, 170);
+         u0 = gUndoStack.size();
+         sRemoveQueue = { ring(150, 150, 40.0f, 4.0f) };
+         RunRemove(doc);
+         out = picture(doc);
+         expect("parity: remove a ring around an object removes it in one undo step", worst(out, 0, 0, iw, ih) <= 8 && gUndoStack.size() == u0 + 1);
+         // AI fill: without the Inpaint pack Remove falls back to the classic fill; with it MI-GAN fills the hole
+         // and the pixels outside stay as they were.
+         {
+            mark(130, 130, 170, 170);
+            const std::vector<uint8_t> marked = picture(doc);
+            const bool had = sRemoveAi;
+            sRemoveAi = true;
+            u0 = gUndoStack.size();
+            sRemoveQueue = { line(150, 150, 150, 150, 30.0f) };
+            RunRemove(doc);
+            sRemoveAi = had;
+            out = picture(doc);
+            const size_t c = ((size_t)(ih - 1 - 150) * iw + 150) * 4;
+            const bool red0 = marked.size() == out.size() && marked[c] > 200 && marked[c + 1] < 60;
+            const bool gone = out.size() > c + 2 && !(out[c] > 200 && out[c + 1] < 60);
+            bool outside = out.size() == marked.size();   // rows away from the hole match the picture before
+            for (int y = 0; y < ih && outside; y++)
+               if (y < 100 || y >= 200)
+                  for (int x = 0; x < iw && outside; x++)
+                     for (int k = 0; k < 3; k++)
+                     {
+                        const size_t i = ((size_t)(ih - 1 - y) * iw + x) * 4 + k;
+                        outside = outside && std::abs((int)out[i] - (int)marked[i]) <= 1;
+                     }
+            if (!outside || !doc->RemoveUsedAi() || !gone)
+               fprintf(stderr, "  PROBE ai fill: used %d red0 %d gone %d outside %d c %d,%d,%d\n", doc->RemoveUsedAi(), red0, gone,
+                       outside, out.size() > c + 2 ? out[c] : -1, out.size() > c + 2 ? out[c + 1] : -1,
+                       out.size() > c + 2 ? out[c + 2] : -1);
+            if (AiSelect::InpaintAvailable())
+               expect("AI fill: MI-GAN removes the square and leaves the rest alone",
+                      doc->RemoveUsedAi() && red0 && gone && outside && gUndoStack.size() == u0 + 1);
+            else
+               expect("AI fill: without the Inpaint pack Remove falls back to the classic fill",
+                      !doc->RemoveUsedAi() && worst(out, 0, 0, iw, ih) <= 8 && gUndoStack.size() == u0 + 1);
+         }
+         // An open stroke changes only where it went; a selection limits it further.
+         mark(130, 130, 170, 170);
+         const std::vector<uint8_t> marked = picture(doc);
+         sRemoveQueue = { line(100, 150, 200, 150, 4.0f) };
+         RunRemove(doc);
+         out = picture(doc);
+         bool kept = true;
+         for (int y : { 135, 165 })
+            for (int x : { 135, 150, 165 })
+            {
+               const size_t i = ((size_t)(ih - 1 - y) * iw + x) * 4;
+               kept = kept && out.size() == marked.size() && out[i] == marked[i] && out[i + 1] == marked[i + 1];
+            }
+         // A thin red bar on the clean gradient, the stroke along it, a selection over its left half: the left
+         // half takes the gradient, the right half stays red.
+         doc->Gradient(p, 0, 0, W, 0, g0, g1, 1, 1.0f, 0, false);
+         mark(138, 139, 162, 142);
+         doc->SelectRect(0, 0, 150, H, Scene2DNode::kSelNew, 0, false);
+         const std::vector<uint8_t> before = picture(doc);
+         sRemoveQueue = { line(136, 140, 164, 140, 4.0f) };
+         RunRemove(doc);
+         out = picture(doc);
+         const size_t lI = ((size_t)(ih - 1 - 140) * iw + 145) * 4, rI = ((size_t)(ih - 1 - 140) * iw + 156) * 4;
+         expect("parity: remove open strokes and the selection limit what changes",
+                kept && out.size() == before.size() && out[lI + 1] != before[lI + 1] && out[rI] == before[rI] && out[rI + 1] == before[rI + 1]);
+         doc->Deselect();
+         // The ring rows of the hole maths.
+         {
+            const int n = 64;
+            auto disc = [&](bool open) {
+               std::vector<uint8_t> m((size_t)n * n, 0);
+               for (int y = 0; y < n; y++)
+                  for (int x = 0; x < n; x++)
+                  {
+                     const float d = std::hypot(x - 31.5f, y - 31.5f);
+                     if (d >= 14 && d < 17 && !(open && x > 40 && (y == 31 || y == 32)))
+                        m[(size_t)y * n + x] = 255;
+                  }
+               return m;
+            };
+            std::vector<uint8_t> closed = disc(false), gap1 = disc(true), bar((size_t)n * n, 0);
+            for (int y = 30; y < 33; y++)
+               for (int x = 10; x < 50; x++)
+                  bar[(size_t)y * n + x] = 255;
+            const std::vector<uint8_t> bar0 = bar;
+            SelectMaths::CloseRings(closed, n, n);
+            SelectMaths::CloseRings(gap1, n, n);
+            SelectMaths::CloseRings(bar, n, n);
+            expect("parity: a ring closes into a disc and an open line does not", closed[32 * n + 32] == 255 && bar == bar0);
+            expect("parity: a loop open at one pixel encloses nothing", gap1[32 * n + 32] == 0);
+            std::vector<uint8_t> two((size_t)n * n, 0);
+            for (int y = 10; y < 13; y++)
+               for (int x = 5; x < 60; x++)
+                  two[(size_t)y * n + x] = 255;
+            for (int y = 30; y < 50; y++)
+               for (int x = 20; x < 40; x++)
+                  two[(size_t)y * n + x] = 255;
+            expect("parity: radius measures the thickest part", std::fabs(SelectMaths::HoleRadius(two, n, n) - 10.0f) < 0.01f);
+            std::vector<uint8_t> dot((size_t)n * n, 0);
+            dot[32 * n + 32] = 255;
+            SelectMaths::Dilate(dot, n, n, 5.0f);
+            expect("parity: dilate grows by the radius", dot[32 * n + 37] == 255 && dot[32 * n + 38] == 0 && dot[36 * n + 35] == 255);
+         }
+         // To a new layer: the target keeps its pixels, the fill lands above it, names count up and free on undo.
+         mark(130, 130, 170, 170);
+         const std::vector<uint8_t> withMark = picture(doc);
+         sRemoveNewLayer = true;
+         sAllLayers = true;
+         const size_t nl0 = doc->Layers().size();
+         u0 = gUndoStack.size();
+         sRemoveQueue = { line(150, 150, 150, 150, 30.0f) };
+         RunRemove(doc);
+         auto top = [&]() -> Scene2DNode::Layer* {   // the layer right above p
+            const auto& ls = doc->Layers();
+            for (size_t i = 0; i + 1 < ls.size(); i++)
+               if (ls[i].id == p)
+                  return doc->FindLayer(ls[i + 1].id);
+            return nullptr;
+         };
+         Scene2DNode::Layer* e0 = top();
+         const int e0id = e0 != nullptr ? e0->id : 0;
+         expect("parity: sample all layers and create new layer are one step named remove tool",
+                doc->Layers().size() == nl0 + 1 && gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Remove Tool");
+         out = picture(doc);
+         bool targetKept = false;
+         if (e0 != nullptr)
+         {
+            e0->visible = false;
+            doc->Commit();
+            targetKept = picture(doc) == withMark;
+            e0->visible = true;
+            doc->Commit();
+         }
+         expect("parity: remove to a new layer leaves the target untouched", targetKept && worst(out, 0, 0, iw, ih) <= 8);
+         sRemoveQueue = { line(150, 150, 150, 150, 30.0f) };
+         RunRemove(doc);
+         Scene2DNode::Layer* e1 = top();
+         sRemoveQueue = { line(150, 150, 150, 150, 30.0f) };
+         RunRemove(doc);
+         Scene2DNode::Layer* e2 = top();
+         const Scene2DNode::Layer* first = doc->FindLayer(e0id);
+         expect("parity: successive strokes name remove tool edits then 1 then 2 each above the active layer",
+                first != nullptr && first->name == "Remove Tool Edits" && e1 != nullptr && e2 != nullptr && e2->name == "Remove Tool Edits 2" &&
+                std::any_of(doc->Layers().begin(), doc->Layers().end(), [](const Scene2DNode::Layer& l) { return l.name == "Remove Tool Edits 1"; }));
+         expect("parity: the background job records remove tool and undo redo keep the name", gUndoStack.back().label == "Remove Tool");
+         // Without sample all layers the new layer reads the target, which still has the mark.
+         sAllLayers = false;
+         int e1id = 0;
+         for (const Scene2DNode::Layer& l : doc->Layers())
+            if (l.name == "Remove Tool Edits 1")
+               e1id = l.id;
+         if (e1id != 0)
+            doc->RemoveLayer(e1id);
+         doc->Commit();
+         expect("parity: a taken name gives the first free one", doc->RemoveLayerName() == "Remove Tool Edits 1");
+         sRemoveQueue = { line(150, 150, 150, 150, 30.0f) };
+         RunRemove(doc);
+         expect("parity: two strokes without sample all layers name remove tool edits then 1",
+                std::any_of(doc->Layers().begin(), doc->Layers().end(), [](const Scene2DNode::Layer& l) { return l.name == "Remove Tool Edits 1"; }));
+         std::vector<int> edits;
+         for (const Scene2DNode::Layer& l : doc->Layers())
+            if (l.name.rfind("Remove Tool Edits", 0) == 0)
+               edits.push_back(l.id);
+         for (int id : edits)
+            doc->RemoveLayer(id);   // what an undo of each step leaves
+         doc->Commit();
+         expect("parity: undo frees the name for the next stroke", doc->RemoveLayerName() == "Remove Tool Edits");
+         sRemoveNewLayer = false;
+         // Without a new layer the fill goes into the active layer; queued strokes are one step.
+         sRemoveEach = false;
+         mark(40, 200, 60, 220);
+         mark(240, 200, 260, 220);
+         u0 = gUndoStack.size();
+         sRemoveQueue = { line(50, 210, 50, 210, 16.0f), line(250, 210, 250, 210, 16.0f) };
+         RunRemove(doc);
+         out = picture(doc);
+         expect("parity: waiting strokes applied together are one step named remove tool",
+                gUndoStack.size() == u0 + 1 && gUndoStack.back().label == "Remove Tool");
+         expect("parity: without create new layer the fill goes into the active layer",
+                worst(out, 30, 190, 270, 230) <= 8 && doc->Layers().size() == nl0);
+         sRemoveEach = true;
+         // An empty layer has nothing to remove: no fill, no step.
+         const int empty = doc->AddPaintLayer(p);
+         SelectOnly(empty);
+         u0 = gUndoStack.size();
+         sRemoveQueue = { line(150, 150, 150, 150, 20.0f) };
+         RunRemove(doc);
+         expect("parity: remove on an empty layer is a no op without a history step", gUndoStack.size() == u0);
+         doc->RemoveLayer(empty);
+         doc->RemoveLayer(p);
+         doc->Commit();
+      }
+      // ai-tools 1.7 Lens Blur: 4 px black and white stripes; the top half near (in focus), the bottom half far.
+      {
+         const int p = doc->AddPaintLayer();
+         const float black[3] = { 0, 0, 0 }, white[3] = { 1, 1, 1 };
+         doc->SelectRect(0, 0, W, H, Scene2DNode::kSelNew, 0, false);
+         doc->FillPixels(p, black, 1.0f);
+         for (int x = 0; x < (int)W; x += 8)
+         {
+            doc->SelectRect((float)x, 0, (float)x + 4, H, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(p, white, 1.0f);
+         }
+         doc->Deselect();
+         const bool keepAuto = Scene2DNode::sLensDepthAuto;
+         Scene2DNode::sLensDepthAuto = false;
+         Layer& lb = doc->AddLayer(Kind::Adjust, 0, p);
+         lb.adjType = Scene2DNode::kAdjLensBlur;
+         lb.adjAmt = lb.adjTo = 12.0f;
+         lb.adjP = { 0.9f, 0.05f, 0.0f };
+         const int lid = lb.id;
+         const int iw = (int)W, ih = (int)H;
+         std::vector<float> dm((size_t)iw * ih);
+         for (int y = 0; y < ih; y++)
+            std::fill(dm.begin() + (size_t)y * iw, dm.begin() + (size_t)(y + 1) * iw, y < ih / 2 ? 0.9f : 0.1f);
+         doc->SetLensDepth(lid, dm);
+         doc->Commit();
+         const std::vector<uint8_t> out = picture(doc);
+         auto spread = [&](int docY) {   // the row's red min..max away from the edges (the read runs bottom row first)
+            const int row = ih - 1 - docY;
+            int lo = 255, hi = 0;
+            for (int x = 32; x < iw - 32; x++)
+            {
+               const int v = out.size() == (size_t)iw * ih * 4 ? out[((size_t)row * iw + x) * 4] : 0;
+               lo = std::min(lo, v);
+               hi = std::max(hi, v);
+            }
+            return hi - lo;
+         };
+         expect("ai: lens blur keeps the focus plane sharp", spread(ih / 4) > 220);
+         expect("ai: lens blur blurs the far plane", spread(ih * 3 / 4) < 60);
+         doc->RemoveLayer(lid);
+         doc->LensDepthReset(lid);
+         Scene2DNode::sLensDepthAuto = keepAuto;
          doc->RemoveLayer(p);
          doc->Commit();
       }
@@ -15752,6 +24214,47 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          doc->Commit();
          sSel.clear();
       }
+      // Gradient Map dither (PhotoCraft gradient_map_dither_stays_close): on a grey ramp mapped black to white, dither moves
+      // some pixels, none by more than a level.
+      {
+         const int RW = doc->Doc().w, RH = doc->Doc().h;
+         std::vector<uint8_t> ramp((size_t)RW * RH * 4, 255);
+         for (int y = 0; y < RH; y++)
+            for (int x = 0; x < RW; x++)
+            {
+               uint8_t* q = &ramp[((size_t)y * RW + x) * 4];
+               q[0] = q[1] = q[2] = (uint8_t)(x * 255 / std::max(1, RW - 1));
+            }
+         const int rp = doc->AddFileLayer(0, "Ramp", 0, 0, RW, RH, ramp);
+         Layer& g = doc->AddLayer(Kind::Adjust, 0, rp);
+         g.adjType = Scene2DNode::kAdjGradientMap;
+         g.adjAmt = g.adjTo = Scene2DNode::AdjDefault(g.adjType);
+         const float k0[4] = { 0, 0, 0, 1 }, k1[4] = { 1, 1, 1, 1 };
+         std::copy(k0, k0 + 4, g.colorA);
+         std::copy(k1, k1 + 4, g.colorB);
+         const int gid = g.id;
+         doc->Commit();
+         static int sGmFrame = 1 << 23;
+         std::vector<uint8_t> plain, dith;
+         const bool r0 = doc->RenderSet({ rp, gid }, ++sGmFrame, plain);
+         if (Layer* gl = doc->FindLayer(gid))
+            gl->adjDither = true;
+         doc->Commit();
+         const bool r1 = doc->RenderSet({ rp, gid }, ++sGmFrame, dith);
+         int moved = 0, far = 0;
+         for (size_t i = 0; r0 && r1 && i < plain.size() && i < dith.size(); i += 4)
+         {
+            const int d = std::abs((int)plain[i] - (int)dith[i]);
+            moved += d > 0 ? 1 : 0;
+            far += d > 1 ? 1 : 0;
+         }
+         if (!r0 || !r1 || moved == 0 || far > 0)
+            fprintf(stderr, "PROBE gradient map dither: render %d %d moved %d far %d\n", (int)r0, (int)r1, moved, far);
+         expect("parity: gradient map dither stays close", r0 && r1 && plain.size() == dith.size() && moved > 0 && far == 0);
+         doc->RemoveLayer(gid);
+         doc->RemoveLayer(rp);
+         doc->Commit();
+      }
       // Bug 13: Threshold weighs 0.30/0.59/0.11 (green 0.59 sits under 0.65); Hue turns the HSL hue (red +60 = yellow).
       {
          const int p = doc->AddPaintLayer();
@@ -15810,6 +24313,42 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          const float yel[3] = { 1.0f, 1.0f, 0.0f };
          const int bwr = bwOf(red), bwy = bwOf(yel);
          expect("parity: black & white weighs red 40% and yellow 60%", std::abs(bwr - 102) <= 3 && std::abs(bwy - 153) <= 3);
+         // Black & White's tint against Photoshop 27.11 (PhotoCraft black_white_tint_matches_photoshop): tint, grey in,
+         // Photoshop's RGB out, within 2.5 levels.
+         {
+            struct T { int tint[3]; int grey; int want[3]; };
+            const T table[] = { { { 255, 0, 0 }, 24, { 81, 1, 1 } }, { { 255, 0, 0 }, 120, { 255, 64, 64 } },
+                                { { 255, 0, 0 }, 240, { 255, 235, 235 } }, { { 0xe1, 0xd3, 0xb3 }, 120, { 133, 119, 87 } },
+                                { { 0xe1, 0xd3, 0xb3 }, 24, { 33, 24, 1 } }, { { 0x40, 0x20, 0x10 }, 120, { 144, 112, 96 } } };
+            bool all = true;
+            for (const T& t : table)
+            {
+               const float gv = t.grey / 255.0f, gc[3] = { gv, gv, gv };
+               doc->FillPixels(p, gc, 1.0f);
+               Layer& a = doc->AddLayer(Kind::Adjust, 0, p);
+               a.adjType = Scene2DNode::kAdjBlackWhite;
+               a.adjAmt = a.adjTo = 1.0f;
+               a.adjP = Scene2DNode::AdjParamDefault(Scene2DNode::kAdjBlackWhite);
+               a.adjP[6] = 1.0f;
+               for (int i = 0; i < 3; i++)
+                  a.colorA[i] = t.tint[i] / 255.0f;
+               a.colorA[3] = 1.0f;
+               const int aid = a.id;
+               doc->Commit();
+               uint8_t o[4] = {};
+               const bool got = pixel({ p, aid }, 10, 10, o);
+               bool near = got;
+               for (int i = 0; i < 3; i++)
+                  near = near && std::abs((int)o[i] - t.want[i]) <= 3;
+               if (!near)
+                  fprintf(stderr, "PROBE bw tint %02x%02x%02x grey %d: got %d %d %d want %d %d %d\n", t.tint[0], t.tint[1], t.tint[2], t.grey, o[0],
+                          o[1], o[2], t.want[0], t.want[1], t.want[2]);
+               all = all && near;
+               doc->RemoveLayer(aid);
+               doc->Commit();
+            }
+            expect("parity: black white tint matches photoshop", all);
+         }
          // Colour Overlay ignores Fill but not Opacity (PhotoCraft color_overlay_ignores_fill_opacity_but_not_opacity).
          {
             doc->FillPixels(p, red, 1.0f);
@@ -15891,6 +24430,1815 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          doc->RemoveLayer(vid);
          doc->Commit();
       }
+      // Gradient strokes (PhotoCraft vector_cmds gradient_stroke_round_trips_every_gradient_field): kind, angle and
+      // stops survive save and load, paint left to right across the item's box, and the agent's strokeGradient sets them.
+      {
+         Layer& vl = doc->AddLayer(Kind::Vector, 0, 0);
+         const int vid = vl.id;
+         Scene2DNode::Shape s;
+         s.type = Scene2DNode::Shape::kRect;
+         s.x0 = s.y0 = 100;
+         s.x1 = s.y1 = 300;
+         s.fillOn = false;
+         s.strokeOn = true;
+         s.width = 20.0f;
+         s.strokeType = 1;
+         s.strokeAngle = 0.0f;
+         Scene2DNode::GradStop r, b;
+         r.c[0] = 1.0f;
+         r.c[1] = r.c[2] = 0.0f;
+         b.t = 1.0f;
+         b.c[0] = b.c[1] = 0.0f;
+         b.c[2] = 1.0f;
+         s.strokeStops = { r, b };
+         vl.shapes.push_back(s);
+         doc->Commit();
+         uint8_t left[4] = {}, right[4] = {}, inner[4] = {};
+         const bool painted = pixel({ vid }, 100, 200, left) && pixel({ vid }, 300, 200, right) && pixel({ vid }, 200, 200, inner) &&
+                              left[3] > 200 && right[3] > 200 && left[0] > left[2] + 100 && right[2] > right[0] + 100 && inner[3] < 32;
+         const std::string text = doc->DocText();
+         doc->SetDocText("");
+         doc->Layers();
+         doc->SetDocText(text);
+         doc->Layers();
+         const Layer* back = doc->FindLayer(vid);
+         const bool kept = back != nullptr && back->shapes.size() == 1 && back->shapes[0].strokeType == 1 &&
+                           back->shapes[0].strokeAngle == 0.0f && back->shapes[0].strokeStops == s.strokeStops;
+         std::vector<Scene2DNode::Shape> agent(1, s);
+         agent[0].strokeType = 0;
+         agent[0].strokeStops.clear();
+         V2PathStyle(nlohmann::json::parse(R"({"strokeGradient": {"kind": "conical", "angle": 30, "stops": [[1, "#0000ff"], [0, "#ff0000"]]}})"), agent);
+         const bool parsed = agent[0].strokeType == 4 && agent[0].strokeAngle == 30.0f && agent[0].strokeStops.size() == 2 &&
+                             agent[0].strokeStops[0].t == 0.0f && agent[0].strokeStops[0].c[0] > 0.99f && agent[0].strokeOn;
+         fprintf(stderr, "PROBE gradient stroke: left %d %d %d right %d %d %d inner a %d kept %d parsed %d\n", left[0], left[1], left[2], right[0],
+                 right[1], right[2], inner[3], (int)kept, (int)parsed);
+         expect("parity: gradient stroke round trips every gradient field", painted && kept && parsed);
+         doc->RemoveLayer(vid);
+         doc->Commit();
+      }
+      // Triangle (PhotoCraft triangle_box_geometry): fills its box, apex at the top centre whichever way it was
+      // dragged; a corner radius rounds each corner with arcs tangent to both sides.
+      {
+         using Sh = Scene2DNode::Shape;
+         auto anchors = [](Sh t)
+         {
+            std::vector<float> a;
+            if (Scene2DNode::ShapeToPath(t))
+               for (int i = 0; i < t.Anchors(); i++)
+                  a.insert(a.end(), { t.pts[(size_t)i * 6], t.pts[(size_t)i * 6 + 1] });
+            return a;
+         };
+         auto near = [](const std::vector<float>& a, float x, float y)
+         {
+            for (size_t i = 0; i + 1 < a.size(); i += 2)
+               if (std::fabs(a[i] - x) < 0.01f && std::fabs(a[i + 1] - y) < 0.01f)
+                  return true;
+            return false;
+         };
+         Sh t;
+         t.type = Sh::kTriangle;
+         t.x0 = 100, t.y0 = 100, t.x1 = 300, t.y1 = 200;
+         const std::vector<float> big = anchors(t);
+         expect("triangle: fills its box, apex at the top centre",
+                big.size() == 6 && near(big, 200, 100) && near(big, 300, 200) && near(big, 100, 200));
+         Sh neg = t;
+         std::swap(neg.x0, neg.x1);
+         std::swap(neg.y0, neg.y1);
+         expect("triangle: a box dragged backwards gives the same triangle, apex up", anchors(neg) == big);
+         Sh round = t;
+         round.radius = 20.0f;
+         const std::vector<float> r = anchors(round);
+         expect("triangle: a corner radius rounds with tangent arcs", near(r, 214.142f, 114.142f) && near(r, 185.858f, 114.142f) &&
+                                                                       near(r, 251.716f, 200.0f) && near(r, 265.858f, 165.858f));
+         Layer& vl = doc->AddLayer(Kind::Vector, 0, 0);
+         const int vid = vl.id;
+         t.fillC[0] = 1.0f;
+         vl.shapes.push_back(t);
+         doc->Commit();
+         uint8_t a0[4] = {}, a1[4] = {}, a2[4] = {};
+         expect("triangle: the base corners are filled, above the edge is empty",
+                pixel({ vid }, 298, 199, a0) && a0[3] > 200 && pixel({ vid }, 102, 199, a1) && a1[3] > 200 &&
+                    pixel({ vid }, 110, 110, a2) && a2[3] < 4);
+         // PhotoCraft triangle_box_geometry / triangle_history_names: the stored shape is what the preview draws; edits of
+         // the radius or box keep the live triangle (sides and star ratio mean nothing to it); hostile radii and boxes stay
+         // finite; a three-sided polygon stays inscribed in its ellipse; undo and redo give the same outline.
+         {
+            Shape& st = doc->FindLayer(vid)->shapes[0];
+            const bool agree = anchors(st) == big && st.type == Sh::kTriangle;
+            st.radius = 20.0f;
+            st.x0 = 10, st.y0 = 10, st.x1 = 60, st.y1 = 90;
+            const std::vector<float> e0 = anchors(st);
+            st.sides = 7;
+            st.inner = 0.3f;
+            const bool keeps = st.type == Sh::kTriangle && st.radius == 20.0f && anchors(st) == e0;
+            expect("parity: the preview and the measured boxes agree", agree);
+            expect("parity: editing the radius or the box keeps the triangle", keeps);
+            bool finiteR = true;
+            for (float rr : { -5.0f, 1e30f, NAN, INFINITY })
+            {
+               Sh h = t;
+               h.radius = rr;
+               for (float v : anchors(h))
+                  finiteR = finiteR && std::isfinite(v);
+            }
+            bool finiteB = true;
+            const float boxes[][4] = { { 0, 0, 1e30f, 1e30f }, { 1e30f, 1e30f, 10, 10 }, { 5, 5, 5, 5 }, { 5, 5, 5, 55 }, { 5, 5, 55, 5 } };
+            for (const auto& bx : boxes)
+            {
+               Sh h = t;
+               h.radius = 20.0f;
+               h.x0 = bx[0], h.y0 = bx[1], h.x1 = bx[2], h.y1 = bx[3];
+               for (float v : anchors(h))
+                  finiteB = finiteB && std::isfinite(v);
+            }
+            fprintf(stderr, "PROBE triangle hostile: radii %d boxes %d agree %d keeps %d\n", (int)finiteR, (int)finiteB, (int)agree, (int)keeps);
+            expect("parity: hostile radii never panic", finiteR);
+            expect("parity: hostile boxes never panic", finiteB);
+            Sh poly = t;
+            poly.type = Sh::kPolygon;
+            poly.sides = 3;
+            poly.radius = 0.0f;
+            const std::vector<float> pa = anchors(poly);
+            fprintf(stderr, "PROBE three sided polygon: %zu anchors %.3f,%.3f %.3f,%.3f\n", pa.size() / 2, pa.size() > 1 ? pa[0] : 0.0f,
+                    pa.size() > 1 ? pa[1] : 0.0f, pa.size() > 3 ? pa[2] : 0.0f, pa.size() > 3 ? pa[3] : 0.0f);
+            doc->Commit();
+            const std::vector<float> before = anchors(doc->FindLayer(vid)->shapes[0]);
+            PushUndoCheckpoint(RadiusEditName(&doc->FindLayer(vid)->shapes[0]));
+            doc->FindLayer(vid)->shapes[0].radius = 5.0f;
+            doc->Commit();
+            const std::vector<float> after = anchors(doc->FindLayer(vid)->shapes[0]);
+            Undo();
+            doc = FindDoc();
+            const bool undone = doc->FindLayer(vid) != nullptr && anchors(doc->FindLayer(vid)->shapes[0]) == before;
+            Redo();
+            doc = FindDoc();
+            const bool redone = doc->FindLayer(vid) != nullptr && anchors(doc->FindLayer(vid)->shapes[0]) == after;
+            expect("parity: a three sided polygon and undo are unchanged",
+                   pa.size() == 6 && near(pa, 200.0f, 100.0f) && near(pa, 286.603f, 175.0f) && near(pa, 113.397f, 175.0f) && undone && redone);
+            Sh star3 = t;
+            star3.type = Sh::kStar;
+            star3.sides = 3;
+            Sh poly5 = poly;
+            poly5.sides = 5;
+            const bool names = std::string(ShapeDrawName(6, true)) == "Triangle Tool" && std::string(ShapeDrawName(6, false)) == "Draw shape" &&
+                               std::string(ShapeDrawName(3, true)) == "Draw shape" && std::string(RadiusEditName(&t)) == "Change Rounded Triangle" &&
+                               RadiusEditName(&star3) == nullptr && RadiusEditName(&poly) == nullptr && RadiusEditName(&poly5) == nullptr &&
+                               RadiusEditName(nullptr) == nullptr;
+            expect("parity: a shape mode triangle is one step named triangle tool", std::string(ShapeDrawName(6, true)) == "Triangle Tool");
+            expect("parity: rounding a live triangle is change rounded triangle", std::string(RadiusEditName(&t)) == "Change Rounded Triangle");
+            expect("parity: other edits and other shapes keep edit shape", names);
+            expect("parity: without the tool the commands keep their own names", std::string(ShapeDrawName(6, false)) == "Draw shape");
+         }
+         doc->RemoveLayer(vid);
+         doc->Commit();
+      }
+      // Soft shapes (PhotoCraft soft_shape_tests): a black fill with a square vector mask at 50..150. Feather is a
+      // Gaussian of sigma = Feather (Photoshop's measured 10 px ramp, within 2 levels); Density 50 % shows the
+      // fill at half beyond the path and full inside; the defaults leave the hard edge.
+      {
+         Layer& fl = doc->AddLayer(Kind::Fill, 0);
+         const int fid = fl.id;
+         for (int c = 0; c < 3; c++)
+            fl.colorA[c] = 0.0f;
+         Scene2DNode::Shape q;
+         q.type = Scene2DNode::Shape::kRect;
+         q.x0 = q.y0 = 50;
+         q.x1 = q.y1 = 150;
+         fl.hasVMask = true;
+         fl.vmask.push_back(q);
+         doc->Commit();
+         auto alphaAt = [&](int x, int y) {
+            uint8_t p[4] = {};
+            return pixel({ fid }, x, y, p) ? (int)p[3] : -1;
+         };
+         const bool hard = alphaAt(49, 100) == 0 && alphaAt(50, 100) == 255 && alphaAt(149, 100) == 255 && alphaAt(150, 100) == 0 &&
+                           alphaAt(100, 10) == 0;
+         expect("soft shape: the defaults keep the hard edge", hard);
+         const int ps[15] = { 249, 242, 232, 216, 195, 170, 142, 113, 85, 60, 39, 23, 13, 6, 2 };   // Photoshop, grey on white
+         if (Layer* f = doc->FindLayer(fid))
+            f->vmaskFeather = 10.0f;
+         doc->Commit();
+         int dev = 0;
+         for (int i = 0; i < 15; i++)
+            dev = std::max(dev, std::abs((255 - alphaAt(30 + 3 * i, 100)) - ps[i]));
+         expect("soft shape: a 10 px feather matches Photoshop's ramp", dev <= 2 && alphaAt(100, 100) == 255);
+         if (Layer* f = doc->FindLayer(fid))
+            f->vmaskFeather = 0.0f, f->vmaskDensity = 0.5f;
+         doc->Commit();
+         auto half = [](int v) { return v >= 126 && v <= 129; };
+         expect("soft shape: Density 50% shows the fill at half beyond the path, full inside",
+                half(alphaAt(20, 100)) && half(alphaAt(49, 100)) && half(alphaAt(100, 10)) && alphaAt(50, 100) == 255 &&
+                    alphaAt(149, 100) == 255);
+         doc->RemoveLayer(fid);
+         doc->Commit();
+      }
+      // A soft shape layer (PhotoCraft soft_shape_tests on a shape layer): Density and Feather soften the fill only, the
+      // stroke stays crisp; the layer covers the soft fill; hostile values render; the frame is the hard fill's painted
+      // pixels (a subtracted margin left out), found in a bounded number of strip scans.
+      {
+         using Sh = Scene2DNode::Shape;
+         Layer& vl = doc->AddLayer(Kind::Vector, 0, 0);
+         const int vid = vl.id;
+         Sh q;
+         q.type = Sh::kRect;
+         q.x0 = q.y0 = 50;
+         q.x1 = q.y1 = 150;
+         q.fillC[0] = q.fillC[1] = q.fillC[2] = 0.0f;
+         q.strokeOn = true;
+         q.width = 4.0f;
+         q.strokeC[0] = 1.0f, q.strokeC[1] = q.strokeC[2] = 0.0f;
+         vl.shapes.push_back(q);
+         vl.shapeDensity = 0.5f;
+         vl.shapeFeather = 10.0f;
+         doc->Commit();
+         uint8_t p[4] = {};
+         bool crisp = true;
+         for (int x : { 48, 49, 50, 51 })
+            crisp = crisp && pixel({ vid }, x, 100, p) && p[0] > 250 && p[1] < 4 && p[3] > 250;
+         // 10 px out: 50 % density plus half of the feather's 16 % = about 58 % black.
+         const bool out40 = pixel({ vid }, 40, 100, p) && std::abs((int)p[3] - 148) <= 12 && p[0] < 8;
+         fprintf(stderr, "PROBE soft shape stroke: crisp %d x40 alpha %d\n", (int)crisp, (int)p[3]);
+         expect("parity: soft shape keeps its stroke crisp", crisp && out40);
+         float lo[2], hi[2];
+         uint8_t c0[4] = {}, c1[4] = {};
+         const bool cover = doc->Bounds(vid, lo, hi) && lo[0] <= 20 && hi[0] >= 180 && pixel({ vid }, 2, 2, c0) && c0[3] >= 120 &&
+                            (doc->FindLayer(vid)->shapeDensity = 1.0f, doc->Commit(), pixel({ vid }, 25, 100, c1)) && c1[3] > 0;
+         fprintf(stderr, "PROBE soft shape bounds: lo %.1f hi %.1f corner a %d x25 a %d\n", lo[0], hi[0], (int)c0[3], (int)c1[3]);
+         expect("parity: soft shape bounds cover the fill", cover);
+         bool hostile = true;
+         const float bad[4][2] = { { NAN, NAN }, { -1.0f, -5.0f }, { 7.0f, 1e9f }, { INFINITY, -INFINITY } };
+         for (const auto& b : bad)
+         {
+            Layer* hl = doc->FindLayer(vid);
+            hl->shapeDensity = b[0], hl->shapeFeather = b[1];
+            doc->Commit();
+            hostile = hostile && pixel({ vid }, 100, 100, p);
+         }
+         // Saved hostile values load clamped.
+         doc->FindLayer(vid)->shapeDensity = 0.5f, doc->FindLayer(vid)->shapeFeather = 4.0f;
+         doc->Commit();
+         std::string txt = doc->DocText();
+         const size_t at = txt.find("vsoft " + std::to_string(vid) + " ");
+         if (at != std::string::npos)
+            txt.replace(at, txt.find('\n', at) - at, "vsoft " + std::to_string(vid) + " nan 7");
+         doc->SetDocText(txt);
+         doc->Layers();
+         const Layer* ll = doc->FindLayer(vid);
+         hostile = hostile && at != std::string::npos && ll != nullptr && ll->shapeFeather == 0.0f && ll->shapeDensity == 1.0f &&
+                   pixel({ vid }, 100, 100, p);
+         expect("parity: hostile values render", hostile);
+         // The frame skips a subtracted margin: 50..150 minus 40..160 x 40..140 leaves 50..150 x 140..150.
+         Sh cut = q;
+         cut.x0 = 40, cut.y0 = 40, cut.x1 = 160, cut.y1 = 140;
+         cut.op = Sh::kSubtract;
+         cut.strokeOn = false;
+         Layer* fl = doc->FindLayer(vid);
+         fl->shapes = { q, cut };
+         fl->shapes[0].strokeOn = false;
+         fl->shapeDensity = 0.5f, fl->shapeFeather = 4.0f;
+         doc->Commit();
+         int fr[4] = {};
+         const bool frame = doc->SoftShapeFrame(vid, fr) && fr[0] == 50 && fr[1] == 140 && fr[2] == 150 && fr[3] == 150;
+         fprintf(stderr, "PROBE soft shape frame: %d %d %d %d\n", fr[0], fr[1], fr[2], fr[3]);
+         expect("parity: soft shape frame skips a subtracted margin", frame);
+         // The scan is bounded: a 2 px spot in 4000 x 3000 takes at most 4 x 14 strips; empty stops after the top edge.
+         const int big[4] = { 0, 0, 4000, 3000 }, spot[4] = { 2500, 1700, 2502, 1702 };
+         int calls = 0, got[4] = {};
+         const bool found = Scene2DNode::TrimToPainted(big, [&](const int st[4], int pp[4]) {
+            calls++;
+            pp[0] = std::max(st[0], spot[0]), pp[1] = std::max(st[1], spot[1]), pp[2] = std::min(st[2], spot[2]), pp[3] = std::min(st[3], spot[3]);
+         }, got);
+         const bool spotOk = found && got[0] == 2500 && got[1] == 1700 && got[2] == 2502 && got[3] == 1702 && calls <= 56;
+         int ecalls = 0;
+         const bool none = !Scene2DNode::TrimToPainted(big, [&](const int[4], int pp[4]) {
+            ecalls++;
+            pp[0] = pp[1] = pp[2] = pp[3] = 0;
+         }, got);
+         const int emptyR[4] = { 0, 0, 0, 0 }, small[4] = { 3, 4, 9, 7 };
+         const bool edges = !Scene2DNode::TrimToPainted(emptyR, [](const int st[4], int pp[4]) { std::copy(st, st + 4, pp); }, got) &&
+                            Scene2DNode::TrimToPainted(small, [](const int st[4], int pp[4]) { std::copy(st, st + 4, pp); }, got) && got[0] == 3 &&
+                            got[1] == 4 && got[2] == 9 && got[3] == 7;
+         fprintf(stderr, "PROBE trim to painted: spot %d calls %d empty calls %d edges %d\n", (int)spotOk, calls, ecalls, (int)edges);
+         expect("parity: soft shape frame scan is bounded", spotOk && none && ecalls <= 14 && edges);
+         doc->RemoveLayer(vid);
+         doc->Commit();
+      }
+      // Arrowhead Concavity (PhotoCraft arrow_concavity_takes_minus_fifty_to_fifty): +50 pulls the triangle's back
+      // halfway to its tip, leaving a notch; the tip stays; old out-of-range values load clamped.
+      {
+         using Sh = Scene2DNode::Shape;
+         Layer& vl = doc->AddLayer(Kind::Vector, 0, 0);
+         const int vid = vl.id;
+         Sh l;
+         l.type = Sh::kLine;
+         l.x0 = 100, l.y0 = 200, l.x1 = 300, l.y1 = 200;   // head L = 60, back at x 300, tip at 360
+         l.fillOn = false;
+         l.strokeOn = true;
+         l.strokeC[0] = 1.0f;
+         l.width = 10.0f;
+         l.arrowE = 2;
+         l.arrowSize = 6.0f;
+         vl.shapes.push_back(l);
+         doc->Commit();
+         uint8_t a0[4] = {}, a1[4] = {}, a2[4] = {};
+         const bool flat = pixel({ vid }, 320, 200, a0) && a0[3] > 200;
+         if (Layer* vv = doc->FindLayer(vid))
+            vv->shapes[0].arrowConcave = 50.0f;
+         doc->Commit();
+         expect("arrow: Concavity 50 notches the triangle's back, the tip stays",
+                flat && pixel({ vid }, 320, 200, a1) && a1[3] < 4 && pixel({ vid }, 345, 200, a2) && a2[3] > 200);
+         doc->RemoveLayer(vid);
+         doc->Commit();
+      }
+      // Arrows under a layer transform (PhotoCraft shape.rs arrow scale tests). Infinite never bakes a transform into
+      // the item: the line stays live (ends, width, head) and the picture is the transformed outline, so what a bake
+      // would give (the path a non-uniform diagonal scale leaves, the head length an axial or reflected scale gives)
+      // is what shows. Each case: the scaled picture sampled back through the layer matrix equals the unscaled one.
+      {
+         using Sh = Scene2DNode::Shape;
+         static int sArrowFrame = 1 << 22;
+         auto render = [&](int id, std::vector<uint8_t>& rgba) { return doc->RenderSet({ id }, ++sArrowFrame, rgba) && rgba.size() >= (size_t)W * H * 4; };
+         auto alphaAt = [&](const std::vector<uint8_t>& px, float x, float y) {
+            const int ix = (int)std::lround(x), iy = (int)std::lround(y);
+            return ix < 0 || iy < 0 || ix >= W || iy >= H ? 0 : (int)px[((size_t)iy * W + ix) * 4 + 3];
+         };
+         struct Case { const char* row; float x0, y0, x1, y1, width; int head; float sx, sy, angle; };
+         const Case cases[] = {
+            { "parity: headless arrow survives nonuniform diagonal scale", 100, 100, 200, 200, 5, 0, 2, 1, 0 },
+            { "parity: headless diagonal arrow preserves geometry after nonuniform scale", 120, 80, 220, 240, 6, 0, 1, 2.5f, 0 },
+            { "parity: zero length headless arrow survives scale", 150, 150, 150, 150, 5, 0, 2, 1, 0 },
+            { "parity: headless short arrow remains editable after scaling", 150, 150, 150.5f, 150, 0.05f, 0, 0.5f, 0.5f, 0 },
+            { "parity: scale above minimum still keeps live arrow editable", 100, 150, 200, 150, 5, 2, 0.5f, 0.5f, 0 },
+            { "parity: reflected horizontal arrow uses axial scale for head length", 100, 150, 200, 150, 5, 2, -2, 1, 0 },
+            { "parity: anisotropic diagonal arrow cannot remain parametric", 100, 100, 200, 200, 5, 2, 2, 1, 0 },
+            { "parity: uniform scale preserves diagonal arrow axes", 100, 100, 160, 160, 5, 2, 2, 2, 0 },
+            { "parity: forty five degree rotation retains live arrow and geometry", 100, 150, 220, 150, 6, 2, 1, 1, 45 },
+         };
+         for (const Case& c : cases)
+         {
+            Layer& vl = doc->AddLayer(Kind::Vector, 0, 0);
+            const int vid = vl.id;
+            Sh l;
+            l.type = Sh::kLine;
+            l.x0 = c.x0, l.y0 = c.y0, l.x1 = c.x1, l.y1 = c.y1;
+            l.fillOn = false;
+            l.strokeOn = true;
+            l.width = c.width;
+            l.arrowE = c.head;
+            l.arrowSize = 6.0f;
+            vl.shapes.push_back(l);
+            doc->Commit();
+            std::vector<uint8_t> o, s;
+            float mo[6], ms[6];
+            bool ok = render(vid, o);
+            doc->LayerMatrix(*doc->FindLayer(vid), mo);
+            Layer* sl = doc->FindLayer(vid);
+            sl->sx = c.sx, sl->sy = c.sy, sl->angle = c.angle;
+            doc->Commit();
+            ok = ok && render(vid, s);
+            doc->LayerMatrix(*doc->FindLayer(vid), ms);
+            const float det = ms[0] * ms[4] - ms[1] * ms[3];
+            int covered = 0, wrong = 0;
+            for (int y = 0; ok && y < H; y += 2)
+               for (int x = 0; x < W; x += 2)
+               {
+                  // doc point -> the layer's own px -> where the unscaled layer drew it
+                  const float dx = x - ms[2], dy = y - ms[5];
+                  const float qx = (ms[4] * dx - ms[1] * dy) / det, qy = (-ms[3] * dx + ms[0] * dy) / det;
+                  const int a = alphaAt(s, (float)x, (float)y);
+                  const int b = alphaAt(o, mo[0] * qx + mo[1] * qy + mo[2], mo[3] * qx + mo[4] * qy + mo[5]);
+                  if (a > 128 || b > 128)
+                     covered++;
+                  if ((a > 128) != (b > 128) && std::abs(a - b) > 96)
+                     wrong++;
+               }
+            const Layer* after = doc->FindLayer(vid);
+            const bool live = after != nullptr && after->shapes.size() == 1 && after->shapes[0].type == Sh::kLine &&
+                              after->shapes[0].x1 == c.x1 && after->shapes[0].width == c.width && after->shapes[0].arrowE == c.head;
+            const bool empty = c.x0 == c.x1 && c.y0 == c.y1;
+            const bool same = ok && (empty || covered == 0 || wrong * 10 <= covered);
+            fprintf(stderr, "PROBE arrow scale %.2f,%.2f rot %.0f head %d: covered %d wrong %d live %d\n", c.sx, c.sy, c.angle, c.head, covered,
+                    wrong, (int)live);
+            expect(c.row, same && live);
+            doc->RemoveLayer(vid);
+            doc->Commit();
+         }
+      }
+      // Combine Shapes across layers (PhotoCraft combine_shapes_*): two 40x40 rects overlapping 20x20, the lower one
+      // moved by its layer transform. Each op merges into the top layer (its name, fill and selection), one undo step
+      // brings both back; a paint layer in the selection is left alone; a locked layer refuses without a step.
+      {
+         using Sh = Scene2DNode::Shape;
+         auto rectItem = [](float x0, float y0, float grey) {
+            Sh r;
+            r.type = Sh::kRect;
+            r.x0 = x0, r.y0 = y0, r.x1 = x0 + 40, r.y1 = y0 + 40;
+            for (int c = 0; c < 3; c++)
+               r.fillC[c] = grey;
+            return r;
+         };
+         auto coverage = [&](int id) {
+            std::vector<uint8_t> rgba;
+            if (!doc->RenderSet({ id }, ++sParFrame, rgba) || rgba.size() < (size_t)W * H * 4)
+               return -1.0f;
+            double sum = 0.0;
+            for (size_t i = 3; i < (size_t)W * H * 4; i += 4)
+               sum += rgba[i] / 255.0;
+            return (float)sum;
+         };
+         auto make = [&](int& a, int& b) {
+            Layer& la = doc->AddLayer(Kind::Vector, 0, 0);
+            la.shapes.push_back(rectItem(0, 0, 0.0f));
+            la.x += 10.0f, la.y += 10.0f;   // the layer moves it: shows at 10..50
+            a = la.id;
+            Layer& lb = doc->AddLayer(Kind::Vector, 0, a);
+            lb.name = "Rectangle 2";
+            lb.shapes.push_back(rectItem(30, 30, 0.5f));
+            b = lb.id;
+            doc->Commit();
+         };
+         const float want[4] = { 2800, 1200, 400, 2400 };
+         const std::vector<int> sel0 = sSel;
+         for (int op = 0; op < 4; op++)
+         {
+            int a = 0, b = 0;
+            make(a, b);
+            const size_t n0 = doc->Layers().size(), u0 = gUndoStack.size();
+            sSel = { a, b };
+            CombineShapes(doc, op);
+            const Layer* kb = doc->FindLayer(b);
+            const float cov = coverage(b);
+            const bool ok = doc->FindLayer(a) == nullptr && kb != nullptr && kb->name == "Rectangle 2" && kb->shapes.size() == 2 &&
+                            kb->shapes[0].fillC[0] == 0.5f && kb->shapes[1].op == op && sSel == std::vector<int>{ b } &&
+                            std::fabs(cov - want[op]) < 2.0f && gUndoStack.size() == u0 + 1;
+            printf("    combine op %d covers %.1f px (want %.0f)\n", op, cov, want[op]);
+            expect(op == 0 ? "combine shapes: Unite merges into the top layer" : op == 1 ? "combine shapes: Subtract Front Shape"
+                   : op == 2 ? "combine shapes: Intersect Shape Areas" : "combine shapes: Exclude Overlapping Shapes", ok);
+            if (!undoBack())
+               return fails;
+            expect("combine shapes: one undo brings both layers back", doc->FindLayer(a) != nullptr && doc->Layers().size() == n0);
+            doc->RemoveLayer(a);
+            doc->RemoveLayer(b);
+            doc->Commit();
+         }
+         {
+            int a = 0, b = 0;
+            make(a, b);
+            const int p = doc->AddPaintLayer();
+            sSel = { p, a, b };
+            CombineShapes(doc, 0);
+            expect("combine shapes: a selected paint layer is left alone", doc->FindLayer(p) != nullptr && doc->FindLayer(a) == nullptr &&
+                                                                               std::fabs(coverage(b) - 2800.0f) < 2.0f);
+            doc->RemoveLayer(p);
+            doc->RemoveLayer(b);
+            doc->Commit();
+         }
+         {
+            int a = 0, b = 0;
+            make(a, b);
+            doc->FindLayer(a)->lock = Scene2DNode::kLockAll;
+            const size_t u0 = gUndoStack.size();
+            sSel = { a, b };
+            CombineShapes(doc, 0);
+            const bool lockedOk = doc->FindLayer(a) != nullptr && doc->FindLayer(b)->shapes.size() == 1 && gUndoStack.size() == u0;
+            doc->FindLayer(a)->lock = 0;
+            sSel = { b };
+            const bool single = doc->CombineShapeLayers(sSel, 0) == 0 && doc->FindLayer(a) != nullptr;
+            expect("combine shapes: a locked layer refuses with no step; one layer keeps its own ops", lockedOk && single);
+            doc->RemoveLayer(a);
+            doc->RemoveLayer(b);
+            doc->Commit();
+         }
+         sSel = sel0;
+      }
+      // Align and Distribute (PhotoCraft layer_multi_cmds/align.rs): three bars 10, 20 and 30 px wide at x 0, 30, 100.
+      // Left edges step evenly; Horizontal Spacing evens the gaps (35 px); with a key object the key stays and the
+      // others sit the asked spacing away; Align to Key Object lines up on the key without moving it.
+      {
+         using Sh = Scene2DNode::Shape;
+         auto bar = [&](float x0, float w) {
+            Layer& l = doc->AddLayer(Kind::Vector, 0, 0);
+            Sh r;
+            r.type = Sh::kRect;
+            r.x0 = x0, r.y0 = 200, r.x1 = x0 + w, r.y1 = 220 + w;
+            l.shapes.push_back(r);
+            return l.id;
+         };
+         const int a = bar(0, 10), b = bar(30, 20), c = bar(100, 30);
+         doc->Commit();
+         auto left = [&](int id) {   // the shapes' left edge, as Align and Distribute measure it
+            float lo[2] = { -1, -1 }, hi[2];
+            ContentBounds(doc, id, lo, hi);
+            return lo[0];
+         };
+         auto reset = [&]() {
+            for (int id : { a, b, c })
+               if (Layer* l = doc->FindLayer(id))
+                  l->x = doc->Doc().w * 0.5f, l->y = doc->Doc().h * 0.5f;
+            doc->Commit();
+         };
+         const std::vector<int> sel0 = sSel;
+         const int to0 = sAlignTo;
+         const float gap0 = sDistSpacing;
+         const bool hadSel = doc->HasSelection();
+         if (hadSel)
+            doc->Deselect();
+         sAlignTo = 0;
+         sSel = { a, b, c };
+         Distribute(doc, 0);
+         expect("distribute: left edges step evenly, the outer two stay", about(left(a), 0) && about(left(b), 50) && about(left(c), 100));
+         reset();
+         Distribute(doc, 6);
+         expect("distribute: Horizontal Spacing evens the gaps", about(left(a), 0) && about(left(b), 45) && about(left(c), 100));
+         reset();
+         sAlignTo = 2;
+         sDistSpacing = 5.0f;
+         sSel = { a, c, b };   // b is the key object (the active layer)
+         Distribute(doc, 6);
+         expect("distribute: spacing round a key object keeps the key, others 5 px away", about(left(b), 30) && about(left(a), 15) && about(left(c), 55));
+         reset();
+         sSel = { a, b, c };
+         Align(doc, 0);
+         expect("align: to a key object, it stays and the others line up on it", about(left(c), 100) && about(left(a), 100) && about(left(b), 100));
+         reset();
+         sAlignTo = 1;
+         Align(doc, 2);
+         expect("align: to the canvas, right edges meet the canvas edge", about(left(a), doc->Doc().w - 10.0f) && about(left(c), doc->Doc().w - 30.0f));
+         sAlignTo = to0;
+         sDistSpacing = gap0;
+         sSel = sel0;
+         for (int id : { a, b, c })
+            doc->RemoveLayer(id);
+         doc->Commit();
+      }
+      // Eyedropper sample box (PhotoCraft sample_zoom_box_tests): at 100 % a 3 by 3 is x-1..x+2, a 5 by 5
+      // x-2..x+3; at 50 % a 3 by 3 covers 8 x 8; above 100 % and without a zoom it is the centred square;
+      // a point is one pixel at every zoom; a far zoomed out box is capped and clipped.
+      {
+         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+         expect("pick box 3 at 100%", Scene2DNode::PickBox(200, 200, 3, 1.0f, 400, 400, x0, y0, x1, y1) &&
+                x0 == 199 && x1 == 203 && y0 == 199 && y1 == 203);
+         expect("pick box 5 at 100%", Scene2DNode::PickBox(200, 200, 5, 1.0f, 400, 400, x0, y0, x1, y1) &&
+                x0 == 198 && x1 == 204);
+         expect("pick box 3 at 50% is 8x8", Scene2DNode::PickBox(200, 200, 3, 0.5f, 400, 400, x0, y0, x1, y1) &&
+                x1 - x0 == 8 && y1 - y0 == 8 && x0 <= 200 && x1 > 200);
+         for (float z : { 2.0f, 3.125f, 128.0f, 0.0f })
+            expect("pick box centred above 100%", Scene2DNode::PickBox(200, 200, 3, z, 400, 400, x0, y0, x1, y1) &&
+                   x0 == 199 && x1 == 202);
+         for (float z : { 0.0f, 0.05f, 0.5f, 1.0f, 4.0f })
+            expect("pick point is one pixel", Scene2DNode::PickBox(200, 200, 1, z, 400, 400, x0, y0, x1, y1) &&
+                   x0 == 200 && x1 == 201);
+         expect("pick box far out is capped", Scene2DNode::PickBox(50000, 50000, 101, 0.01f, 100000, 100000, x0, y0, x1, y1) &&
+                x1 - x0 <= Scene2DNode::kPickBoxMax && y1 - y0 <= Scene2DNode::kPickBoxMax);
+         expect("pick box clipped at the corner", Scene2DNode::PickBox(0, 0, 101, 0.01f, 400, 400, x0, y0, x1, y1) &&
+                x0 == 0 && y0 == 0 && x1 == 400 && y1 == 400);
+      }
+      // Mesh warp split (PhotoCraft warp_split_default_grid_tests and warp_remove_split_default_grid_tests): the
+      // 400 x 300 box at 200,150. The Default grid's one-way split keeps the thirds across its line only.
+      {
+         using WG = Scene2DNode::WarpGrid;
+         const float box[8] = { 200, 150, 600, 150, 600, 450, 200, 450 };
+         auto fresh = [&](WG& m, WG& r) { m = WG(); Scene2DNode::WarpGridRest(m, box); r = m; };
+         auto cols = [](const WG& g) { std::vector<float> v; for (int i = 0; i < g.Nx(); i++) v.push_back(g.pts[i * 2]); return v; };
+         auto rows = [](const WG& g) { std::vector<float> v; for (int j = 0; j < g.Ny(); j++) v.push_back(g.pts[(size_t)j * g.Nx() * 2 + 1]); return v; };
+         auto nearVec = [](const std::vector<float>& got, std::vector<float> want) {
+            if (got.size() != want.size())
+               return false;
+            for (size_t i = 0; i < got.size(); i++)
+               if (std::fabs(got[i] - want[i]) > 0.05f)
+                  return false;
+            return true;
+         };
+         auto split = [&](WG& m, WG& r, float x, float y, int how) {
+            float st[2] = { 0, 0 };
+            return Scene2DNode::WarpGridParam(m, x, y, st[0], st[1]) && Scene2DNode::SplitWarpGrid(m, r, st[0], st[1], how);
+         };
+         const std::vector<float> tx = { 200.0f, 200.0f + 400.0f / 3.0f, 200.0f + 800.0f / 3.0f, 600.0f };
+         const std::vector<float> ty = { 150, 250, 350, 450 };
+         WG m, r;
+         fresh(m, r);
+         expect("warp split H of the Default grid", split(m, r, 400, 320, Scene2DNode::kWarpSplitH) &&
+                nearVec(cols(m), tx) && nearVec(rows(m), { 150, 320, 450 }) && nearVec(rows(r), { 150, 320, 450 }));
+         expect("warp split of a split grid adds only its line", split(m, r, 300, 200, Scene2DNode::kWarpSplitV) &&
+                nearVec(cols(m), { tx[0], 300, tx[1], tx[2], tx[3] }) && nearVec(rows(m), { 150, 320, 450 }));
+         fresh(m, r);
+         expect("warp split V of the Default grid", split(m, r, 300, 200, Scene2DNode::kWarpSplitV) &&
+                nearVec(cols(m), { 200, 300, 600 }) && nearVec(rows(m), ty));
+         expect("removing the only V split gives the Default grid back", split(m, r, 300, 300, Scene2DNode::kWarpSplitRemove) &&
+                nearVec(cols(m), tx) && nearVec(rows(m), ty) && m.deflt);
+         fresh(m, r);
+         expect("warp split crosswise keeps both thirds", split(m, r, 300, 320, Scene2DNode::kWarpSplitCross) &&
+                nearVec(cols(m), { tx[0], 300, tx[1], tx[2], tx[3] }) && nearVec(rows(m), { 150, 250, 320, 350, 450 }));
+         fresh(m, r);
+         split(m, r, 400, 320, Scene2DNode::kWarpSplitH);
+         expect("removing the only H split gives the Default grid back", split(m, r, 400, 330, Scene2DNode::kWarpSplitRemove) &&
+                m.Nx() == 4 && m.Ny() == 4 && nearVec(rows(m), ty) && m.deflt);
+         // A 4 x 4 grid that is not the Default one: a horizontal split keeps every section.
+         fresh(m, r);
+         m.deflt = r.deflt = false;
+         expect("warp split H of another grid keeps its rows", split(m, r, 400, 320, Scene2DNode::kWarpSplitH) &&
+                nearVec(rows(m), { 150, 250, 320, 350, 450 }));
+         // A moved point on a row third is kept by the split (nothing is lost); the plain third goes.
+         fresh(m, r);
+         m.pts[(1 * 4 + 1) * 2 + 1] += 20.0f;
+         expect("an edited third survives the split", split(m, r, 400, 400, Scene2DNode::kWarpSplitH) && m.Ny() == 4 &&
+                std::fabs(m.pts[(1 * 4 + 1) * 2 + 1] - 270.0f) < 0.05f);
+         // A new line lies on the bilinear pieces either side, so the picture does not change.
+         fresh(m, r);
+         m.pts[(0 * 4 + 3) * 2] += 60.0f;   // top right corner pulled right
+         m.deflt = r.deflt = false;
+         Scene2DNode::SplitWarpGrid(m, r, 5.0f / 6.0f, 0.5f, Scene2DNode::kWarpSplitV);   // the middle of the last column
+         expect("a split line keeps the picture", m.Nx() == 5 && std::fabs(m.pts[3 * 2] - (tx[2] + 660.0f) * 0.5f) < 0.05f &&
+                std::fabs(r.pts[3 * 2] - (tx[2] + tx[3]) * 0.5f) < 0.05f);
+         // The whole Default grid bent before a split: removing the split gives the bent grid back as it was.
+         {
+            fresh(m, r);
+            m.pts[1 * 2 + 1] -= 40.0f;
+            m.pts[(4 + 2) * 2] += 25.0f;
+            const WG bent = m;
+            const bool did = split(m, r, 400, 320, Scene2DNode::kWarpSplitH);
+            float st[2] = { 0.5f, 0.0f };
+            for (size_t j = 0; j < m.vs.size(); j++)
+               if (std::fabs(m.vs[j] - (320.0f - 150.0f) / 300.0f) < 0.02f)
+                  st[1] = m.vs[j];
+            const bool back = did && Scene2DNode::SplitWarpGrid(m, r, st[0], st[1], Scene2DNode::kWarpSplitRemove);
+            bool same = back && m.Nx() == bent.Nx() && m.Ny() == bent.Ny() && m.pts.size() == bent.pts.size();
+            for (size_t i = 0; same && i < m.pts.size(); i++)
+            {
+               same = std::fabs(m.pts[i] - bent.pts[i]) < 0.05f;
+               if (!same)
+                  fprintf(stderr, "PROBE bent default grid: pt %zu got %.2f want %.2f\n", i, m.pts[i], bent.pts[i]);
+            }
+            fprintf(stderr, "PROBE bent default grid: split %d removed %d same %d (%dx%d)\n", (int)did, (int)back, (int)same, m.Nx(), m.Ny());
+            expect("parity: a bent default grid comes back bent", same);
+         }
+         // The grid stops at kWarpLinesMax lines a side.
+         fresh(m, r);
+         for (int k = 1; k < 40; k++)
+            split(m, r, 200 + k * 10.0f, 300, Scene2DNode::kWarpSplitV);
+         expect("warp grid lines are capped", m.Nx() == Scene2DNode::kWarpLinesMax && r.Nx() == m.Nx());
+      }
+      // Mesh warp with a pixel mask and a selection (PhotoCraft linked_mask_with_a_selection_warps_only_the_selected_
+      // region): the selected box moves 50 px down with its mask; where it left reads clear and revealed; the
+      // unselected part of the mask stays with the unselected pixels.
+      {
+         using WG = Scene2DNode::WarpGrid;
+         const float red[3] = { 1.0f, 0.0f, 0.0f };
+         const int id = doc->AddPaintLayer();
+         doc->SelectRect(10, 10, 40, 30, Scene2DNode::kSelNew, 0.0f, false);
+         doc->FillPixels(id, red, 1.0f);
+         doc->SelectRect(10, 10, 20, 30, Scene2DNode::kSelNew, 0.0f, false);   // hidden, selected
+         doc->SelectRect(30, 10, 40, 30, Scene2DNode::kSelAdd, 0.0f, false);   // hidden, not selected
+         const bool masked = doc->MaskHideSelection(id);
+         doc->SelectRect(10, 10, 30, 30, Scene2DNode::kSelNew, 0.0f, false);
+         doc->Commit();
+         const Layer* l = doc->FindLayer(id);
+         const std::vector<std::string> from = l->tiles, mfrom = l->mtiles;
+         const float c[8] = { 10, 10, 30, 10, 30, 30, 10, 30 };
+         WG rest;
+         Scene2DNode::WarpGridRest(rest, c);
+         WG mv = rest;
+         for (int k = 0; k < mv.Count(); k++)
+            mv.pts[k * 2 + 1] += 50.0f;
+         const bool warped = doc->MeshWarp(id, from, mv, true, false, &rest, &mfrom);
+         std::vector<uint8_t> px, mk;
+         int pw = 0, ph = 0;
+         doc->ReadPaint(id, px, pw, ph);
+         const bool hasMask = doc->MaskInDoc(id, mk);
+         auto alphaAt = [&](int x, int y) { return pw > x && ph > y ? (int)px[((size_t)(ph - 1 - y) * pw + x) * 4 + 3] : -1; };
+         auto maskAt = [&](int x, int y) { return hasMask ? (int)mk[(size_t)(doc->Doc().h - 1 - y) * (size_t)doc->Doc().w + x] : -1; };
+         fprintf(stderr, "PROBE warp mask: masked %d warped %d moved a %d m %d/%d vacated a %d m %d still a %d m %d copied m %d\n",
+                 (int)masked, (int)warped, alphaAt(25, 65), maskAt(15, 65), maskAt(25, 65), alphaAt(15, 15), maskAt(15, 15),
+                 alphaAt(35, 15), maskAt(35, 15), maskAt(35, 65));
+         expect("parity: a linked mask with a selection warps only the selected region",
+                masked && warped && alphaAt(25, 65) > 250 && maskAt(15, 65) < 5 && maskAt(25, 65) > 250 && alphaAt(15, 15) < 5 &&
+                maskAt(15, 15) > 250 && alphaAt(35, 15) > 250 && maskAt(35, 15) < 5 && maskAt(35, 65) > 250);
+         doc->RemoveLayer(id);
+         doc->Deselect();
+         doc->Commit();
+      }
+      // A mesh warp shrinking a 1 px checkerboard 4x reads its even grey, not aliased black and white (PhotoCraft
+      // a_shrinking_mesh_warp_is_prefiltered).
+      {
+         using WG = Scene2DNode::WarpGrid;
+         const int DW = doc->Doc().w, DH = doc->Doc().h;
+         const int id = doc->AddPaintLayer();
+         const float blk[3] = { 0.0f, 0.0f, 0.0f }, wht[3] = { 1.0f, 1.0f, 1.0f };
+         doc->SelectRect(10, 10, 170, 170, Scene2DNode::kSelNew, 0.0f, false);
+         doc->FillPixels(id, blk, 1.0f);
+         std::vector<uint8_t> region((size_t)DW * DH, 0);
+         for (int y = 10; y < 170 && y < DH; y++)
+            for (int x = 10; x < 170 && x < DW; x++)
+               region[(size_t)(DH - 1 - y) * DW + x] = (x + y) % 2 == 0 ? 255 : 0;   // selection rows are bottom first
+         doc->CombineSelection(region, Scene2DNode::kSelNew);
+         const float s60 = doc->SelectionAt(60, 60), s61 = doc->SelectionAt(61, 60);
+         const bool filled = doc->FillPixels(id, wht, 1.0f);
+         fprintf(stderr, "PROBE mesh prefilter fill: sel(60,60) %.2f sel(61,60) %.2f filled %d\n", s60, s61, (int)filled);
+         doc->Deselect();
+         doc->Commit();
+         const std::vector<std::string> from = doc->FindLayer(id)->tiles;
+         const float c[8] = { 10, 10, 170, 10, 170, 170, 10, 170 };
+         WG rest;
+         Scene2DNode::WarpGridRest(rest, c);
+         WG mv = rest;
+         for (int k = 0; k < mv.Count(); k++)
+         {
+            mv.pts[k * 2] = 10.0f + (mv.pts[k * 2] - 10.0f) * 0.25f;
+            mv.pts[k * 2 + 1] = 10.0f + (mv.pts[k * 2 + 1] - 10.0f) * 0.25f;
+         }
+         std::vector<uint8_t> px;
+         int pw = 0, ph = 0;
+         if (doc->ReadPaint(id, px, pw, ph) && pw > 100 && ph > 100)
+         {
+            const uint8_t* a = &px[((size_t)(ph - 1 - 60) * pw + 60) * 4];
+            const uint8_t* b = &px[((size_t)(ph - 1 - 60) * pw + 61) * 4];
+            fprintf(stderr, "PROBE mesh prefilter before: %dx%d (60,60) %d %d %d %d (61,60) %d %d %d %d\n", pw, ph, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+         }
+         const bool warped = doc->MeshWarp(id, from, mv, true, false, &rest);
+         doc->ReadPaint(id, px, pw, ph);
+         int lo = 255, hi = 0;
+         for (int y = 18; y < 42 && y < ph; y++)
+            for (int x = 18; x < 42 && x < pw; x++)
+            {
+               const int v = px[((size_t)(ph - 1 - y) * pw + x) * 4];
+               lo = std::min(lo, v);
+               hi = std::max(hi, v);
+            }
+         if (!warped || hi - lo >= 60 || lo < 70 || hi > 185)
+            fprintf(stderr, "PROBE mesh prefilter: warped %d lo %d hi %d alpha(30,30) %d rest %d pts %zu\n", (int)warped, lo, hi,
+                    pw > 30 && ph > 30 ? (int)px[((size_t)(ph - 1 - 30) * pw + 30) * 4 + 3] : -1, rest.Count(), rest.pts.size());
+         expect("parity: a shrinking mesh warp is prefiltered", warped && hi >= lo && hi - lo < 60 && lo >= 70 && hi <= 185);
+         doc->RemoveLayer(id);
+         doc->Commit();
+      }
+      // Link Layers (PhotoCraft layer_multi_cmds tests): group ids, toggles, Select Linked, linked moves, duplicates.
+      {
+         doc->Deselect();
+         doc->Commit();
+         std::vector<uint8_t> px4((size_t)16 * 4, 255);
+         auto mk = [&](int x, int y) { return doc->AddFileLayer(0, "Link", x, y, 4, 4, px4); };
+         auto grp = [&](int id) { const Layer* l = doc->FindLayer(id); return l != nullptr ? l->link : (uint64_t)0; };
+         // A file layer stores its centre: the 4 x 4 test layers' corners are 2 px up-left of it.
+         auto at = [&](int id) { const Layer* l = doc->FindLayer(id); return l != nullptr ? ImVec2(l->x - 2.0f, l->y - 2.0f) : ImVec2(-1.0f, -1.0f); };
+         auto same = [](ImVec2 a, float x, float y) { return std::fabs(a.x - x) < 0.01f && std::fabs(a.y - y) < 0.01f; };
+         auto stored = [&](std::vector<uint64_t> g) {
+            std::vector<int> ids;
+            for (uint64_t k : g)
+            {
+               ids.push_back(mk(0, 0));
+               doc->FindLayer(ids.back())->link = k;
+            }
+            return ids;
+         };
+         auto members = [&](uint64_t g) { int n = 0; for (const Layer& l : doc->Layers()) n += g != 0 && l.link == g ? 1 : 0; return n; };
+         // Link the given layers as a fresh group: one history step, every one in it and nobody else.
+         auto fresh = [&](std::vector<int> ids, bool& ok) {
+            sSel = ids;
+            const size_t u0 = gUndoStack.size();
+            const bool linked = LinkSelected(doc, -1);
+            const uint64_t g = grp(ids[0]);
+            bool all = g != 0;
+            for (int id : ids) all = all && grp(id) == g;
+            ok = ok && linked && all && gUndoStack.size() == u0 + 1 && members(g) == (int)ids.size();
+            return g;
+         };
+         auto clear = [&](std::vector<int> ids) { for (int id : ids) doc->RemoveLayer(id, false); doc->Commit(); };
+         const uint64_t kTop = UINT64_MAX;
+         {
+            bool ok = true;
+            std::vector<int> ids = stored({ 0, 0, 0, 0 });
+            const uint64_t g1 = fresh({ ids[0], ids[1] }, ok), g2 = fresh({ ids[2], ids[3] }, ok);
+            sSel = { ids[2], ids[3] };
+            const bool off = !LinkSelected(doc, -1);
+            fprintf(stderr, "PROBE link groups: g1 %llu g2 %llu off %d\n", (unsigned long long)g1, (unsigned long long)g2, (int)off);
+            expect("parity: link layers assigns working groups",
+                   ok && g1 == 1 && g2 == 2 && off && grp(ids[2]) == 0 && grp(ids[3]) == 0 && grp(ids[0]) == 1 && grp(ids[1]) == 1);
+            clear(ids);
+         }
+         {
+            bool ok = true;
+            std::vector<int> ids = stored({ kTop, 0 });
+            const uint64_t g = fresh(ids, ok);
+            sSel = ids;
+            const bool off = !LinkSelected(doc, -1) && grp(ids[0]) == 0 && grp(ids[1]) == 0;
+            const uint64_t again = fresh(ids, ok);
+            clear(ids);
+            ids = stored({ kTop, kTop, 0, 0 });
+            const uint64_t h = fresh({ ids[2], ids[3] }, ok);
+            expect("parity: link layers beside a maximal stored group",
+                   ok && g != kTop && off && again == 1 && h != kTop && grp(ids[0]) == kTop && grp(ids[1]) == kTop);
+            clear(ids);
+         }
+         {
+            bool ok = true;
+            std::vector<int> ids = stored({ kTop - 1, kTop - 1, 0, 0, 0, 0 });
+            const uint64_t g = fresh({ ids[2], ids[3] }, ok), h = fresh({ ids[4], ids[5] }, ok);
+            expect("parity: link layers near the maximum", ok && g == kTop && h != kTop && h != kTop - 1);
+            clear(ids);
+         }
+         {
+            bool ok = true;
+            std::vector<int> ids = stored({ 0, 0, kTop, kTop });
+            const uint64_t g = fresh({ ids[0], ids[1] }, ok);
+            expect("parity: link layers never reuses a group when the largest id is u64 max",
+                   ok && g == 1 && grp(ids[2]) == kTop && grp(ids[3]) == kTop);
+            clear(ids);
+         }
+         {
+            // 0 is "not linked" here, so the stored top groups are the five highest and the two lowest ids.
+            const uint64_t top[] = { kTop, kTop - 1, kTop - 2, 1, 2 };
+            std::vector<uint64_t> st;
+            for (uint64_t t : top) { st.push_back(t); st.push_back(t); }
+            for (int k = 0; k < 4; k++) st.push_back(0);
+            bool ok = true;
+            std::vector<int> ids = stored(st);
+            const size_t n = st.size() - 4;
+            const uint64_t g = fresh({ ids[n], ids[n + 1] }, ok), h = fresh({ ids[n + 2], ids[n + 3] }, ok);
+            bool kept = true, clash = false;
+            for (size_t i = 0; i < 5; i++)
+            {
+               kept = kept && grp(ids[2 * i]) == top[i] && grp(ids[2 * i + 1]) == top[i];
+               clash = clash || g == top[i] || h == top[i];
+            }
+            const std::vector<int> with = doc->LinkedWith({ ids[n] });
+            expect("parity: link layers when every group is huge",
+                   ok && !clash && g != h && kept && with.size() == 2 && with[0] == ids[n] && with[1] == ids[n + 1]);
+            clear(ids);
+         }
+         {
+            bool ok = true;
+            std::vector<int> ids = stored({ kTop, kTop, 0 });
+            sSel = { ids[0], ids[1] };
+            const bool off = !LinkSelected(doc, -1) && grp(ids[0]) == 0 && grp(ids[1]) == 0;
+            Undo();
+            doc = FindDoc();
+            if (doc == nullptr)
+               return fails;
+            const bool back = grp(ids[0]) == kTop && grp(ids[1]) == kTop;
+            fresh(ids, ok);
+            expect("parity: unlink a maximal stored group", off && back && ok);
+            clear(ids);
+         }
+         {
+            // Explicit Link on a linked pair and Unlink on unlinked layers are no edit at all.
+            const int a = mk(0, 0), b = mk(20, 20), c = mk(50, 50);
+            doc->Commit();
+            sSel = { a };
+            const bool noneAlone = doc->LinkedWith(sSel).empty() && !SelectLinked(doc);
+            sSel = { a, b };
+            const bool on = LinkSelected(doc, -1);
+            const size_t u0 = gUndoStack.size();
+            const bool repeat = LinkSelected(doc, 1) && gUndoStack.size() == u0;
+            sSel = { c };
+            const bool unlinkNone = !LinkSelected(doc, 0) && gUndoStack.size() == u0;
+            SelectOnly(a);
+            Nudge(doc, 5.0f, 3.0f);
+            const bool moved = same(at(a), 5, 3) && same(at(b), 25, 23) && same(at(c), 50, 50);
+            Undo();
+            doc = FindDoc();
+            if (doc == nullptr)
+               return fails;
+            const bool undone = same(at(a), 0, 0) && same(at(b), 20, 20);
+            SelectOnly(a);
+            const bool picked = SelectLinked(doc) && sSel.size() == 2 && Selected(a) && Selected(b) && sSel.back() == a;
+            sSel = { a, b, c };
+            Nudge(doc, -1.0f, 0.0f);
+            const bool all = same(at(c), 49, 50) && same(at(a), -1, 0) && same(at(b), 19, 20);
+            sSel = { a, b };
+            const bool toggledOff = !LinkSelected(doc, -1) && grp(a) == 0 && grp(b) == 0;
+            fprintf(stderr, "PROBE linked move: on %d repeat %d none %d moved %d undone %d picked %d all %d off %d\n", (int)on, (int)repeat,
+                    (int)unlinkNone, (int)moved, (int)undone, (int)picked, (int)all, (int)toggledOff);
+            expect("parity: linked layers move together and undo",
+                   noneAlone && on && repeat && unlinkNone && moved && undone && picked && all && toggledOff);
+            expect("parity: select linked layers requires a linked selection", noneAlone);
+            clear({ a, b, c });
+         }
+         {
+            const int a = mk(0, 0), b = mk(20, 20), other = mk(50, 50);
+            doc->Commit();
+            sSel = { a, b };
+            LinkSelected(doc, -1);
+            sSel = { a, other };
+            const size_t u0 = gUndoStack.size();
+            const bool sel = SelectLinked(doc) && sSel == std::vector<int>({ a, b }) && Active(doc) != nullptr && Active(doc)->id == b &&
+                             gUndoStack.size() == u0;
+            bool keeps = true;
+            for (int act : { a, b })
+               for (int k = 0; k < 2; k++)
+               {
+                  if (k == 0)
+                     SelectOnly(act);
+                  keeps = keeps && SelectLinked(doc) && sSel.size() == 2 && Active(doc) != nullptr && Active(doc)->id == act &&
+                          gUndoStack.size() == u0;
+               }
+            expect("parity: select linked layers excludes an unlinked active layer", sel && doc->FindLayer(other) != nullptr);
+            expect("parity: select linked layers preserves a linked active layer", keeps);
+            clear({ a, b, other });
+         }
+         {
+            // Duplicates: a lone copy joins its original's group; copies of a linked pair get a group of their own and
+            // move only each other; a lone copy beside an unlinked layer has nothing to stay linked to.
+            const int a = mk(0, 0), b = mk(20, 20), c = mk(50, 50);
+            doc->Commit();
+            sSel = { a, b };
+            LinkSelected(doc, -1);
+            const uint64_t g = grp(a);
+            SelectOnly(a);
+            sPending.what = Pending::Duplicate;
+            RunPending(doc);
+            const int lone = sSel.empty() ? 0 : sSel.back();
+            const bool joins = lone != a && lone != 0 && grp(lone) == g && members(g) == 3;
+            doc->RemoveLayer(lone, false);
+            sSel = { a, b };
+            sPending.what = Pending::Duplicate;
+            RunPending(doc);
+            const std::vector<int> pair = sSel;
+            const uint64_t f = pair.size() == 2 ? grp(pair[0]) : 0;
+            const bool own = pair.size() == 2 && f != 0 && f != g && grp(pair[1]) == f && grp(a) == g && grp(b) == g;
+            bool partner = false;
+            if (own)
+            {
+               SelectOnly(pair[0]);
+               Nudge(doc, 3.0f, 0.0f);
+               partner = same(at(pair[1]), 23, 20) && same(at(a), 0, 0) && same(at(b), 20, 20);
+            }
+            for (int id : pair)
+               doc->RemoveLayer(id, false);
+            sSel = { a, c };
+            sPending.what = Pending::Duplicate;
+            RunPending(doc);
+            const std::vector<int> two = sSel;
+            const bool apart = two.size() == 2 && grp(two[0]) == 0 && grp(two[1]) == 0 && grp(a) == g && grp(b) == g && grp(c) == 0;
+            for (int id : two)
+               doc->RemoveLayer(id, false);
+            // Layer via Copy of one linked layer (a pixel selection on a paint layer) and an Alt-drop copy go the
+            // same way as a lone duplicate.
+            const int pa = doc->AddPaintLayer();
+            const int pb = doc->AddPaintLayer();
+            const float white[3] = { 1.0f, 1.0f, 1.0f };
+            doc->SelectRect(0, 0, 10, 10, Scene2DNode::kSelNew, 0.0f, false);
+            doc->FillPixels(pa, white, 1.0f);
+            sSel = { pa, pb };
+            LinkSelected(doc, -1);
+            const uint64_t pg = grp(pa);
+            SelectOnly(pa);
+            const size_t n0 = doc->Layers().size();
+            const int via = SelectionToLayer(doc, false);
+            const bool viaOk = via != 0 && doc->Layers().size() == n0 + 1 && grp(via) == pg && grp(pa) == pg && grp(pb) == pg;
+            doc->Deselect();
+            fprintf(stderr, "PROBE link duplicates: joins %d own %d partner %d apart %d via %d\n", (int)joins, (int)own, (int)partner,
+                    (int)apart, (int)viaOk);
+            expect("parity: duplicating one linked layer keeps the copy in its link group", joins && apart);
+            expect("parity: duplicating a linked pair links the copies to each other", own && partner);
+            expect("parity: layer via copy of one linked layer keeps the copy in its link group", viaOk);
+            expect("parity: copy dragging linked layers relinks the copies", joins && own);
+            clear({ a, b, c, pa, pb, via });
+         }
+      }
+      // Crop at an angle (PhotoCraft crop_at_90_degrees_is_rotate_then_crop_in_one_step, crop_at_a_small_angle_*):
+      // the layers turn by minus the box's turn about its centre and the document takes the box's size, one step.
+      {
+         Layer& l = doc->AddLayer(Kind::Vector, 0, 0);
+         Scene2DNode::Shape r;
+         r.type = Scene2DNode::Shape::kRect;
+         r.x0 = 0, r.y0 = 0, r.x1 = 40, r.y1 = 20;
+         l.shapes.push_back(r);
+         const int id = l.id;
+         doc->Commit();
+         auto centre = [&](int lid, float& cx, float& cy) {
+            const Layer* q = doc->FindLayer(lid);
+            float bw = 1, bh = 1, m[6];
+            if (q == nullptr || !doc->LayerBox(*q, bw, bh))
+               return false;
+            doc->LayerMatrix(*q, m);
+            cx = m[0] * bw * 0.5f + m[1] * bh * 0.5f + m[2];
+            cy = m[3] * bw * 0.5f + m[4] * bh * 0.5f + m[5];
+            return true;
+         };
+         float c0[2] = { 0, 0 };
+         centre(id, c0[0], c0[1]);
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Crop document");
+         doc->CropRotated(W * 0.5f, H * 0.5f, (float)H, (float)W, 90.0f);
+         float c1[2] = { 0, 0 };
+         const Layer* t = doc->FindLayer(id);
+         expect("crop at 90 turns the document", doc->Doc().w == H && doc->Doc().h == W);
+         expect("crop at 90 turns the layer back", t != nullptr && std::fabs(std::remainder(t->angle + 90.0f, 360.0f)) < 0.01f);
+         expect("crop at 90 keeps the layer about the centre", centre(id, c1[0], c1[1]) &&
+                about(c1[0], H * 0.5f + (c0[1] - H * 0.5f)) && about(c1[1], W * 0.5f - (c0[0] - W * 0.5f)));
+         expect("crop at an angle is one undo step", undoBack() && gUndoStack.size() == undo0 && doc->Doc().w == W && doc->Doc().h == H);
+         PushUndoCheckpoint("Crop document");
+         doc->CropRotated(W * 0.5f, H * 0.5f, (float)W, (float)H, 3.0f);
+         expect("crop at a small angle keeps the frame size", doc->Doc().w == W && doc->Doc().h == H);
+         undoBack();
+         // Trim on the top-left colour: a white ground with a red square in it trims to the square; one undo step.
+         {
+            const float white[3] = { 1, 1, 1 }, red[3] = { 1, 0, 0 };
+            const int g = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(g, white, 1.0f);
+            doc->SelectRect(40, 30, 80, 70, Scene2DNode::kSelNew, 0, false);
+            doc->FillPixels(g, red, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            const size_t u0 = gUndoStack.size();
+            const bool cut = TrimByCornerColour(doc, false);
+            const int tw = doc->Doc().w, th = doc->Doc().h;
+            if (!(cut && tw == 40 && th == 40))
+               fprintf(stderr, "PROBE trim colour: cut %d -> %d x %d\n", (int)cut, tw, th);
+            expect("parity: trim on the top-left colour cuts the edges of that colour", cut && tw == 40 && th == 40);
+            expect("parity: trim on the top-left colour is one undo step", undoBack() && gUndoStack.size() == u0 && doc->Doc().w == W && doc->Doc().h == H);
+            doc->SelectAll();
+            doc->FillPixels(g, white, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            expect("parity: trim on one colour everywhere leaves the picture alone", !TrimByCornerColour(doc, true) && doc->Doc().w == W);
+            doc->RemoveLayer(g);
+            doc->Commit();
+         }
+         sCropAngle = 0.0f;
+         expect("straighten levels a line", std::fabs(StraightenAngle(0, 0, 100, 10) - 5.71f) < 0.05f &&
+                std::fabs(StraightenAngle(0, 0, -10, 100) - std::remainder(95.71f, 90.0f)) < 0.05f);
+         if (doc->FindLayer(id) != nullptr)
+         {
+            doc->RemoveLayer(id);
+            doc->Commit();
+         }
+      }
+      // Perspective Crop size (PhotoCraft perspective_crop_size_tests, an 800 x 500 image): a skewed quad shows
+      // a 731 x 588 rectangle, one past the canvas falls back to its longest edges, a rectangle is its own size,
+      // and one given side keeps the mean-edge proportions.
+      {
+         const float skew[8] = { 100, 50, 700, 80, 760, 450, 40, 420 };
+         const float past[8] = { 100, 50, 872, 50, 872, 550, 100, 450 };
+         const float rect[8] = { 100, 50, 700, 50, 700, 450, 100, 450 };
+         const float cross[8] = { 100, 50, 700, 450, 700, 50, 100, 450 };
+         int w = 0, h = 0;
+         expect("perspective crop: skewed quad free size", Scene2DNode::PerspectiveCropSize(skew, 400, 250, 0, 0, w, h) &&
+                std::abs(w - 731) <= 1 && std::abs(h - 588) <= 1);
+         expect("perspective crop: quad past the canvas", Scene2DNode::PerspectiveCropSize(past, 400, 250, 0, 0, w, h) && w == 778 && h == 500);
+         expect("perspective crop: a rectangle keeps its size", Scene2DNode::PerspectiveCropSize(rect, 400, 250, 0, 0, w, h) && w == 600 && h == 400);
+         expect("perspective crop: width alone", Scene2DNode::PerspectiveCropSize(skew, 400, 250, 661, 0, w, h) && w == 661 && h == 375);
+         expect("perspective crop: height alone", Scene2DNode::PerspectiveCropSize(skew, 400, 250, 0, 375, w, h) && w == 661 && h == 375);
+         expect("perspective crop: a crossed quad is refused", !Scene2DNode::PerspectiveCropSize(cross, 400, 250, 0, 0, w, h));
+         // A click or two off a rectangle keeps it near its edges, and one pixel of click error near the parallel-sides
+         // limit cannot swing the proportions: both sides of it keep the longest edges (PhotoCraft size tests).
+         {
+            bool near = true;
+            for (float e : { 0.25f, 0.5f, 1.0f, 2.0f })
+            {
+               const float qa[8] = { 100, 50, 700 + e, 50, 700, 450 + e, 100 - e, 450 };
+               const float qb[8] = { 100, 50, 700 + e, 50 + e, 700, 450 + e, 100 - e, 450 };
+               for (const float* q : { qa, qb })
+               {
+                  const bool ok = Scene2DNode::PerspectiveCropSize(q, 400, 250, 0, 0, w, h) && std::fabs(w - 600.0f) <= 2 * e + 1 &&
+                                  std::fabs(h - 400.0f) <= 2 * e + 1;
+                  if (!ok)
+                     fprintf(stderr, "PROBE persp near: e %.2f -> %d x %d\n", e, w, h);
+                  near = near && ok;
+               }
+            }
+            expect("parity: a nearly rectangular quad stays near its edges", near);
+            bool steady = true;
+            for (float x : { 697.0f, 698.0f })
+            {
+               const float q[8] = { 100, 50, 700, 50, x, 384, 100, 450 };
+               const double lw = std::max(600.0, std::hypot(x - 100.0, 384.0 - 450.0));
+               const double lh = std::max(400.0, std::hypot(x - 700.0, 384.0 - 50.0));
+               const bool ok = Scene2DNode::PerspectiveCropSize(q, 400, 250, 0, 0, w, h) && w == (int)std::lround(lw) && h == (int)std::lround(lh);
+               if (!ok)
+                  fprintf(stderr, "PROBE persp swing: x %.0f -> %d x %d want %.1f x %.1f\n", x, w, h, lw, lh);
+               steady = steady && ok;
+            }
+            expect("parity: a pixel of click error cannot swing the proportions", steady);
+         }
+         // A layer covering the document: the quad's corners land on the new document's corners.
+         Layer& l = doc->AddLayer(Kind::Vector, 0, 0);
+         Scene2DNode::Shape r;
+         r.type = Scene2DNode::Shape::kRect;
+         r.x0 = 0, r.y0 = 0, r.x1 = (float)W, r.y1 = (float)H;
+         l.shapes.push_back(r);
+         const int id = l.id;
+         doc->Commit();
+         const float q[8] = { W * 0.1f, H * 0.1f, W * 0.9f, H * 0.15f, W * 0.95f, H * 0.9f, W * 0.05f, H * 0.85f };
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Crop document");
+         const bool ok = doc->PerspectiveCrop(q, 300, 200);
+         const Layer* t = doc->FindLayer(id);
+         float hg[9] = {};
+         bool lands = ok && t != nullptr && t->warpOn && doc->LayerHomography(*t, hg);
+         if (lands)
+         {
+            float m[6];
+            doc->LayerMatrix(*t, m);
+            // Each quad corner's box point (the plain matrix's inverse) now lands on a corner of the new document.
+            const float want[4][2] = { { 0, 0 }, { 300, 0 }, { 300, 200 }, { 0, 200 } };
+            for (int k = 0; k < 4 && lands; k++)
+            {
+               const float det = m[0] * m[4] - m[1] * m[3];
+               const float dx = q[k * 2] - m[2], dy = q[k * 2 + 1] - m[5];
+               const float bx = (m[4] * dx - m[1] * dy) / det, by = (m[0] * dy - m[3] * dx) / det;
+               const float z = hg[6] * bx + hg[7] * by + hg[8];
+               const float ox = (hg[0] * bx + hg[1] * by + hg[2]) / z, oy = (hg[3] * bx + hg[4] * by + hg[5]) / z;
+               lands = about(ox, want[k][0]) && about(oy, want[k][1]);
+            }
+         }
+         expect("perspective crop: the quad becomes the document", ok && doc->Doc().w == 300 && doc->Doc().h == 200 && lands);
+         expect("perspective crop is one undo step", undoBack() && gUndoStack.size() == undo0 && doc->Doc().w == W && doc->Doc().h == H);
+         if (doc->FindLayer(id) != nullptr)
+         {
+            doc->RemoveLayer(id);
+            doc->Commit();
+         }
+         // PhotoCraft #7557: a quad low on a strongly converging picture (its horizon crosses the canvas) is cropped,
+         // the layer reaching past the horizon resampled through it, not refused.
+         {
+            std::vector<uint8_t> red((size_t)W * H * 4);
+            for (size_t i = 0; i < red.size(); i += 4)
+            {
+               red[i] = 255;
+               red[i + 1] = red[i + 2] = 0;
+               red[i + 3] = 255;
+            }
+            const int rid = doc->AddFileLayer(0, "red", 0, 0, W, H, red);
+            doc->Commit();
+            const float kx = W / 100.0f, ky = H / 100.0f;
+            const float low[8] = { 40 * kx, 70 * ky, 60 * kx, 70 * ky, 90 * kx, 95 * ky, 10 * kx, 95 * ky };
+            const size_t u0 = gUndoStack.size();
+            PushUndoCheckpoint("Crop document");
+            const bool cropped = doc->PerspectiveCrop(low, 50, 39);
+            bool kept = false;
+            if (cropped)
+               for (const Layer& t : doc->Layers())
+               {
+                  std::vector<uint8_t> px;
+                  if (t.name == "red" && t.kind == Kind::Paint && doc->RenderLayerAlone(t.id, 0, px) && px.size() == (size_t)50 * 39 * 4)
+                  {
+                     const uint8_t* c = &px[((size_t)20 * 50 + 25) * 4];
+                     kept = c[0] == 255 && c[1] == 0 && c[2] == 0 && c[3] == 255;
+                     if (!kept)
+                        fprintf(stderr, "PROBE persp horizon: (25,20) %d %d %d %d\n", c[0], c[1], c[2], c[3]);
+                  }
+               }
+            expect("parity: a quad below a horizon across the canvas keeps its content", cropped && doc->Doc().w == 50 && doc->Doc().h == 39 && kept);
+            expect("perspective crop past the horizon is one undo step", undoBack() && gUndoStack.size() == u0 && doc->Doc().w == W && doc->Doc().h == H);
+            if (doc->FindLayer(rid) != nullptr)
+            {
+               doc->RemoveLayer(rid);
+               doc->Commit();
+            }
+         }
+      }
+      // Vector tools (ai-tools Block 2). Simplify: a circle drawn as 200 anchors keeps its outline within 1 px on
+      // at most 40% of them.
+      {
+         std::vector<float> ring;
+         Scene2DNode::Shape c;
+         c.type = Scene2DNode::Shape::kPath;
+         c.closed = true;
+         for (int i = 0; i < 200; i++)
+         {
+            const float t = i * 6.2831853f / 200.0f, x = 200.0f + 100.0f * std::cos(t), y = 200.0f + 100.0f * std::sin(t);
+            ring.push_back(x);
+            ring.push_back(y);
+            for (int k = 0; k < 3; k++)
+            {
+               c.pts.push_back(x);
+               c.pts.push_back(y);
+            }
+         }
+         const bool ok = Scene2DNode::SimplifyShape(c, 1.0f);
+         expect("simplify: nodes drop 60% or more", ok && c.Anchors() * 5 <= 200 * 2);
+         expect("simplify: the outline stays within 1 px", ok && Scene2DNode::OutlineDistance(c, ring) <= 1.0f);
+         // Shape Snap: a wobbly hand circle becomes an ellipse within 2 px of the one meant; a scrawled triangle, a
+         // rectangle, a straight line, an arc and a five-point star are each recognised.
+         std::vector<float> wob;
+         for (int i = 0; i <= 120; i++)
+         {
+            const float t = i * 6.2831853f / 120.0f, r = 80.0f + 2.0f * std::sin(t * 7.0f);
+            wob.push_back(300.0f + r * std::cos(t));
+            wob.push_back(300.0f + r * std::sin(t));
+         }
+         Scene2DNode::Shape e;
+         expect("shape snap: wobbly circle -> ellipse", Scene2DNode::SnapStroke(wob, false, e) == Scene2DNode::kSnapEllipse &&
+                e.type == Scene2DNode::Shape::kEllipse && about(e.x0, 220) && about(e.y0, 220) && about(e.x1, 380) && about(e.y1, 380));
+         expect("shape snap: held on, a circle exactly", Scene2DNode::SnapStroke(wob, true, e) == Scene2DNode::kSnapEllipse &&
+                std::fabs((e.x1 - e.x0) - (e.y1 - e.y0)) < 0.01f);
+         auto scrawl = [](std::initializer_list<float> c) {
+            std::vector<float> v(c), out;
+            const size_t n = v.size() / 2;
+            for (size_t i = 0; i < n; i++)
+               for (int k = 0; k < 20; k++)
+               {
+                  const float t = k / 20.0f, j = (float)(k % 3) - 1.0f;
+                  out.push_back(v[i * 2] + (v[(i + 1) % n * 2] - v[i * 2]) * t + j * 0.7f);
+                  out.push_back(v[i * 2 + 1] + (v[(i + 1) % n * 2 + 1] - v[i * 2 + 1]) * t);
+               }
+            out.push_back(v[0]);
+            out.push_back(v[1]);
+            return out;
+         };
+         expect("shape snap: triangle", Scene2DNode::SnapStroke(scrawl({ 100, 300, 200, 100, 300, 300 }), false, e) == Scene2DNode::kSnapTriangle);
+         expect("shape snap: rectangle", Scene2DNode::SnapStroke(scrawl({ 100, 100, 300, 102, 301, 200, 99, 199 }), false, e) == Scene2DNode::kSnapRect &&
+                e.type == Scene2DNode::Shape::kRect);
+         std::vector<float> line, arc, star;
+         for (int i = 0; i < 50; i++)
+         {
+            line.push_back(10.0f + i * 4.0f);
+            line.push_back(20.0f + i * 2.0f + (float)(i % 2));
+         }
+         for (int i = 0; i < 60; i++)
+         {
+            arc.push_back(200.0f + 90.0f * std::cos(i * 3.1415926f / 60.0f));
+            arc.push_back(200.0f + 90.0f * std::sin(i * 3.1415926f / 60.0f));
+         }
+         expect("shape snap: line", Scene2DNode::SnapStroke(line, false, e) == Scene2DNode::kSnapLine && e.type == Scene2DNode::Shape::kLine);
+         expect("shape snap: arc", Scene2DNode::SnapStroke(arc, false, e) == Scene2DNode::kSnapArc);
+         std::vector<float> pts;
+         for (int i = 0; i < 10; i++)
+         {
+            const float a = i * 3.1415926f / 5.0f - 1.5707963f, r = i % 2 ? 40.0f : 100.0f;
+            pts.push_back(300.0f + r * std::cos(a));
+            pts.push_back(300.0f + r * std::sin(a));
+         }
+         std::vector<float> st;
+         for (size_t i = 0; i < pts.size() / 2; i++)
+            for (int k = 0; k < 20; k++)
+            {
+               const size_t j = (i + 1) % (pts.size() / 2);
+               st.push_back(pts[i * 2] + (pts[j * 2] - pts[i * 2]) * k / 20.0f);
+               st.push_back(pts[i * 2 + 1] + (pts[j * 2 + 1] - pts[i * 2 + 1]) * k / 20.0f);
+            }
+         st.push_back(pts[0]);
+         st.push_back(pts[1]);
+         expect("shape snap: star", Scene2DNode::SnapStroke(st, false, e) == Scene2DNode::kSnapStar);
+         // Vector bucket: three crossing lines and a click inside become one closed triangle path under them; a click
+         // outside every closed region adds nothing.
+         Layer& l = doc->AddLayer(Kind::Vector, 0, 0);
+         const int id = l.id;
+         const float seg[3][4] = { { 50, 250, 350, 250 }, { 100, 300, 230, 50 }, { 300, 300, 170, 50 } };
+         for (const auto& g : seg)
+         {
+            Scene2DNode::Shape ln;
+            ln.type = Scene2DNode::Shape::kLine;
+            ln.x0 = g[0], ln.y0 = g[1], ln.x1 = g[2], ln.y1 = g[3];
+            ln.strokeOn = true;
+            ln.width = 2.0f;
+            l.shapes.push_back(ln);
+         }
+         doc->Commit();
+         float bx = 0, by = 0;
+         Layer* vl = doc->FindLayer(id);
+         doc->BoxToDoc(*vl, 200, 200, bx, by);
+         const float col[4] = { 1, 0, 0, 1 };
+         const bool filled = doc->VectorFill(id, bx, by, 2.0f, col);
+         vl = doc->FindLayer(id);
+         bool tri = filled && vl->shapes.size() == 4 && vl->shapes[0].closed && vl->shapes[0].Anchors() <= 12;
+         if (tri)
+         {
+            // Every anchor on the triangle's edges (apex near 200,108; base on y = 250).
+            for (int k = 0; k < vl->shapes[0].Anchors() && tri; k++)
+            {
+               const float x = vl->shapes[0].pts[k * 6], y = vl->shapes[0].pts[k * 6 + 1];
+               const float dBase = std::fabs(y - 250.0f);
+               const float dL = std::fabs(250.0f * (x - 100.0f) + 130.0f * (y - 300.0f)) / std::hypot(250.0f, 130.0f);
+               const float dR = std::fabs(250.0f * (x - 300.0f) - 130.0f * (y - 300.0f)) / std::hypot(250.0f, 130.0f);
+               tri = std::min({ dBase, dL, dR }) <= 4.0f;
+            }
+         }
+         expect("vector fill: three crossing lines + click -> a triangle path", tri);
+         doc->BoxToDoc(*vl, 20, 20, bx, by);
+         expect("vector fill: a click outside adds nothing", !doc->VectorFill(id, bx, by, 2.0f, col) && doc->FindLayer(id)->shapes.size() == 4);
+         doc->RemoveLayer(id);
+         doc->Commit();
+         // Image Trace: a red disc and a black square on white come back as three filled paths, biggest first.
+         const int tw = 120, th = 100;
+         std::vector<uint8_t> img((size_t)tw * th * 4, 255);
+         for (int y = 0; y < th; y++)
+            for (int x = 0; x < tw; x++)
+            {
+               uint8_t* px = &img[((size_t)y * tw + x) * 4];
+               if ((x - 40) * (x - 40) + (y - 50) * (y - 50) < 900)
+                  px[1] = px[2] = 0;
+               if (x > 80 && x < 110 && y > 20 && y < 50)
+                  px[0] = px[1] = px[2] = 0;
+            }
+         Scene2DNode::TraceOpts to;
+         to.colours = 3;
+         std::vector<Scene2DNode::Shape> traced;
+         const int got = Scene2DNode::TracePixels(img.data(), tw, th, to, traced);
+         expect("trace: three regions", got == 3 && traced[0].fillC[1] > 0.9f && traced[1].fillC[0] > 0.9f && traced[1].fillC[1] < 0.1f &&
+                traced[2].fillC[0] < 0.1f && traced[2].Anchors() <= 8);
+         // Trace to Vector on a layer: a new vector layer above it, one undo step.
+         const int tp = doc->AddPaintLayer();
+         doc->FillPixels(tp, red, 1.0f);
+         const size_t undo0 = gUndoStack.size();
+         PushUndoCheckpoint("Trace to vector");
+         const int tv = doc->TraceLayer(tp, ++sParFrame, to);
+         const Layer* tl = doc->FindLayer(tv);
+         expect("trace to vector: a vector layer of filled paths", tv != 0 && tl != nullptr && tl->kind == Kind::Vector && !tl->shapes.empty());
+         expect("trace to vector is one undo step", undoBack() && gUndoStack.size() == undo0 && doc->FindLayer(tv) == nullptr);
+         if (doc->FindLayer(tp) != nullptr)
+         {
+            doc->RemoveLayer(tp);
+            doc->Commit();
+         }
+         // Shape Snap on a brush stroke: the scribble is thrown away and the snapped line painted in its place.
+         const int sp = doc->AddPaintLayer();
+         BrushEngine::Brush b = sBrush;
+         b.size = 8.0f;
+         b.opacity = 1.0f;
+         b.flow = 1.0f;
+         b.color[0] = b.color[1] = b.color[2] = 1.0f;
+         bool repainted = false;
+         if (doc->BeginPaint(sp, 0, b, W * 0.2f, H * 0.2f, 1.0f))
+         {
+            doc->PaintTo(W * 0.2f, H * 0.8f, 1.0f);
+            const std::vector<float> straight = { W * 0.3f, H * 0.5f, W * 0.7f, H * 0.5f };
+            repainted = doc->RepaintStroke(straight);
+            doc->EndPaint();
+         }
+         doc->Commit();
+         uint8_t on[4] = {}, off[4] = {};
+         const bool read = pixel({ sp }, (int)(W * 0.5f), (int)(H * 0.5f), on) && pixel({ sp }, (int)(W * 0.2f), (int)(H * 0.6f), off);
+         expect("shape snap: the stroke is repainted as the shape", repainted && read && on[3] > 200 && off[3] < 20);
+         doc->RemoveLayer(sp);
+         doc->Commit();
+      }
+      // Paths: a selected disc becomes the Work Path, comes back as the same selection, is saved, renamed, made the
+      // clipping path (which follows the rename and the delete), fills and strokes a paint layer inside the
+      // selection, moves, and converts to a shape layer while the saved path stays.
+      {
+         using SN = Scene2DNode;
+         const float cx = W * 0.5f, cy = H * 0.5f, r = std::min(W, H) * 0.25f;
+         doc->SelectEllipse(cx - r, cy - r, cx + r, cy + r, SN::kSelNew, 0.0f, false);
+         const std::vector<uint8_t> disc = doc->SelectionPixels();
+         const bool made = doc->MakeWorkPathFromSelection();
+         const SN::DocPath* wp = doc->FindPath(SN::kWorkPath);
+         expect("paths: make work path from the selection", made && wp != nullptr && wp->subs.size() == 1 && wp->subs[0].Anchors() <= 12);
+         doc->Deselect();
+         const bool back = doc->PathToSelection(SN::kWorkPath, SN::kSelNew, 0.0f, true);
+         const std::vector<uint8_t>& sel = doc->SelectionPixels();
+         size_t both = 0, either = 0;
+         double cover = 0;
+         for (size_t i = 0; back && i < sel.size() && i < disc.size(); i++)
+         {
+            both += disc[i] >= 128 && sel[i] >= 128;
+            either += disc[i] >= 128 || sel[i] >= 128;
+            cover += sel[i] / 255.0;
+         }
+         expect("paths: selection -> work path -> selection keeps the shape (IoU >= 0.98)", back && either > 0 && both >= 0.98 * either);
+         expect("paths: the path's selection has the disc's area", back && std::fabs(cover - 3.14159265 * r * r) <= 0.01 * 3.14159265 * r * r);
+         const bool saved = doc->RenamePath(SN::kWorkPath, "Path 1");
+         expect("paths: save path names the work path", saved && doc->FindPath("Path 1") != nullptr && doc->FindPath(SN::kWorkPath) == nullptr);
+         expect("paths: the work path cannot clip", !doc->SetClippingPath(SN::kWorkPath) && !doc->SetClippingPath("nope"));
+         doc->SetClippingPath("Path 1");
+         doc->RenamePath("Path 1", "Disc");
+         expect("paths: the clipping path follows a rename", doc->ClippingPath() == "Disc" && !doc->RenamePath("Disc", SN::kWorkPath));
+         // Fill Path inside a selection: the left half of the disc only, and the selection is the same afterwards.
+         const int fp = doc->AddPaintLayer();
+         doc->SelectRect(0, 0, cx, (float)H, SN::kSelNew, 0.0f, false);
+         const bool fillOk = doc->FillPath("Disc", fp, red, 1.0f, 0.0f);
+         uint8_t in[4] = {}, out[4] = {}, past[4] = {};
+         const bool rd = pixel({ fp }, (int)(cx - r * 0.5f), (int)cy, in) && pixel({ fp }, (int)(cx + r * 0.5f), (int)cy, out) &&
+                         pixel({ fp }, (int)(cx - r * 1.2f), (int)cy, past);
+         expect("paths: fill path on a pixel layer", fillOk && rd && in[3] > 250 && in[0] > 250 && past[3] < 5);
+         expect("paths: fill path stays inside the selection", rd && out[3] < 5 && doc->SelectionAt((int)(cx - r * 0.5f), (int)cy) > 0.99f &&
+                doc->SelectionAt((int)(cx + r * 0.5f), (int)cy) < 0.01f);
+         doc->Deselect();
+         // Stroke Path with the brush: the outline is painted, the middle is not; one undo step.
+         BrushEngine::Brush sb = sBrush;
+         sb.size = 6.0f;
+         sb.opacity = sb.flow = 1.0f;
+         sb.color[0] = 1.0f, sb.color[1] = sb.color[2] = 0.0f;
+         const int spl = doc->AddPaintLayer();
+         doc->Commit();   // the panel commits after every edit (Touch); the checkpoint saves the committed text
+         const size_t u0 = gUndoStack.size();
+         PushUndoCheckpoint("Stroke path");
+         const bool stroked = doc->StrokePath("Disc", spl, sb, false);
+         doc->Commit();
+         uint8_t rim[4] = {}, mid[4] = {};
+         const bool rs = pixel({ spl }, (int)std::lround(cx + r), (int)cy, rim) && pixel({ spl }, (int)cx, (int)cy, mid);
+         expect("paths: stroke path paints the outline", stroked && rs && rim[3] > 200 && mid[3] < 5);
+         expect("paths: stroke path is one undo step", undoBack() && gUndoStack.size() == u0 && doc->FindPath("Disc") != nullptr);
+         // Simulate Pressure: thin at both ends of an open line, full in the middle.
+         SN::Shape ln;
+         ln.type = SN::Shape::kPath;
+         ln.pts = { W * 0.2f, H * 0.2f, W * 0.2f, H * 0.2f, W * 0.2f, H * 0.2f, W * 0.8f, H * 0.2f, W * 0.8f, H * 0.2f, W * 0.8f, H * 0.2f };
+         doc->SetWorkPath({ ln });
+         sb.size = 20.0f;
+         const int tp2 = doc->AddPaintLayer();
+         doc->StrokePath(SN::kWorkPath, tp2, sb, true);
+         doc->Commit();
+         uint8_t te[4] = {}, tm[4] = {};
+         const bool tr = pixel({ tp2 }, (int)(W * 0.2f) + 3, (int)(H * 0.2f) + 7, te) && pixel({ tp2 }, (int)(W * 0.5f), (int)(H * 0.2f) + 7, tm);
+         expect("paths: stroke path with simulate pressure tapers both ends", tr && tm[3] > 200 && te[3] < 50);
+         // Out of range anchors are refused; a path far past the canvas still fills it, feathered.
+         SN::Shape big;
+         big.type = SN::Shape::kPath;
+         big.closed = true;
+         const float far = 50000.0f;
+         const float corners[4][2] = { { -far, -far }, { far, -far }, { far, far }, { -far, far } };
+         for (const auto& c : corners)
+            for (int k = 0; k < 3; k++)
+               big.pts.push_back(c[0]), big.pts.push_back(c[1]);
+         SN::Shape huge = big;
+         huge.pts[0] = 1.0e9f;
+         expect("paths: anchors out of range are refused", !doc->SetWorkPath({ huge }));
+         std::vector<uint8_t> bm;
+         const bool bigOk = doc->SetWorkPath({ big }) && doc->PathMask(*doc->FindPath(SN::kWorkPath), bm, 8.0f, true);
+         expect("paths: a path past the canvas fills it, feathered", bigOk && bm[(size_t)(H / 2) * W + W / 2] == 255);
+         // A vector layer's hole stays a hole in its path.
+         Layer& hv = doc->AddLayer(Kind::Vector, 0, 0);
+         const int hid = hv.id;
+         SN::Shape outer, hole;
+         outer.type = SN::Shape::kRect;
+         outer.x0 = W * 0.2f, outer.y0 = H * 0.2f, outer.x1 = W * 0.8f, outer.y1 = H * 0.8f;
+         hole = outer;
+         hole.type = SN::Shape::kEllipse;
+         hole.x0 = W * 0.4f, hole.y0 = H * 0.4f, hole.x1 = W * 0.6f, hole.y1 = H * 0.6f;
+         hole.op = SN::Shape::kSubtract;
+         hv.shapes = { outer, hole };
+         doc->Commit();
+         const bool fromLayer = doc->MakeWorkPathFromLayer(hid) && doc->PathToSelection(SN::kWorkPath, SN::kSelNew, 0.0f, true);
+         float hx = 0, hy = 0, rx = 0, ry = 0;
+         doc->BoxToDoc(*doc->FindLayer(hid), W * 0.5f, H * 0.5f, hx, hy);
+         doc->BoxToDoc(*doc->FindLayer(hid), W * 0.3f, H * 0.5f, rx, ry);
+         expect("paths: a shape layer's path keeps its hole", fromLayer && doc->SelectionAt((int)hx, (int)hy) < 0.01f && doc->SelectionAt((int)rx, (int)ry) > 0.99f);
+         doc->Deselect();
+         // Move a saved path; Convert to Shape makes a shape layer and keeps the path; no path, no layer.
+         const float x0 = doc->FindPath("Disc")->subs[0].pts[0];
+         const float shift[6] = { 1, 0, 10, 0, 1, 0 };
+         expect("paths: transform a saved path", doc->TransformPath("Disc", shift) && about(doc->FindPath("Disc")->subs[0].pts[0], x0 + 10.0f));
+         const float col[4] = { 0, 0, 1, 1 };
+         const size_t layers0 = doc->Layers().size();
+         const int sv = doc->PathToShapeLayer("Disc", 0, col);
+         const Layer* svl = doc->FindLayer(sv);
+         expect("paths: convert to shape makes a shape layer and keeps the path", sv != 0 && svl != nullptr && svl->kind == Kind::Vector &&
+                svl->shapes.size() == 1 && svl->shapes[0].fillOn && doc->FindPath("Disc") != nullptr);
+         expect("paths: convert to shape needs a path", doc->PathToShapeLayer("nope", 0, col) == 0 && doc->Layers().size() == layers0 + 1);
+         // Paths are part of the document: undo brings a deleted one back, and its clipping role.
+         doc->Commit();
+         PushUndoCheckpoint("Delete path");
+         doc->DeletePath("Disc");
+         expect("paths: delete clears the clipping path", doc->FindPath("Disc") == nullptr && doc->ClippingPath().empty());
+         expect("paths: undo brings a deleted path back", undoBack() && doc->FindPath("Disc") != nullptr && doc->ClippingPath() == "Disc");
+         for (int id : { fp, spl, tp2, hid, sv })
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->DeletePath("Disc");
+         doc->DeletePath(SN::kWorkPath);
+         doc->Commit();
+      }
+      // Type on a path, inside a path, vertical and Warp Text: the glyphs are laid by the app, so the Work Path made
+      // from them shows where every letter went.
+      {
+         using SN = Scene2DNode;
+         auto bounds = [&](const SN::DocPath* p, float b[4])
+         {
+            b[0] = b[1] = 1e30f;
+            b[2] = b[3] = -1e30f;
+            if (p == nullptr)
+               return false;
+            for (const SN::Shape& s : p->subs)
+               for (size_t i = 0; i + 1 < s.pts.size(); i += 6)
+               {
+                  b[0] = std::min(b[0], s.pts[i]);
+                  b[2] = std::max(b[2], s.pts[i]);
+                  b[1] = std::min(b[1], s.pts[i + 1]);
+                  b[3] = std::max(b[3], s.pts[i + 1]);
+               }
+            return b[2] >= b[0];
+         };
+         auto line = [&](float x0, float y0, float x1, float y1)
+         {
+            SN::Shape s;
+            s.type = SN::Shape::kPath;
+            s.pts = { x0, y0, x0, y0, x0, y0, x1, y1, x1, y1, x1, y1 };
+            return s;
+         };
+         // On a path: the letters stand on the line, start at its start and stay within it.
+         const float py = H * 0.6f;
+         doc->SetWorkPath({ line(W * 0.1f, py, W * 0.9f, py) });
+         int err = -1;
+         const int tp = doc->AddTypeOnPath(SN::kWorkPath, "Type", false, 0, &err);
+         const Layer* tl = doc->FindLayer(tp);
+         float b[4];
+         const bool wp = tp > 0 && doc->MakeWorkPathFromText(tp) && bounds(doc->FindPath(SN::kWorkPath), b);
+         expect("type: type attaches to a path at a document point", tp > 0 && err == SN::kTypePathOk && tl != nullptr && tl->typeMode == 1);
+         // The baseline is on the path: the cap of the T reaches 0.7 em above it, the y and p descend below it.
+         expect("type: work path and shape follow the glyphs on the path",
+                wp && std::fabs(b[1] - (py - tl->fontSize * 0.7f)) <= 3.0f && b[3] > py + 2.0f && b[3] <= py + tl->fontSize * 0.3f && b[0] >= W * 0.1f - 2.0f && b[2] <= W * 0.9f + 2.0f);
+         // Editing the type path moves the type with it.
+         {
+            Layer* el = doc->FindLayer(tp);
+            std::vector<SN::Shape> moved = el->typePath;
+            for (size_t i = 1; i < moved[0].pts.size(); i += 2)
+               moved[0].pts[i] += 30.0f;
+            float b2[4];
+            const bool ok = doc->SetTypePath(tp, moved) == SN::kTypePathOk && doc->MakeWorkPathFromText(tp) &&
+                            bounds(doc->FindPath(SN::kWorkPath), b2);
+            expect("type: type follows its path when the path is edited", ok && about(b2[3] - b[3], 30.0f));
+         }
+         // A short open path hides what does not fit; a closed one never runs out.
+         {
+            Layer* el = doc->FindLayer(tp);
+            std::vector<std::vector<float>> all, part;
+            doc->TypeGlyphAnchors(*el, all);
+            el->typePath = { line(0.0f, 0.0f, el->fontSize * 0.5f, 0.0f) };
+            doc->Commit();
+            doc->TypeGlyphAnchors(*doc->FindLayer(tp), part);
+            expect("type: path end hides the overflow of an open path", !all.empty() && part.size() < all.size());
+         }
+         // Not finite, too many anchors, no path: each is its own error and changes nothing.
+         {
+            SN::Shape bad = line(0, 0, 10, 0);
+            bad.pts[3] = std::nanf("");
+            SN::Shape many;
+            many.type = SN::Shape::kPath;
+            many.pts.assign((size_t)(SN::kTypePathAnchorsMax + 1) * 6, 1.0f);
+            expect("type: a path that is not finite is an error", doc->SetTypePath(tp, { bad }) == SN::kTypePathNotFinite);
+            expect("type: too many anchors is its own error", doc->SetTypePath(tp, { many }) == SN::kTypePathTooManyAnchors);
+            int e2 = 0;
+            expect("type: no path, no type", doc->AddTypeOnPath("nope", "x", false, 0, &e2) == 0 && e2 == SN::kTypePathNoPath);
+            Layer* el = doc->FindLayer(tp);
+            el->typePath = { bad };
+            expect("type: release with a path that is not finite is an error", !doc->ReleaseTypePath(tp) && el->typeMode == 1);
+            el->typePath = { line(0, 0, 100, 0) };
+            doc->Commit();
+         }
+         // PhotoCraft type_extra rows: the knot cap, path placement, the end's save form, and a vector mask apart.
+         {
+            SN::Shape cap;
+            cap.type = SN::Shape::kPath;
+            for (int i = 0; i <= SN::kTypePathAnchorsMax; i++)
+               for (int k = 0; k < 3; k++)
+                  cap.pts.push_back(i * 0.001f), cap.pts.push_back(50.0f);
+            SN::Shape atCap = cap;
+            atCap.pts.resize((size_t)SN::kTypePathAnchorsMax * 6);
+            const bool capOk = doc->SetTypePath(tp, { atCap }) == SN::kTypePathOk &&
+                               doc->SetTypePath(tp, { cap }) == SN::kTypePathTooManyAnchors &&
+                               doc->FindLayer(tp)->typePath[0].pts.size() == (size_t)SN::kTypePathAnchorsMax * 6;
+            fprintf(stderr, "PROBE type path cap: %d\n", (int)capOk);
+            expect("parity: an edited type path keeps the knot cap", capOk);
+
+            // A line (0,0)-(7,7): 7 sqrt 2 rounds up as a float; that float still means the end.
+            doc->SetTypePath(tp, { line(0.0f, 0.0f, 7.0f, 7.0f) });
+            const double len = doc->TypePathLength(*doc->FindLayer(tp));
+            const float lenF = (float)len;
+            const bool up = (double)lenF > len;
+            const bool far1 = !doc->SetPathPlacement(tp, 0.0f, 9.95f, false), far2 = !doc->SetPathPlacement(tp, 0.0f, lenF + 0.1f, false);
+            const bool atEnd = doc->SetPathPlacement(tp, 0.0f, lenF, false) && doc->FindLayer(tp)->pathEnd <= 1.0f &&
+                               (double)doc->FindLayer(tp)->pathEnd * len <= len;
+            const bool zero = doc->SetPathPlacement(tp, lenF, lenF, false) &&
+                              doc->FindLayer(tp)->pathOffset == doc->FindLayer(tp)->pathEnd;
+            const bool flipped = doc->SetPathPlacement(tp, 0.0f, lenF, true) && doc->FindLayer(tp)->pathFlip &&
+                                 doc->FindLayer(tp)->pathOffset == 0.0f;
+            fprintf(stderr, "PROBE path placement: up %d far %d %d end %d zero %d flip %d\n", (int)up, (int)far1, (int)far2,
+                    (int)atEnd, (int)zero, (int)flipped);
+            expect("parity: path placement noninteger line rounding upward and zero capacity",
+                   up && far1 && far2 && atEnd && zero && flipped);
+
+            // The end is written only when set; a file without it loads as "the path's end".
+            Layer* el = doc->FindLayer(tp);
+            el->pathEnd = -1.0f;
+            el->pathFlip = false;
+            doc->Commit();
+            const std::string t0 = doc->DocText();
+            doc->SetPathPlacement(tp, 0.0f, (float)len * 0.5f, false);
+            const std::string t1 = doc->DocText();
+            doc->SetDocText(t0);
+            doc->Layers();
+            const bool old = t0.find("tpend") == std::string::npos && doc->FindLayer(tp)->pathEnd < 0.0f;
+            doc->SetDocText(t1);
+            doc->Layers();
+            const bool kept = t1.find("tpend") != std::string::npos && std::fabs(doc->FindLayer(tp)->pathEnd - 0.5f) < 1e-4f;
+            doc->FindLayer(tp)->pathEnd = -1.0f;
+            doc->Commit();
+            fprintf(stderr, "PROBE path end save: old %d kept %d\n", (int)old, (int)kept);
+            expect("parity: path end is backward compatible", old && kept);
+
+            // A vector mask on type on a path: editing the mask leaves the type path, and the other way round.
+            doc->SetTypePath(tp, { line(150.0f, 10.0f, 150.0f, 110.0f) });
+            el = doc->FindLayer(tp);
+            SN::Shape rect;
+            rect.type = SN::Shape::kPath;
+            rect.closed = true;
+            const float rp[4][2] = { { 10, 10 }, { 200, 10 }, { 200, 100 }, { 10, 100 } };
+            for (const auto& q : rp)
+               for (int k = 0; k < 3; k++)
+                  rect.pts.push_back(q[0]), rect.pts.push_back(q[1]);
+            el->vmask = { rect };
+            el->hasVMask = true;
+            doc->Commit();
+            const std::vector<float> tp0 = doc->FindLayer(tp)->typePath[0].pts;
+            const bool m1 = doc->MovePathAnchor(tp, false, 0, 0, 10.0f, 0.0f) && doc->FindLayer(tp)->vmask[0].pts[0] == 20.0f &&
+                            doc->FindLayer(tp)->typePath[0].pts == tp0;
+            const bool m2 = doc->MovePathAnchor(tp, true, 0, 1, 20.0f, 0.0f) &&
+                            about(doc->FindLayer(tp)->typePath[0].pts[6] - tp0[6], 20.0f) && doc->FindLayer(tp)->vmask[0].pts[0] == 20.0f;
+            fprintf(stderr, "PROBE vmask vs type path: mask %d type %d\n", (int)m1, (int)m2);
+            expect("parity: a vector mask on type on a path is edited not the type path", m1 && m2);
+            el = doc->FindLayer(tp);
+            el->vmask.clear();
+            el->hasVMask = false;
+            doc->SetTypePath(tp, { line(0, 0, 100, 0) });
+         }
+         expect("type: release turns type on a path into point text",
+                doc->ReleaseTypePath(tp) && doc->FindLayer(tp)->typeMode == 0 && doc->FindLayer(tp)->typePath.empty());
+         {
+            // Fill Path maps the document path into the text's own space: each anchor, put back through the layer's
+            // transform (turned and scaled here), lands where the document path had it.
+            const int ft = doc->AddTextLayer("words in a box", 100.0f, 100.0f, 0.0f);
+            Layer* fl = doc->FindLayer(ft);
+            fl->angle = 30.0f;
+            fl->sx = fl->sy = 1.5f;
+            doc->Commit();
+            SN::Shape sq;
+            sq.type = SN::Shape::kPath;
+            sq.closed = true;
+            const float sp[4][2] = { { 100, 100 }, { 300, 100 }, { 300, 250 }, { 100, 250 } };
+            for (const auto& q : sp)
+               for (int k = 0; k < 3; k++)
+                  sq.pts.push_back(q[0]), sq.pts.push_back(q[1]);
+            doc->SetWorkPath({ sq });
+            const bool att = doc->AttachTextToPath(ft, SN::kWorkPath, true) == SN::kTypePathOk;
+            fl = doc->FindLayer(ft);
+            int fw = 0, fh = 0;
+            doc->TextSize(*fl, fw, fh);
+            float worst = 0.0f;
+            for (int i = 0; att && i < 4; i++)
+            {
+               float dx, dy;
+               doc->BoxToDoc(*fl, fl->typePath[0].pts[i * 6] + fw * 0.5f, fl->typePath[0].pts[i * 6 + 1] + fh * 0.5f, dx, dy);
+               worst = std::max(worst, std::hypot(dx - sp[i][0], dy - sp[i][1]));
+            }
+            fprintf(stderr, "PROBE fill path text space: attached %d worst %.4f px\n", (int)att, worst);
+            expect("parity: fill path maps the path into text space", att && fl->typeMode == 2 && worst < 0.05f);
+            doc->RemoveLayer(ft);
+         }
+         // Inside a closed path (area type): every letter inside, the overflow dropped; Release gives box text the
+         // path's width; an open path cannot hold type.
+         {
+            SN::Shape box;
+            box.type = SN::Shape::kPath;
+            box.closed = true;
+            const float r0[2] = { W * 0.3f, H * 0.3f }, r1[2] = { W * 0.7f, H * 0.7f };
+            const float pts[4][2] = { { r0[0], r0[1] }, { r1[0], r0[1] }, { r1[0], r1[1] }, { r0[0], r1[1] } };
+            for (const auto& p : pts)
+               for (int k = 0; k < 3; k++)
+                  box.pts.push_back(p[0]), box.pts.push_back(p[1]);
+            doc->SetWorkPath({ box });
+            std::string lorem;
+            for (int i = 0; i < 60; i++)
+               lorem += "word ";
+            const int at = doc->AddTypeOnPath(SN::kWorkPath, lorem, true, 0, &err);
+            float ab[4];
+            const bool ok = at > 0 && doc->MakeWorkPathFromText(at) && bounds(doc->FindPath(SN::kWorkPath), ab);
+            expect("type: fill path wraps text inside the work path in one step", ok && doc->FindLayer(at)->typeMode == 2);
+            expect("type: area type stays inside its path", ok && ab[0] >= r0[0] - 2.0f && ab[2] <= r1[0] + 2.0f && ab[1] >= r0[1] - 2.0f &&
+                   ab[3] <= r1[1] + 2.0f);
+            const bool rel = doc->ReleaseTypePath(at);
+            const Layer* rl = doc->FindLayer(at);
+            expect("type: release turns area type into box text over the path",
+                   rel && rl->typeMode == 0 && about(rl->boxW, r1[0] - r0[0]) && about(rl->x, r0[0]) && about(rl->y, r0[1]));
+            doc->SetWorkPath({ line(0, 0, 50, 50) });
+            int e3 = 0;
+            expect("type: an open path cannot hold area type", doc->AddTypeOnPath(SN::kWorkPath, "x", true, 0, &e3) == 0 &&
+                   e3 == SN::kTypePathNoPath);
+            doc->RemoveLayer(at);
+         }
+         // Paragraph style on box text (PhotoCraft type_cmds set_style_paragraph_and_box): centred with a 20 px leading,
+         // lines 20 px apart, pixels inside the 80 px box; then to point text and a 10 px move.
+         {
+            const int bt = doc->AddTextLayer("one two three four five six seven", W * 0.5f, H * 0.5f, 80.0f);
+            SN::Layer* l = doc->FindLayer(bt);
+            bool ok = l != nullptr;
+            int w20 = 0, h20 = 0, w30 = 0, h30 = 0;
+            if (ok)
+            {
+               l->fontSize = 12.0f;
+               l->align = 1;
+               l->leading = 20.0f / 12.0f;
+               doc->Commit();
+               doc->TextSize(*doc->FindLayer(bt), w20, h20);
+               SN::Layer t = *doc->FindLayer(bt);
+               t.leading = 30.0f / 12.0f;
+               doc->TextSize(t, w30, h30);
+            }
+            const int gaps = (int)std::lround((h30 - h20) / 10.0f);
+            const bool pitch = gaps >= 2 && std::abs((h30 - h20) - gaps * 10) <= 1;
+            // Pixels stay inside the box: rasterize a copy and measure the inked columns.
+            int inkW = 0;
+            PushUndoCheckpoint("Rasterize");
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            if (ok && doc->RasterizeLayer(bt) && doc->ReadPaint(bt, px, pw, ph))
+            {
+               int x0 = pw, x1 = -1;
+               for (int y = 0; y < ph; y++)
+                  for (int x = 0; x < pw; x++)
+                     if (px[((size_t)y * pw + x) * 4 + 3] > 0)
+                     {
+                        x0 = std::min(x0, x);
+                        x1 = std::max(x1, x);
+                     }
+               inkW = x1 >= x0 ? x1 - x0 + 1 : 0;
+            }
+            ok = ok && undoBack() && doc->FindLayer(bt)->kind == SN::Kind::Text && doc->FindLayer(bt)->align == 1;
+            const bool toPoint = ok && doc->ConvertTextKind(bt, false) && doc->FindLayer(bt)->boxW == 0.0f;
+            float moved = 0.0f;
+            if (toPoint)
+            {
+               const float x0 = doc->FindLayer(bt)->x;
+               doc->FindLayer(bt)->x += 10.0f;
+               doc->Commit();
+               moved = doc->FindLayer(bt)->x - x0;
+            }
+            fprintf(stderr, "PROBE para box: h20 %d h30 %d gaps %d ink %d point %d moved %.1f\n", h20, h30, gaps, inkW, toPoint, moved);
+            expect("parity: set style paragraph and box", ok && pitch && inkW > 0 && inkW <= 82 && toPoint && moved == 10.0f);
+            doc->RemoveLayer(bt);
+         }
+         // Anti-alias and orientation (PhotoCraft type_extra_cmds tests): each is one undo step; with anti-aliasing off
+         // the glyphs are only fully covered or empty pixels.
+         {
+            const int at = doc->AddTextLayer("Aa", W * 0.5f, H * 0.5f, 0.0f);
+            const int aa0 = doc->FindLayer(at)->aaMode;
+            PushUndoCheckpoint("Anti-alias");
+            doc->FindLayer(at)->aaMode = 2;
+            doc->Commit();
+            PushUndoCheckpoint("Rasterize");
+            bool binary = doc->RasterizeLayer(at);
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0, solid = 0;
+            binary = binary && doc->ReadPaint(at, px, pw, ph) && !px.empty();
+            for (size_t i = 3; binary && i < px.size(); i += 4)
+            {
+               binary = px[i] == 0 || px[i] == 255;
+               solid += px[i] == 255 ? 1 : 0;
+            }
+            const bool back = undoBack() && doc->FindLayer(at) != nullptr && doc->FindLayer(at)->kind == SN::Kind::Text &&
+                              doc->FindLayer(at)->aaMode == 2;
+            PushUndoCheckpoint("Vertical type");
+            const bool vert = doc->SetVerticalType(at, true);
+            const bool undoV = undoBack() && !doc->FindLayer(at)->vertical;
+            const bool undoA = undoBack() && doc->FindLayer(at)->aaMode == aa0;
+            fprintf(stderr, "PROBE type aa: binary %d solid %d back %d vert %d undoV %d undoA %d\n", binary, solid, back, vert, undoV, undoA);
+            expect("parity: anti alias and orientation are one step each", binary && solid > 0 && back && vert && undoV && undoA);
+            doc->RemoveLayer(at);
+         }
+         // Vertical type: two letters stack into a column taller than wide; one undo step each way.
+         {
+            const int vt = doc->AddTextLayer("AB", W * 0.5f, H * 0.5f, 0.0f);
+            int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+            doc->TextSize(*doc->FindLayer(vt), w0, h0);
+            PushUndoCheckpoint("Vertical type");
+            const bool set = doc->SetVerticalType(vt, true);
+            doc->TextSize(*doc->FindLayer(vt), w1, h1);
+            expect("type: vertical orientation renders a column", set && w0 > h0 && h1 > w1);
+            expect("type: orientation is one step", undoBack() && !doc->FindLayer(vt)->vertical);
+            // Warp Text: Arc makes the line taller, Convert to Shape keeps the warp, undo takes it off.
+            int wa = 0, ha = 0;
+            PushUndoCheckpoint("Warp text");
+            const bool warped = doc->SetWarpText(vt, 1, 50.0f, 0.0f, 0.0f, false);
+            doc->TextSize(*doc->FindLayer(vt), wa, ha);
+            expect("type: warp style on type is warp text", warped && ha > h0 + 2 && doc->FindLayer(vt)->warpStyle == 1);
+            expect("type: a bad warp style is refused", !doc->SetWarpText(vt, SN::kWarpStyleCount, 50.0f, 0.0f, 0.0f, false));
+            {
+               // PhotoCraft: Warp Text has no cylinder; the cylinder needs its own values, so a type layer refuses it.
+               const int before = doc->FindLayer(vt)->warpStyle;
+               const bool cyl = doc->SetWarpText(vt, SN::kWarpStyleCount - 1, 50.0f, 0.0f, 0.0f, false);
+               std::fprintf(stderr, "PROBE cylinder style: refused=%d style kept=%d\n", (int)!cyl, doc->FindLayer(vt)->warpStyle);
+               expect("parity: cylinder style needs its values", !cyl && doc->FindLayer(vt)->warpStyle == before &&
+                                                                     std::string(SN::WarpStyleName(SN::kWarpStyleCount - 1)) == "Cylinder");
+            }
+            expect("type: warp text undoes", undoBack() && doc->FindLayer(vt)->warpStyle == 0);
+            doc->RemoveLayer(vt);
+         }
+         // Arc on a paint layer: a band across the middle sags at its ends; one undo step.
+         {
+            const int pl = doc->AddPaintLayer();
+            doc->SelectRect(0, H * 0.45f, (float)W, H * 0.55f, SN::kSelNew, 0.0f, false);
+            doc->FillPixels(pl, red, 1.0f);
+            doc->Deselect();
+            uint8_t e0[4] = {}, e1[4] = {}, c1[4] = {};
+            pixel({ pl }, (int)(W * 0.03f), (int)(H * 0.5f), e0);
+            PushUndoCheckpoint("Warp style");
+            const bool arc = doc->WarpLayerStyle(pl, 1, 50.0f, 0.0f, 0.0f, false);
+            doc->Commit();
+            pixel({ pl }, (int)(W * 0.03f), (int)(H * 0.5f), e1);
+            pixel({ pl }, (int)(W * 0.5f), (int)(H * 0.5f), c1);
+            expect("type: arc warps pixels", arc && e0[3] > 200 && e1[3] < 100 && c1[3] > 200);
+            uint8_t e2[4] = {};
+            const bool und = undoBack();
+            pixel({ pl }, (int)(W * 0.03f), (int)(H * 0.5f), e2);
+            expect("type: arc warp undoes", und && e2[3] > 200);
+            expect("type: cylinder style needs a paint layer", !doc->WarpLayerStyle(tp, 16, 50.0f, 0.0f, 0.0f, false));
+            doc->RemoveLayer(pl);
+         }
+         doc->RemoveLayer(tp);
+         doc->DeletePath(SN::kWorkPath);
+         doc->Commit();
+      }
       // Pass Through at 50%: an Invert inside still sees the red below, so red mixes with cyan to grey (Photoshop).
       {
          const int p = doc->AddPaintLayer();
@@ -15961,7 +26309,7 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          br.pressureSize = br.pressureOpacity = false;
          sHaveLast = false;
          const float yy = (float)(H / 2);
-         BeginStroke(doc, ImVec2(400, yy), false);
+         BeginStroke(doc, ImVec2(400.0f, yy), false);
          const bool painting = doc->Painting();
          for (int i = 1; i <= 32 && painting; i++)
             doc->PaintTo(400.0f + 100.0f * i / 32.0f, yy, 1.0f);
@@ -15970,10 +26318,615 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          doc->Commit();
          uint8_t e[4] = {};
          expect("parity: background eraser ignores the transparency lock", painting && pixel({ p }, 450, H / 2, e) && e[3] < 40);
+         // Protect Foreground (PhotoCraft #11903): a foreground equal to the sampled red erases nothing; a far
+         // foreground (blue, beyond the tolerance) leaves the stroke as it is without protection.
+         {
+            const float fg0[3] = { sFg[0], sFg[1], sFg[2] };
+            auto erased = [&](bool protect, const float* fg) -> int
+            {
+               const int q = doc->AddPaintLayer();
+               doc->SelectAll();
+               doc->FillPixels(q, red, 1.0f);
+               doc->Deselect();
+               doc->Commit();
+               SelectOnly(q);
+               std::copy(fg, fg + 3, sFg);
+               br.protectFg = protect;
+               sHaveLast = false;
+               BeginStroke(doc, ImVec2(400.0f, yy), false);
+               const bool on = doc->Painting();
+               for (int i = 1; i <= 32 && on; i++)
+                  doc->PaintTo(400.0f + 100.0f * i / 32.0f, yy, 1.0f);
+               if (on)
+                  EndStroke(doc);
+               doc->Commit();
+               uint8_t c[4] = { 0, 0, 0, 0 };
+               const int a = on && pixel({ q }, 450, H / 2, c) ? c[3] : -1;
+               doc->RemoveLayer(q);
+               doc->Commit();
+               return a;
+            };
+            const float blue[3] = { 0.0f, 0.0f, 1.0f };
+            const int same = erased(true, red), far = erased(true, blue), off = erased(false, blue);
+            if (same != 255 || far != off)
+               fprintf(stderr, "PROBE bg protect: same %d far %d off %d\n", same, far, off);
+            expect("parity: background eraser protecting the sampled colour erases nothing", same == 255);
+            expect("parity: background eraser protecting a far foreground erases as without it", far == off && off >= 0 && off < 40);
+            std::copy(fg0, fg0 + 3, sFg);
+            br.protectFg = false;
+         }
+         // Contiguous (PhotoCraft contiguous_and_protect_foreground): a blue wall shields a green island; one click with
+         // Contiguous on leaves the island, off it goes; protecting the sampled green erases nothing.
+         {
+            const float blue[3] = { 0.0f, 0.0f, 1.0f }, fg0[3] = { sFg[0], sFg[1], sFg[2] };
+            auto click = [&](bool contiguous, bool protect, uint8_t at[3]) -> bool
+            {
+               const int q = doc->AddPaintLayer();
+               doc->SelectAll();
+               doc->FillPixels(q, green, 1.0f);
+               doc->SelectRect(430.0f, 0.0f, 440.0f, (float)H, Scene2DNode::kSelNew, 0.0f, false);
+               doc->FillPixels(q, blue, 1.0f);
+               doc->Deselect();
+               doc->Commit();
+               SelectOnly(q);
+               br.size = 120.0f;
+               br.keyTolerance = 0.05f;
+               br.bgContiguous = contiguous;
+               br.protectFg = protect;
+               std::copy(green, green + 3, sFg);
+               sHaveLast = false;
+               BeginStroke(doc, ImVec2(400.0f, yy), false);
+               const bool on = doc->Painting();
+               if (on)
+                  EndStroke(doc);
+               doc->Commit();
+               uint8_t c[4] = {};
+               at[0] = on && pixel({ q }, 400, H / 2, c) ? c[3] : 255;
+               at[1] = on && pixel({ q }, 435, H / 2, c) ? c[3] : 0;
+               at[2] = on && pixel({ q }, 450, H / 2, c) ? c[3] : 0;
+               doc->RemoveLayer(q);
+               doc->Commit();
+               return on;
+            };
+            uint8_t cont[3], dis[3], prot[3];
+            const bool ok = click(true, false, cont) && click(false, false, dis) && click(true, true, prot);
+            if (!ok || cont[0] > 10 || cont[2] != 255 || dis[2] > 10 || prot[0] != 255)
+               fprintf(stderr, "PROBE bg contiguous: ok %d cont %d %d %d dis %d %d %d prot %d %d %d\n", ok, cont[0], cont[1], cont[2], dis[0],
+                       dis[1], dis[2], prot[0], prot[1], prot[2]);
+            expect("parity: contiguous and protect foreground", ok && cont[0] <= 10 && cont[1] == 255 && cont[2] == 255 && dis[0] <= 10 &&
+                                                                 dis[1] == 255 && dis[2] <= 10 && prot[0] == 255 && prot[2] == 255);
+            br.bgContiguous = br.protectFg = false;
+            std::copy(fg0, fg0 + 3, sFg);
+         }
+         // Protect Foreground narrows the tolerance to the foreground (PhotoCraft protection_narrows_...): eight blocks
+         // 20 levels apart in red; the key is block 0; one dab on each block. Protected at tolerance 0.5 with the
+         // foreground at block fg erases what an unprotected dab at tolerance = the key-to-foreground distance erases,
+         // and keeps block fg and beyond.
+         {
+            const int q = doc->AddPaintLayer();
+            auto blockCol = [](int i, float c[3]) { c[0] = (40.0f + 20.0f * i) / 255.0f; c[1] = c[2] = 0.2f; };
+            auto paintBlocks = [&]()
+            {
+               for (int i = 0; i < 8; i++)
+               {
+                  float c[3];
+                  blockCol(i, c);
+                  doc->SelectRect(100.0f * i, 0.0f, 100.0f * (i + 1), (float)H, Scene2DNode::kSelNew, 0.0f, false);
+                  doc->FillPixels(q, c, 1.0f);
+               }
+               doc->Deselect();
+               doc->Commit();
+            };
+            auto dabs = [&](int fg, bool protect, float tol, int out[8])
+            {
+               for (int i = 0; i < 8; i++)
+               {
+                  paintBlocks();
+                  BrushEngine::Brush b = br;
+                  b.mode = BrushEngine::kBgErase;
+                  b.size = 40.0f;
+                  b.hardness = 1.0f;
+                  b.keyTolerance = tol;
+                  b.protectFg = protect;
+                  b.bgContiguous = false;
+                  blockCol(0, b.key);
+                  blockCol(fg, b.color);
+                  const float x = 100.0f * i + 50.0f;
+                  out[i] = -1;
+                  if (doc->BeginPaint(q, 0, b, x, yy, 1.0f))
+                  {
+                     doc->EndPaint();
+                     doc->Commit();
+                     uint8_t c[4] = {};
+                     out[i] = pixel({ q }, (int)x, H / 2, c) ? c[3] : -1;
+                  }
+               }
+            };
+            bool same = true;
+            for (int fg : { 1, 3, 5 })
+            {
+               int pr[8], nr[8];
+               dabs(fg, true, 0.5f, pr);
+               dabs(fg, false, 20.0f * fg / 255.0f, nr);   // the key-to-foreground distance: only red rises, 20 levels a block
+               for (int i = 0; i < 8; i++)
+               {
+                  const bool good = i < fg ? std::abs(pr[i] - nr[i]) <= 1 && pr[i] >= 0 : pr[i] == 255;
+                  if (!good)
+                     fprintf(stderr, "PROBE bg narrow: fg %d block %d protected %d narrowed %d\n", fg, i, pr[i], nr[i]);
+                  same = same && good;
+               }
+            }
+            expect("parity: protection narrows the tolerance to the foreground in one dab", same);
+            doc->RemoveLayer(q);
+            doc->Commit();
+         }
          br = br0;
          sTool = tool0;
          doc->RemoveLayer(p);
          doc->Commit();
+         sSel.clear();
+      }
+      // Image Size with a resolution and the Crop tool's target (PhotoCraft image_cmds tests): a resolution alone keeps
+      // the pixels, Keep print size resamples, a side given wins; type keeps its pixel size so it scales with the
+      // pixels only and area type wraps where it did; a crop to W x H x resolution is one call, also after a turn.
+      {
+         const std::string keep = doc->DocText();
+         auto restore = [&]() { doc->SetDocText(keep); doc->Commit(); doc->Layers(); };
+         auto readAt = [&](const std::vector<int>& set, int x, int y, uint8_t out[4])
+         {
+            std::vector<uint8_t> v;
+            const int DW = doc->Doc().w, DH = doc->Doc().h;
+            if (x < 0 || y < 0 || x >= DW || y >= DH || !doc->RenderSet(set, ++sParFrame, v) || v.size() < (size_t)DW * DH * 4)
+               return false;
+            std::copy_n(&v[((size_t)y * DW + x) * 4], 4, out);
+            return true;
+         };
+         auto ink = [&](int id, int& iw, int& ih)
+         {
+            std::vector<uint8_t> v;
+            const int DW = doc->Doc().w, DH = doc->Doc().h;
+            if (!doc->RenderSet({ id }, ++sParFrame, v) || v.size() < (size_t)DW * DH * 4)
+               return false;
+            int x0 = DW, y0 = DH, x1 = -1, y1 = -1;
+            for (int y = 0; y < DH; y++)
+               for (int x = 0; x < DW; x++)
+                  if (v[((size_t)y * DW + x) * 4 + 3] > 0)
+                  {
+                     x0 = std::min(x0, x); x1 = std::max(x1, x);
+                     y0 = std::min(y0, y); y1 = std::max(y1, y);
+                  }
+            iw = x1 - x0 + 1;
+            ih = y1 - y0 + 1;
+            return x1 >= 0;
+         };
+         doc->ImageSizeDpi(4 * W, 0, 300.0f, false);
+         const bool sideWins = doc->Doc().w == 4 * W && doc->Doc().h == 4 * H;
+         restore();
+         doc->ImageSizeDpi(0, 0, 300.0f, false);
+         const bool resOnly = doc->Doc().w == W && doc->Doc().h == H && doc->Doc().dpi == 300.0f;
+         expect("parity: resolution only change", resOnly);
+         restore();
+         doc->ImageSizeDpi(0, 0, 144.0f, false);
+         const bool p1 = doc->Doc().w == W && doc->Doc().h == H && doc->Doc().dpi == 144.0f;
+         doc->ImageSizeDpi(0, 0, 288.0f, true);
+         const bool p2 = doc->Doc().w == 2 * W && doc->Doc().h == 2 * H && doc->Doc().dpi == 288.0f &&
+                         doc->DocText().find("\ndpi 288\n") != std::string::npos;
+         doc->ImageSizeDpi(W, 0, 72.0f, true);
+         const bool p3 = doc->Doc().w == W && doc->Doc().h == H && doc->Doc().dpi == 72.0f;
+         if (!(p1 && p2 && p3 && sideWins))
+            fprintf(stderr, "PROBE image dpi: %d %d %d side %d now %d x %d @ %.0f\n", p1, p2, p3, sideWins, doc->Doc().w, doc->Doc().h, doc->Doc().dpi);
+         expect("parity: image size keep print size resamples to the resolution", p1 && p2 && p3 && sideWins);
+         restore();
+         // Type: twice the pixels at twice the ppi is twice as tall (not 4x); with the pixels kept it stays.
+         {
+            bool typeOk = true;
+            for (int k : { 2, 1 })
+            {
+               const int t = doc->AddTextLayer("Hi", 10.0f, 50.0f, 0.0f);
+               doc->Commit();
+               int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+               const bool a = ink(t, w0, h0) && h0 > 4;
+               if (k == 2)
+                  doc->ImageSizeDpi(2 * W, 2 * H, 144.0f, false);
+               else
+                  doc->ImageSizeDpi(0, 0, 144.0f, false);
+               const bool b = a && ink(t, w1, h1) && std::abs(h1 - h0 * k) <= 2;
+               if (!b)
+                  fprintf(stderr, "PROBE type dpi: k %d h %d -> %d\n", k, h0, h1);
+               typeOk = typeOk && b;
+               restore();
+            }
+            expect("parity: image size with a new resolution scales type with the pixels only", typeOk);
+         }
+         // Area type: the same words on the same lines, so the block scales by the pixel factor alone.
+         {
+            bool areaOk = true;
+            for (int k : { 1, 2 })
+            {
+               const int t = doc->AddTextLayer("The quick brown fox jumps over the lazy dog and keeps on running far", 50.0f, 50.0f, 200.0f);
+               doc->Commit();
+               int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+               const bool a = ink(t, w0, h0) && h0 > 20;
+               if (k == 2)
+                  doc->ImageSizeDpi(2 * W, 2 * H, 144.0f, false);
+               else
+                  doc->ImageSizeDpi(0, 0, 144.0f, false);
+               const bool b = a && ink(t, w1, h1) && std::abs(w1 - w0 * k) <= 3 && std::abs(h1 - h0 * k) <= 3;
+               if (!b)
+                  fprintf(stderr, "PROBE area dpi: k %d %d x %d -> %d x %d\n", k, w0, h0, w1, h1);
+               areaOk = areaOk && b;
+               restore();
+            }
+            expect("parity: a resolution change keeps area type wrapping where it was", areaOk);
+         }
+         // A 1 px checkerboard: Nearest halving keeps only source values; a smooth 8x reduction is its even average,
+         // not aliased black and white (PhotoCraft nearest_neighbor_reduction..., large_downscale_is_prefiltered).
+         {
+            auto checker = [&]() -> int
+            {
+               const int q = doc->AddPaintLayer();
+               const float blk[3] = { 0.0f, 0.0f, 0.0f }, wht[3] = { 1.0f, 1.0f, 1.0f };
+               doc->SelectAll();
+               doc->FillPixels(q, blk, 1.0f);
+               std::vector<uint8_t> region((size_t)W * H, 0);
+               for (int y = 0; y < H; y++)
+                  for (int x = 0; x < W; x++)
+                     region[(size_t)y * W + x] = (x + y) % 2 == 0 ? 255 : 0;
+               doc->CombineSelection(region, Scene2DNode::kSelNew);
+               doc->FillPixels(q, wht, 1.0f);
+               doc->Deselect();
+               doc->Commit();
+               return q;
+            };
+            int q = checker();
+            doc->ImageSizeDpi(W / 2, H / 2, 0.0f, false, true);
+            bool pure = doc->Doc().w == W / 2;
+            {
+               std::vector<uint8_t> v;
+               const int DW = doc->Doc().w, DH = doc->Doc().h;
+               pure = pure && doc->RenderSet({ q }, ++sParFrame, v) && v.size() >= (size_t)DW * DH * 4;
+               for (int y = DH / 4; pure && y < DH * 3 / 4; y += 7)
+                  for (int x = DW / 4; x < DW * 3 / 4; x += 5)
+                  {
+                     const int c = v[((size_t)y * DW + x) * 4];
+                     pure = pure && (c <= 2 || c >= 253);
+                  }
+            }
+            expect("parity: nearest neighbor reduction keeps source values", pure);
+            restore();
+            q = checker();
+            doc->ImageSizeDpi(W / 8, H / 8, 0.0f, false, false);
+            int lo = 255, hi = 0;
+            {
+               std::vector<uint8_t> v;
+               const int DW = doc->Doc().w, DH = doc->Doc().h;
+               if (doc->RenderSet({ q }, ++sParFrame, v) && v.size() >= (size_t)DW * DH * 4)
+                  for (int y = DH / 4; y < DH * 3 / 4; y++)
+                     for (int x = DW / 4; x < DW * 3 / 4; x++)
+                     {
+                        const int c = v[((size_t)y * DW + x) * 4];
+                        lo = std::min(lo, c);
+                        hi = std::max(hi, c);
+                     }
+            }
+            if (hi - lo >= 40 || lo < 90 || hi > 210)
+               fprintf(stderr, "PROBE prefilter: lo %d hi %d\n", lo, hi);
+            expect("parity: large downscale is prefiltered", hi >= lo && hi - lo < 40 && lo >= 90 && hi <= 210);
+            restore();
+         }
+         // Crop to 1200 x 1500 at 300 ppi from a 100 x 125 frame: the red frame fills the result.
+         {
+            const int q = doc->AddPaintLayer();
+            doc->SelectRect(100.0f, 100.0f, 200.0f, 225.0f, Scene2DNode::kSelNew, 0.0f, false);
+            doc->FillPixels(q, red, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            doc->CropToTarget(100.0f, 100.0f, 200.0f, 225.0f, 0.0f, 1200, 1500, 300.0f);
+            bool filled = doc->Doc().w == 1200 && doc->Doc().h == 1500 && doc->Doc().dpi == 300.0f;
+            const int spots[3][2] = { { 0, 0 }, { 600, 750 }, { 1199, 1499 } };
+            for (const auto& xy : spots)
+            {
+               uint8_t c[4] = {};
+               const bool got = readAt({ q }, xy[0], xy[1], c);
+               if (!got || c[0] != 255 || c[1] != 0 || c[2] != 0 || c[3] != 255)
+                  fprintf(stderr, "PROBE crop target at %d,%d: got %d %d %d %d %d\n", xy[0], xy[1], (int)got, c[0], c[1], c[2], c[3]);
+               filled = filled && got && c[0] == 255 && c[1] == 0 && c[2] == 0 && c[3] == 255;
+            }
+            if (!filled)
+               fprintf(stderr, "PROBE crop target: %d x %d @ %.0f\n", doc->Doc().w, doc->Doc().h, doc->Doc().dpi);
+            expect("parity: crop to a target size and resolution is one step", filled);
+            restore();
+            doc->CropToTarget(10.0f, 0.0f, 20.0f, 20.0f, 90.0f, 30, 60, 0.0f);
+            const bool turned = doc->Doc().w == 30 && doc->Doc().h == 60;
+            restore();
+            doc->CropToTarget(2.0f, 3.0f, 32.0f, 13.0f, 0.0f, 0, 0, 150.0f);
+            const bool resAlone = doc->Doc().w == 30 && doc->Doc().h == 10 && doc->Doc().dpi == 150.0f;
+            if (!turned || !resAlone)
+               fprintf(stderr, "PROBE crop target turned %d res %d\n", turned, resAlone);
+            expect("parity: crop target resamples after a turned crop and resolution alone keeps the pixels", turned && resAlone);
+            restore();
+         }
+         // Crop Fill: Content-Aware (PhotoCraft crop_fill): 8-connected pieces with their bounds, exact unrotated
+         // coverage, and a crop past the canvas whose added strip is rebuilt from the green beside it.
+         {
+            const uint32_t u = Scene2DNode::kUnlabelled;
+            std::vector<uint32_t> l = { u, 0, 0, 0, 0, u, 0, u, 0, 0, 0, u, 0, 0, 0, 0, 0, 0, 0, 0, 0, u, u, 0 };
+            const auto pieces = Scene2DNode::LabelComponents(l, 6, 4);
+            const bool comps = pieces.size() == 3 && pieces[0] == std::array<int, 4> { 0, 0, 2, 2 } &&
+                               pieces[1] == std::array<int, 4> { 5, 0, 6, 2 } && pieces[2] == std::array<int, 4> { 3, 3, 5, 4 } &&
+                               l[7] == 1 && l[11] == 2 && l[22] == 3;
+            if (!comps)
+               fprintf(stderr, "PROBE crop fill components: %zu pieces l7 %u l11 %u l22 %u\n", pieces.size(), l[7], l[11], l[22]);
+            expect("parity: components are 8 connected with their bounds", comps);
+            const double m[6] = { 1, 0, 0, 1, -2, 0 };
+            const double mg = Scene2DNode::CropMargin(m, false);
+            const bool cover = !Scene2DNode::CropCovered(m, 5, 4, 1, 0, mg) && Scene2DNode::CropCovered(m, 5, 4, 2, 0, mg) &&
+                               Scene2DNode::CropCovered(m, 5, 4, 6, 0, mg) && !Scene2DNode::CropCovered(m, 5, 4, 7, 0, mg);
+            expect("parity: unrotated coverage is exact", cover);
+            const float grn[3] = { 0.1f, 0.7f, 0.2f };
+            const int q = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(q, grn, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            const int W0 = doc->Doc().w, H0 = doc->Doc().h;
+            const int f = doc->CropContentAware(q, 0.0f, 0.0f, (float)W0 + 40.0f, (float)H0, 0.0f);
+            int filled = 0, bad = 0;
+            {
+               std::vector<uint8_t> v;
+               const int DW = doc->Doc().w, DH = doc->Doc().h;
+               if (f > 0 && doc->RenderSet({ f }, ++sParFrame, v) && v.size() >= (size_t)DW * DH * 4)
+                  for (int y = 4; y < DH - 4; y += 9)
+                     for (int x = W0 + 2; x < DW - 2; x += 5)
+                     {
+                        const uint8_t* c = &v[((size_t)y * DW + x) * 4];
+                        filled++;
+                        if (c[3] < 250 || std::abs(c[1] - 178) > 12 || c[0] > 40)
+                           bad++;
+                     }
+            }
+            if (f <= 0 || filled == 0 || bad > 0)
+               fprintf(stderr, "PROBE crop fill: layer %d doc %dx%d sampled %d bad %d\n", f, doc->Doc().w, doc->Doc().h, filled, bad);
+            expect("crop fill rebuilds an added strip from beside it", f > 0 && doc->Doc().w == W0 + 40 && filled > 0 && bad == 0);
+            restore();
+         }
+         // Crop and Straighten Photos (PhotoCraft finds_rotated_photos_in_reading_order): three turned, textured photos on
+         // a near-white scan come back in reading order with their turn, centre and sides; a blank scan finds none.
+         {
+            struct P { double cx, cy, w, h, a; };
+            const P truth[3] = { { 150, 120, 180, 120, 7 }, { 450, 130, 160, 130, -12 }, { 300, 330, 220, 110, 3 } };
+            const int SW = 600, SH = 440;
+            auto scan = [&](bool blank) {
+               std::vector<uint8_t> v((size_t)SW * SH * 4);
+               for (int y = 0; y < SH; y++)
+                  for (int x = 0; x < SW; x++)
+                  {
+                     float c[3] = { blank ? 1.0f : 0.97f, blank ? 1.0f : 0.97f, blank ? 1.0f : 0.96f };
+                     for (int k = 0; k < 3 && !blank; k++)
+                     {
+                        const double r = truth[k].a * 3.14159265358979 / 180.0, sn = std::sin(r), cs = std::cos(r);
+                        const double dx = x + 0.5 - truth[k].cx, dy = y + 0.5 - truth[k].cy;
+                        const double u = cs * dx + sn * dy, w = -sn * dx + cs * dy;
+                        if (std::fabs(u) < truth[k].w / 2 && std::fabs(w) < truth[k].h / 2)
+                        {
+                           const float t = (float)(std::sin(u * 0.05) * std::cos(w * 0.07));
+                           c[0] = 0.3f + 0.2f * t, c[1] = 0.2f + 0.1f * k, c[2] = 0.5f - 0.2f * t;
+                        }
+                     }
+                     uint8_t* o = &v[((size_t)y * SW + x) * 4];
+                     for (int ch = 0; ch < 3; ch++)
+                        o[ch] = (uint8_t)std::lround(std::clamp(c[ch], 0.0f, 1.0f) * 255.0f);
+                     o[3] = 255;
+                  }
+               return v;
+            };
+            const std::vector<uint8_t> sv = scan(false);
+            const auto found = Scene2DNode::FindPhotos(SW, SH, sv);
+            bool ok = found.size() == 3;
+            for (size_t k = 0; ok && k < 3; k++)
+            {
+               const auto& f = found[k];
+               const P& t = truth[k];
+               if (std::fabs(f.angle - t.a) >= 1.0 || std::fabs(f.cx - t.cx) >= 3.0 || std::fabs(f.cy - t.cy) >= 3.0 ||
+                   std::fabs(f.w - t.w) >= 6.0 || std::fabs(f.h - t.h) >= 6.0)
+               {
+                  fprintf(stderr, "PROBE find photos %zu: c %.1f,%.1f size %.1f x %.1f angle %.2f\n", k, f.cx, f.cy, f.w, f.h, f.angle);
+                  ok = false;
+               }
+            }
+            const bool none = Scene2DNode::FindPhotos(SW, SH, scan(true)).empty();
+            if (!ok || !none)
+               fprintf(stderr, "PROBE find photos: found %zu blank-empty %d\n", found.size(), (int)none);
+            expect("parity: finds rotated photos in reading order", ok && none);
+            // In the document: a scan layer gives three upright photo layers.
+            if (doc->Doc().w >= SW && doc->Doc().h >= SH)
+            {
+               const int sc = doc->AddFileLayer(0, "Scan", 0, 0, SW, SH, sv);
+               doc->Commit();
+               const size_t n0 = doc->Layers().size();
+               const int made = doc->StraightenPhotos(sc);
+               const bool layers = made == 3 && doc->Layers().size() == n0 + 3;
+               if (!layers)
+                  fprintf(stderr, "PROBE straighten photos: made %d layers %zu -> %zu\n", made, n0, doc->Layers().size());
+               expect("crop and straighten photos makes one upright layer a photo", layers);
+               restore();
+            }
+         }
+      }
+      // Pencil (PhotoCraft pencil_is_aliased_and_auto_erases, live_pencil_matches_the_committed_pencil_and_auto_erases):
+      // every pixel is fully on or off; with Auto erase a stroke starting on the foreground paints the background colour,
+      // live as it will be committed, and one starting elsewhere paints the foreground.
+      {
+         const int tool0 = sTool;
+         const float fg0[3] = { sFg[0], sFg[1], sFg[2] }, bg0[3] = { sBg[0], sBg[1], sBg[2] };
+         const int q = doc->AddPaintLayer();
+         doc->Commit();
+         SelectOnly(q);
+         sTool = kBrush;
+         BrushEngine::Brush& br = ToolBrush();
+         const BrushEngine::Brush br0 = br;
+         br.size = 5.0f;
+         br.opacity = br.flow = 1.0f;
+         br.pressureSize = br.pressureOpacity = false;
+         br.pencil = true;
+         br.autoErase = false;
+         sFg[0] = sFg[1] = sFg[2] = 0.0f;
+         sBg[0] = sBg[1] = sBg[2] = 1.0f;
+         const float yy = (float)(H / 2) + 0.3f;
+         auto stroke = [&](float x0, float y0, float x1, float y1, uint8_t* live, int lx, int ly)
+         {
+            sHaveLast = false;
+            BeginStroke(doc, ImVec2(x0, y0), false);
+            const bool on = doc->Painting();
+            for (int i = 1; i <= 16 && on; i++)
+               doc->PaintTo(x0 + (x1 - x0) * i / 16.0f, y0 + (y1 - y0) * i / 16.0f, 1.0f);
+            if (live != nullptr && !(on && pixel({ q }, lx, ly, live)))
+               live[3] = 0;
+            if (on)
+               EndStroke(doc);
+            doc->Commit();
+            return on;
+         };
+         bool aliased = stroke(100.0f, yy, 300.0f, yy, nullptr, 0, 0);
+         std::vector<uint8_t> rgba;
+         int partial = 0, inked = 0;
+         if (aliased && doc->RenderSet({ q }, ++sParFrame, rgba) && rgba.size() >= (size_t)W * H * 4)
+            for (int y = H / 2 - 8; y <= H / 2 + 8; y++)
+               for (int x = 90; x <= 310; x++)
+               {
+                  const uint8_t a = rgba[((size_t)y * W + x) * 4 + 3];
+                  partial += a != 0 && a != 255;
+                  inked += a == 255;
+               }
+         br.autoErase = true;
+         uint8_t live[4] = {}, done[4] = {}, other[4] = {};
+         const bool s1 = stroke(200.0f, yy, 200.0f, yy + 60.0f, live, 200, H / 2 + 40);
+         const bool got1 = pixel({ q }, 200, H / 2 + 40, done);
+         const bool s2 = stroke(400.0f, yy + 60.0f, 400.0f, yy + 80.0f, nullptr, 0, 0);
+         const bool got2 = pixel({ q }, 400, H / 2 + 70, other);
+         const bool white = got1 && done[0] == 255 && done[1] == 255 && done[2] == 255 && done[3] == 255;
+         const bool black = got2 && other[0] == 0 && other[1] == 0 && other[2] == 0 && other[3] == 255;
+         if (partial != 0 || inked == 0 || !white || !black || std::memcmp(live, done, 4) != 0)
+            fprintf(stderr, "PROBE pencil: partial %d inked %d done %d %d %d %d live %d %d %d %d other %d %d %d %d\n", partial, inked, done[0],
+                    done[1], done[2], done[3], live[0], live[1], live[2], live[3], other[0], other[1], other[2], other[3]);
+         expect("parity: pencil is aliased and auto erases", aliased && partial == 0 && inked > 0 && s1 && s2 && white && black);
+         expect("parity: live pencil matches the committed pencil and auto erases", s1 && white && std::memcmp(live, done, 4) == 0);
+         br = br0;
+         sTool = tool0;
+         std::copy(fg0, fg0 + 3, sFg);
+         std::copy(bg0, bg0 + 3, sBg);
+         doc->RemoveLayer(q);
+         doc->Commit();
+         sSel.clear();
+      }
+      // Colour Replace with Hard edge (PhotoCraft replace_anti_alias_tests, Anti-alias off = Hard edge): red with a white
+      // gap 20..40 px below an 80 px click; the row above the gap is fully replaced and the gap stays white either way;
+      // a soft tip with Hard edge on replaces fully over the reach the soft tip has, which keeps its falloff.
+      {
+         const int tool0 = sTool;
+         const float fg0[3] = { sFg[0], sFg[1], sFg[2] };
+         const float rd[3] = { 220.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f }, white[3] = { 1.0f, 1.0f, 1.0f };
+         const int cx = 400, cy = H / 2;
+         sTool = kColourReplace;
+         BrushEngine::Brush& br = ToolBrush();
+         const BrushEngine::Brush br0 = br;
+         sFg[0] = sFg[1] = 0.0f;
+         sFg[2] = 1.0f;
+         auto click = [&](bool hard, float hardness, std::vector<uint8_t>& out) -> bool
+         {
+            const int q = doc->AddPaintLayer();
+            doc->SelectAll();
+            doc->FillPixels(q, rd, 1.0f);
+            doc->SelectRect(0.0f, (float)(cy + 20), (float)W, (float)(cy + 40), Scene2DNode::kSelNew, 0.0f, false);
+            doc->FillPixels(q, white, 1.0f);
+            doc->Deselect();
+            doc->Commit();
+            SelectOnly(q);
+            br.size = 80.0f;
+            br.hardness = hardness;
+            br.spacing = 0.25f;
+            br.opacity = br.flow = 1.0f;
+            br.pressureSize = br.pressureOpacity = false;
+            br.keyTolerance = 0.3f;
+            br.pencil = hard;
+            sHaveLast = false;
+            BeginStroke(doc, ImVec2((float)cx, (float)cy), false);
+            const bool on = doc->Painting();
+            if (on)
+               EndStroke(doc);
+            doc->Commit();
+            const bool got = on && doc->RenderSet({ q }, ++sParFrame, out) && out.size() >= (size_t)W * H * 4;
+            doc->RemoveLayer(q);
+            doc->Commit();
+            return got;
+         };
+         auto at = [&](const std::vector<uint8_t>& v, int x, int y, int c) { return (int)v[((size_t)y * W + x) * 4 + c]; };
+         auto isRed = [&](const std::vector<uint8_t>& v, int x, int y)
+         {
+            return std::abs(at(v, x, y, 0) - 220) <= 1 && std::abs(at(v, x, y, 1) - 30) <= 1 && std::abs(at(v, x, y, 2) - 30) <= 1;
+         };
+         auto isWhite = [&](const std::vector<uint8_t>& v, int x, int y)
+         {
+            return at(v, x, y, 0) == 255 && at(v, x, y, 1) == 255 && at(v, x, y, 2) == 255;
+         };
+         std::vector<uint8_t> ref;
+         const bool okRef = click(true, 1.0f, ref);
+         int full[3] = { 0, 0, 0 };
+         for (int c = 0; c < 3 && okRef; c++)
+            full[c] = at(ref, cx, cy, c);
+         auto isFull = [&](const std::vector<uint8_t>& v, int x, int y)
+         {
+            return std::abs(at(v, x, y, 0) - full[0]) <= 3 && std::abs(at(v, x, y, 1) - full[1]) <= 3 && std::abs(at(v, x, y, 2) - full[2]) <= 3;
+         };
+         bool boundary = okRef && !isRed(ref, cx, cy);
+         for (bool hard : { false, true })
+         {
+            std::vector<uint8_t> v;
+            const bool ok = click(hard, 1.0f, v) && isFull(v, cx, cy + 19) && isWhite(v, cx, cy + 20);
+            if (!ok)
+               fprintf(stderr, "PROBE replace boundary: hard %d\n", hard ? 1 : 0);
+            boundary = boundary && ok;
+         }
+         expect("parity: a colour boundary stays hard either way", boundary);
+         bool soft = okRef;
+         for (float hardness : { 0.0f, 0.5f })
+         {
+            std::vector<uint8_t> on, off;
+            if (!click(false, hardness, on) || !click(true, hardness, off))
+            {
+               soft = false;
+               continue;
+            }
+            int partialOn = 0, bad = 0, reach = 0;
+            for (int y = cy - 50; y <= cy + 50; y++)
+               for (int x = cx - 50; x <= cx + 50; x++)
+               {
+                  if (y >= cy + 20 && y < cy + 40)
+                  {
+                     bad += !isWhite(on, x, y) || !isWhite(off, x, y);
+                     continue;
+                  }
+                  bad += !isRed(off, x, y) && !isFull(off, x, y);
+                  // The reach: the measured soft tip reaches past its radius, and its outermost pixels round to nothing
+                  // (a weight under about one 8-bit level of the change), so there Hard edge may replace what anti alias
+                  // leaves red, out to where the tip still shows (0.002); past that, or the other way round, nothing is let off.
+                  const float r = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+                  const float wIn = BrushEngine::RoundTipWeight(std::max(r - 1.5f, 0.0f), 40.0f, hardness);
+                  const float wOut = BrushEngine::RoundTipWeight(r + 1.5f, 40.0f, hardness);
+                  // Measured: anti alias still rounds a weight of about 0.016 (four 8-bit levels) to nothing on this colour change.
+                  const bool rimRounds = isRed(on, x, y) && isFull(off, x, y) && wIn < 6.0f / 255.0f && wOut <= 0.004f + 3.0f / 255.0f;
+                  if (isRed(on, x, y) != isRed(off, x, y) && !rimRounds)
+                     reach++;
+                  partialOn += !isRed(on, x, y) && !isFull(on, x, y);
+               }
+            if (bad != 0 || reach != 0 || partialOn == 0)
+               fprintf(stderr, "PROBE replace soft: hardness %.1f bad %d reach %d partial %d\n", hardness, bad, reach, partialOn);
+            soft = soft && bad == 0 && reach == 0 && partialOn > 0;
+         }
+         expect("parity: a soft tip with anti alias off replaces fully over the same reach", soft);
+         br = br0;
+         sTool = tool0;
+         std::copy(fg0, fg0 + 3, sFg);
          sSel.clear();
       }
       // Bug 15: copy names, the pixel lock, text names, Duplicate Document, Group from Layers.
@@ -16011,6 +26964,550 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
             doc->RemoveLayer(gid);
          doc->Commit();
          sSel.clear();
+      }
+      {
+         // Group from Layers takes the dialog's options in one step; No Color leaves the layers' own colours; undo removes
+         // it and redo brings it back closed. Ctrl+G with a colour labels the group and every layer in it.
+         const int a = doc->AddPaintLayer(), b = doc->AddPaintLayer();
+         doc->FindLayer(a)->label = 1;
+         doc->Commit();
+         sSel = { a, b };
+         const size_t u = gUndoStack.size();
+         Scene2DNode::GroupOptions o;
+         o.name = "Pair";
+         o.label = 0;
+         o.blend = 0;
+         o.opacity = 0.5f;
+         const int g = GroupFromLayers(doc, o);
+         const Layer* gl = doc->FindLayer(g);
+         const bool opts = gl != nullptr && gl->name == "Pair" && gl->blend == 0 && gl->opacity == 0.5f && gl->label == 0 && !gl->open &&
+                           doc->FindLayer(a)->label == 1 && gUndoStack.size() == u + 1 && gUndoStack.back().label == "Group from Layers";
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         const bool undone = doc->FindLayer(g) == nullptr;
+         Redo();
+         doc = FindDoc();
+         doc->Layers();
+         const bool redone = doc->FindLayer(g) != nullptr && !doc->FindLayer(g)->open;
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         Scene2DNode::GroupOptions c;
+         c.label = 4;
+         c.labelLayers = true;
+         sSel = { a, b };
+         const int g2 = GroupFromLayers(doc, c);
+         const bool green = g2 != 0 && doc->FindLayer(g2)->label == 4 && doc->FindLayer(a)->label == 4 && doc->FindLayer(b)->label == 4 &&
+                            !doc->FindLayer(g2)->open;
+         fprintf(stderr, "PROBE group options: opts %d undo %d redo %d colour %d\n", (int)opts, (int)undone, (int)redone, (int)green);
+         expect("parity: group from layers is collapsed and takes the dialog options", opts && undone && redone && green);
+         for (int id : { g2, a, b })
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+         sSel.clear();
+      }
+      {
+         // Group nesting cap: wrapping a layer kMaxGroupDepth times is allowed, once more is refused with no history step;
+         // inside the innermost group a plain layer still fits, but a new group, a pasted group or a moved group goes
+         // beside it (or stays put) so the document never nests deeper.
+         using N = Scene2DNode;
+         const int a = doc->AddPaintLayer();
+         int outer = a, innermost = 0;
+         for (int i = 0; i < N::kMaxGroupDepth; i++)
+         {
+            outer = doc->GroupLayers({ outer });
+            if (i == 0)
+               innermost = outer;
+         }
+         const bool full = outer != 0 && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         const bool refused = !doc->CanGroup({ outer }) && doc->GroupLayers({ outer }) == 0 && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         sSel = { outer };
+         const size_t u = gUndoStack.size();
+         sPending.what = Pending::Group;
+         RunPending(doc);
+         doc = FindDoc();
+         const bool noStep = gUndoStack.size() == u && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         fprintf(stderr, "PROBE group cap: full %d refused %d noStep %d depth %d\n", (int)full, (int)refused, (int)noStep, doc->MaxGroupDepth());
+         expect("parity: grouping is capped at the document nesting limit", full && refused && noStep);
+
+         const int fits = doc->AddLayer(N::Kind::Paint, 0, a).id;
+         const bool plainFits = doc->FindLayer(fits)->parent == innermost && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         const int ng = doc->AddLayer(N::Kind::Group, 0, a).id;
+         const bool groupBeside = doc->FindLayer(ng)->parent != innermost && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         const int p = doc->AddPaintLayer();
+         const int pg = doc->GroupLayers({ p });
+         const std::vector<int> pasted = doc->PasteLayers(doc->CopyLayers({ pg }), a, 0.0f, 0.0f);
+         const bool pasteBeside = pasted.size() == 1 && doc->FindLayer(pasted[0])->parent != innermost &&
+                                  doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         doc->MoveLayer(pg, innermost, false, true);
+         const bool moveRefused = doc->FindLayer(pg)->parent == 0 && doc->MaxGroupDepth() == N::kMaxGroupDepth;
+         fprintf(stderr, "PROBE group cap nesting: plain %d group %d paste %d move %d\n", (int)plainFits, (int)groupBeside,
+                 (int)pasteBeside, (int)moveRefused);
+         expect("parity: nesting stops at the group depth limit", plainFits && groupBeside && pasteBeside && moveRefused &&
+                                                                    doc->FindLayer(a) != nullptr);
+         for (int id : { outer, pg, pasted.empty() ? 0 : pasted[0] })
+            if (id != 0 && doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+         sSel.clear();
+      }
+      {
+         // Stamp Visible with an open group active lands above the group, outside it; with a layer inside the group
+         // active it lands above that layer, inside the group.
+         const int a = doc->AddPaintLayer();
+         const float red[3] = { 1.0f, 0.0f, 0.0f };
+         doc->FillPixels(a, red, 1.0f);
+         const int g = doc->GroupLayers({ a });
+         const int b = doc->AddPaintLayer();
+         doc->MoveLayer(b, g, false);
+         doc->FindLayer(g)->open = true;
+         doc->FindLayer(g)->opacity = 0.5f;
+         doc->Commit();
+         auto indexOf = [&](int id) {
+            const auto& ls = doc->Layers();
+            for (int i = 0; i < (int)ls.size(); i++)
+               if (ls[i].id == id)
+                  return i;
+            return -1;
+         };
+         auto topAbove = [&](int id) {   // the next layer up in the same parent
+            const Layer* l = doc->FindLayer(id);
+            const auto& ls = doc->Layers();
+            for (int i = indexOf(id) + 1; l != nullptr && i < (int)ls.size(); i++)
+               if (ls[i].parent == l->parent)
+                  return ls[i].id;
+            return 0;
+         };
+         SelectOnly(g);
+         sPending.what = Pending::StampVisible;
+         RunPending(doc);
+         doc = FindDoc();
+         const int stamp = sSel.size() == 1 ? sSel[0] : 0;
+         const bool outside = stamp != 0 && stamp != g && doc->FindLayer(stamp)->parent == doc->FindLayer(g)->parent &&
+                              topAbove(g) == stamp && topAbove(stamp) == b && doc->ChildrenOf(g) == std::vector<int>{ a };
+         SelectOnly(a);
+         sPending.what = Pending::StampVisible;
+         RunPending(doc);
+         doc = FindDoc();
+         const int inside = sSel.size() == 1 ? sSel[0] : 0;
+         const bool within = inside != 0 && doc->FindLayer(inside)->parent == g && doc->ChildrenOf(g) == std::vector<int>{ a, inside };
+         fprintf(stderr, "PROBE stamp over open group: stamp %d outside %d inside %d within %d\n", stamp, (int)outside, inside, (int)within);
+         expect("parity: stamp visible goes above an open group", outside && within);
+         for (int id : { g, stamp, b })
+            if (id != 0 && doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+         sSel.clear();
+      }
+      {
+         // Transfer effects: Alt-drop of the whole style copies it, one fx dropped moves just that one, the whole style
+         // dropped moves everything; one history step per drop, undo puts it back; bad drops change nothing.
+         using N = Scene2DNode;
+         const int a = doc->AddPaintLayer(), b = doc->AddPaintLayer(), c = doc->AddPaintLayer();
+         Layer* al = doc->FindLayer(a);
+         al->fx[0] = N::FxDefault(0);
+         al->fx[0].on = true;
+         int overlay = -1;
+         for (int k = 1; k < N::kFxCount && overlay < 0; k++)
+            if (std::string(N::FxName(k)).find("Colo") != std::string::npos)
+               overlay = k;
+         if (overlay < 0)
+            overlay = N::kFxCount - 1;
+         al->fx[overlay] = N::FxDefault(overlay);
+         al->fx[overlay].on = true;
+         doc->Commit();
+         auto ons = [&](int id) {
+            std::vector<int> v;
+            if (const Layer* l = doc->FindLayer(id))
+            {
+               for (int k = 0; k < N::kFxCount; k++)
+                  if (l->fx[k].on)
+                     v.push_back(k);
+               for (const auto& m : l->fxMore)
+                  if (m.second.on)
+                     v.push_back(100 + m.first);
+            }
+            return v;
+         };
+         const std::vector<int> both = ons(a);
+         const bool copied = TransferFx(doc, a, b, -1, true) && ons(a) == both && ons(b) == both;
+         const bool oneMoved = TransferFx(doc, a, c, overlay, false) && ons(a) == std::vector<int>{ 0 } && ons(c) == std::vector<int>{ overlay };
+         const bool allMoved = TransferFx(doc, b, a, -1, false) && ons(b).empty() && ons(a) == both;
+         const size_t u = gUndoStack.size();
+         const bool step = TransferFx(doc, a, b, -1, false) && gUndoStack.size() == u + 1;
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         const bool undone = ons(a) == both && ons(b).empty();
+         const size_t u2 = gUndoStack.size();
+         const bool bad = !TransferFx(doc, a, a, -1, false) && !TransferFx(doc, a, 999999, -1, false) &&
+                          !TransferFx(doc, a, b, 7, false) && !TransferFx(doc, a, b, -2, false) && !TransferFx(doc, b, a, -1, false) &&
+                          gUndoStack.size() == u2 && ons(a) == both && ons(b).empty();
+         fprintf(stderr, "PROBE transfer effects: copy %d one %d all %d step %d undo %d bad %d\n", (int)copied, (int)oneMoved,
+                 (int)allMoved, (int)step, (int)undone, (int)bad);
+         expect("parity: transfer effects moves or copies between layers", copied && oneMoved && allMoved && step && undone && bad);
+         for (int id : { a, b, c })
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+         sSel.clear();
+      }
+      {
+         // Add "copy" to copies off: an Alt-drop copy and a Duplicate keep the name; on, the duplicate is "… copy".
+         const int a = doc->AddPaintLayer(), b = doc->AddPaintLayer();
+         doc->FindLayer(a)->name = "Test 0";
+         doc->FindLayer(b)->name = "Test 1";
+         doc->Commit();
+         const bool keep = Scene2DNode::sCopySuffix;
+         Scene2DNode::sCopySuffix = false;
+         const int d0 = doc->Duplicate(a);
+         doc->MoveLayer(d0, b, true);
+         const int d1 = doc->Duplicate(b);
+         const bool off = doc->FindLayer(d0)->name == "Test 0" && doc->FindLayer(d1)->name == "Test 1";
+         Scene2DNode::sCopySuffix = true;
+         const int d2 = doc->Duplicate(b);
+         const bool on = doc->FindLayer(d2)->name.find("copy") != std::string::npos;
+         Scene2DNode::sCopySuffix = keep;
+         fprintf(stderr, "PROBE copy suffix: off %d on %d ('%s')\n", (int)off, (int)on, doc->FindLayer(d2)->name.c_str());
+         expect("parity: preview copy and no copy suffix option match committed layers", off && on);
+         for (int id : { a, b, d0, d1, d2 })
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         doc->Commit();
+      }
+      {
+         // Export Layer: a one-pixel checker exported at 200% nearest is a two-pixel checker, the same in the PNG read
+         // back; a misspelt or missing method is refused naming "resample"; exporting never edits the document.
+         const int W = doc->Doc().w, H = doc->Doc().h;
+         std::vector<uint8_t> px((size_t)W * H * 4);
+         for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+               uint8_t* p = &px[((size_t)y * W + x) * 4];
+               const bool red = (x + y) % 2 == 0;
+               p[0] = red ? 255 : 0, p[1] = 0, p[2] = red ? 0 : 255, p[3] = 255;
+            }
+         const int a = doc->AddFileLayer(0, "Checker", 0, 0, W, H, px);
+         doc->Commit();
+         const std::string before = (doc->Layers(), doc->DocText());
+         const size_t u = gUndoStack.size();
+         const std::string path = (std::filesystem::temp_directory_path() / "infinite-v2d-export-layer.png").string();
+         int ow = 0, oh = 0;
+         const bool wrote = doc->ExportLayerPng(a, path, 200, "nearest", nullptr, &ow, &oh) && ow == W * 2 && oh == H * 2;
+         int rw = 0, rh = 0, rc = 0;
+         unsigned char* back = wrote ? LoadPngFile(path, &rw, &rh, &rc) : nullptr;
+         int wrong = back == nullptr ? 1 : 0;
+         for (int y = 0; back != nullptr && y < rh && wrong < 1; y++)
+            for (int x = 0; x < rw; x++)
+            {
+               const unsigned char* p = back + ((size_t)y * rw + x) * 4;
+               const bool red = (x / 2 + y / 2) % 2 == 0;
+               if (p[0] != (red ? 255 : 0) || p[1] != 0 || p[2] != (red ? 0 : 255) || p[3] != 255)
+               {
+                  wrong++;
+                  break;
+               }
+            }
+         if (back != nullptr)
+            stbi_image_free(back);
+         bool badRefused = true;
+         for (const char* bad : { "lanczos", "Nearest", "" })
+         {
+            std::string err;
+            badRefused = badRefused && !doc->ExportLayerPng(a, path, 200, bad, &err) && err == "resample";
+         }
+         const bool smooth = Scene2DNode::ResampleRgba(px, 2, 1, 4, 1, 1).size() == 16 && Scene2DNode::ResampleRgba(px, 2, 1, 4, 1, 2).size() == 16;
+         const bool untouched = doc->DocText() == before && gUndoStack.size() == u;
+         std::error_code ec;
+         std::filesystem::remove(path, ec);
+         fprintf(stderr, "PROBE export layer: wrote %d (%dx%d) wrong %d bad %d smooth %d untouched %d\n", (int)wrote, ow, oh, wrong,
+                 (int)badRefused, (int)smooth, (int)untouched);
+         expect("parity: export layer resamples with the chosen method", wrote && rw == W * 2 && rh == H * 2 && wrong == 0 && badRefused &&
+                                                                             smooth && untouched);
+         // Bicubic is Photoshop's (PhotoCraft bicubic_upscale_matches_photoshop, Photoshop 27.11 Free Transform at 200%): a
+         // 64 px image, left half grey 64, right half 192, doubled; the row across the edge within 1.5 levels.
+         {
+            std::vector<uint8_t> step((size_t)64 * 64 * 4);
+            for (int y = 0; y < 64; y++)
+               for (int x = 0; x < 64; x++)
+               {
+                  uint8_t* p = &step[((size_t)y * 64 + x) * 4];
+                  p[0] = p[1] = p[2] = x < 32 ? 64 : 192;
+                  p[3] = 255;
+               }
+            const std::vector<uint8_t> up = Scene2DNode::ResampleRgba(step, 64, 64, 128, 128, 2);
+            const int photoshop[10] = { 64, 64, 64, 60, 51, 93, 163, 206, 197, 192 };
+            bool near = up.size() == (size_t)128 * 128 * 4;
+            for (int i = 0; i < 10 && near; i++)
+            {
+               const int got = up[((size_t)82 * 128 + 58 + i) * 4];
+               near = std::abs(got - photoshop[i]) <= 1;
+               if (!near)
+                  fprintf(stderr, "PROBE bicubic photoshop: column %d got %d want %d\n", 26 + i, got, photoshop[i]);
+            }
+            expect("parity: bicubic upscale matches photoshop", near);
+         }
+         // A 10 x 6 patch exports as a 10 x 6 file (20 x 12 at 200%), its corner the patch's red.
+         {
+            std::vector<uint8_t> patch((size_t)10 * 6 * 4);
+            for (size_t k = 0; k < patch.size(); k += 4)
+               patch[k] = 255, patch[k + 1] = 0, patch[k + 2] = 0, patch[k + 3] = 255;
+            const int b = doc->AddFileLayer(0, "Patch", 40, 30, 10, 6, patch);
+            doc->Commit();
+            int tw = 0, th = 0, sw = 0, sh = 0, bw = 0, bh = 0, bc = 0;
+            const bool one = doc->ExportLayerPng(b, path, 100, "nearest", nullptr, &tw, &th);
+            unsigned char* got = one ? LoadPngFile(path, &bw, &bh, &bc) : nullptr;
+            const bool corner = got != nullptr && got[0] == 255 && got[1] == 0 && got[3] == 255;
+            if (got != nullptr)
+               stbi_image_free(got);
+            const bool two = doc->ExportLayerPng(b, path, 200, "bilinear", nullptr, &sw, &sh);
+            std::filesystem::remove(path, ec);
+            if (!(one && tw == 10 && th == 6 && bw == 10 && bh == 6 && corner && two && sw == 20 && sh == 12))
+               fprintf(stderr, "PROBE export trim: %d %dx%d file %dx%d corner %d | %d %dx%d\n", (int)one, tw, th, bw, bh, (int)corner,
+                       (int)two, sw, sh);
+            expect("parity: export layer trims to its pixels",
+                   one && tw == 10 && th == 6 && bw == 10 && bh == 6 && corner && two && sw == 20 && sh == 12);
+            doc->RemoveLayer(b);
+            doc->Commit();
+         }
+         doc->RemoveLayer(a);
+         doc->Commit();
+      }
+      {
+         // Triangle: a uniform scale keeps it a live triangle (box and corner radius scaled); a flip makes it a path.
+         using SN = Scene2DNode;
+         SN::Shape t;
+         t.type = SN::Shape::kTriangle;
+         t.x0 = 400, t.y0 = 300, t.x1 = 600, t.y1 = 400;
+         t.radius = 10.0f;
+         SN::Shape half = t;
+         const float mHalf[6] = { 0.5f, 0, 0, 0, 0.5f, 0 };
+         const bool scaled = SN::TransformShape(half, mHalf) && half.type == SN::Shape::kTriangle && about(half.x0, 200) &&
+                             about(half.y0, 150) && about(half.x1, 300) && about(half.y1, 200) && std::fabs(half.radius - 5.0f) < 1e-3f;
+         SN::Shape flip = t;
+         flip.radius = 0.0f;
+         const float mFlip[6] = { 1, 0, 0, 0, -1, 700 };
+         const bool flipped = SN::TransformShape(flip, mFlip) && flip.type == SN::Shape::kPath && flip.Anchors() == 3 &&
+                              about(flip.pts[0], 500) && about(flip.pts[1], 400) && about(flip.pts[6], 600) && about(flip.pts[7], 300) &&
+                              about(flip.pts[12], 400) && about(flip.pts[13], 300);
+         SN::Shape round = t;
+         const bool roundFlip = SN::TransformShape(round, mFlip) && round.type == SN::Shape::kPath;
+         fprintf(stderr, "PROBE triangle transform: scaled %d (r %.2f) flipped %d round %d\n", (int)scaled, half.radius, (int)flipped, (int)roundFlip);
+         expect("parity: a scale keeps the triangle live and a flip makes it a path", scaled && flipped && roundFlip);
+      }
+      {
+         // Sub-pixel: a line with an arrowhead scaled under the live minimum becomes its own path, scaled; a normal
+         // uniform scale keeps it a live line with the stroke scaled.
+         using SN = Scene2DNode;
+         SN::Shape ln;
+         ln.type = SN::Shape::kLine;
+         ln.x0 = 0, ln.y0 = 0, ln.x1 = 100, ln.y1 = 0;
+         ln.arrowE = 1;
+         ln.strokeOn = true;
+         ln.width = 4.0f;
+         SN::Shape tiny = ln, want = ln, big = ln;
+         const float mTiny[6] = { 0.01f, 0, 0, 0, 0.01f, 0 }, mBig[6] = { 2, 0, 0, 0, 2, 0 };
+         const bool made = SN::TransformShape(tiny, mTiny) && SN::ShapeToPath(want);
+         bool same = made && tiny.type == SN::Shape::kPath && tiny.pts.size() == want.pts.size() && tiny.Anchors() >= 2;
+         for (size_t i = 0; same && i < want.pts.size(); i++)
+            same = std::fabs(tiny.pts[i] - want.pts[i] * 0.01f) < 1e-4f;
+         const bool live = SN::TransformShape(big, mBig) && big.type == SN::Shape::kLine && about(big.x1, 200) && std::fabs(big.width - 8.0f) < 1e-3f;
+         fprintf(stderr, "PROBE subpixel arrow: path %d same %d live %d\n", (int)made, (int)same, (int)live);
+         expect("parity: subpixel scale keeps transformed path but drops unreproducible live parameters", made && same && live);
+      }
+      {
+         // Arrows under transforms (PhotoCraft shape.rs): the axis scales of a line, and which transforms keep it live.
+         using SN = Scene2DNode;
+         float ax = 0, ap = 0;
+         const float mSquash[6] = { 2, 0, 0, 0, 1, 0 }, mTwo[6] = { 2, 0, 0, 0, 2, 0 }, mMirror[6] = { -2, 0, 0, 0, 1, 0 };
+         const bool aniso = !SN::ArrowAxisScales(mSquash, 0, 0, 100, 100, ax, ap);
+         expect("parity: anisotropic diagonal arrow cannot remain parametric", aniso);
+         const bool uni = SN::ArrowAxisScales(mTwo, 0, 0, 100, 100, ax, ap) && std::fabs(ax - 2) < 1e-5f && std::fabs(ap - 2) < 1e-5f;
+         expect("parity: uniform scale preserves diagonal arrow axes", uni);
+         const bool mir = SN::ArrowAxisScales(mMirror, 0, 0, 100, 0, ax, ap) && std::fabs(ax - 2) < 1e-5f && std::fabs(ap - 1) < 1e-5f;
+         expect("parity: reflected horizontal arrow uses axial scale for head length", mir);
+         auto line = [](float x0, float y0, float x1, float y1, float w, bool head) {
+            Shape s;
+            s.type = Shape::kLine;
+            s.x0 = x0, s.y0 = y0, s.x1 = x1, s.y1 = y1;
+            s.width = w;
+            s.strokeOn = true;
+            s.arrowE = head ? 1 : 0;
+            return s;
+         };
+         // A 45 degree turn keeps a headed line live: same width and head size, its ends turned.
+         const float c = std::cos(kPi * 0.25f), sn = std::sin(kPi * 0.25f);
+         const float mTurn[6] = { c, -sn, 0, sn, c, 0 };
+         Shape turned = line(0, 0, 100, 0, 8, true);
+         const float size0 = turned.arrowSize;
+         const bool turnLive = SN::TransformShape(turned, mTurn) && turned.type == Shape::kLine && std::fabs(turned.width - 8) < 1e-3f &&
+                               turned.arrowSize == size0 && std::fabs(turned.x1 - 100 * c) < 1e-3f && std::fabs(turned.y1 - 100 * sn) < 1e-3f;
+         expect("parity: forty five degree rotation retains live arrow and geometry", turnLive);
+         // A headless line under a squash maps its ends (its geometry is the transformed path) and stays a line.
+         Shape diag = line(0, 0, 100, 100, 5, false);
+         const bool diagOk = SN::TransformShape(diag, mSquash) && diag.type == Shape::kLine && std::fabs(diag.x1 - 200) < 1e-3f &&
+                             std::fabs(diag.y1 - 100) < 1e-3f && diag.x0 == 0 && diag.y0 == 0;
+         expect("parity: headless arrow survives nonuniform diagonal scale", diagOk);
+         Shape diag2 = line(40, 40, 140, 140, 5, false);
+         const bool diag2Ok = SN::TransformShape(diag2, mSquash) && diag2.type == Shape::kLine && std::fabs(diag2.x0 - 80) < 1e-3f &&
+                              std::fabs(diag2.y0 - 40) < 1e-3f && std::fabs(diag2.x1 - 280) < 1e-3f && std::fabs(diag2.y1 - 140) < 1e-3f;
+         expect("parity: headless diagonal arrow preserves geometry after nonuniform scale", diag2Ok);
+         Shape zero = line(0, 0, 0, 0, 5, false);
+         const bool zeroOk = SN::TransformShape(zero, mSquash) && zero.type == Shape::kLine && zero.arrowS == 0 && zero.arrowE == 0;
+         expect("parity: zero length headless arrow survives scale", zeroOk);
+         const float mHalf[6] = { 0.5f, 0, 0, 0, 0.5f, 0 };
+         Shape shortL = line(0, 0, 0.5f, 0, 0.05f, false);
+         const bool shortOk = SN::TransformShape(shortL, mHalf) && shortL.type == Shape::kLine && std::fabs(shortL.x1 - 0.25f) < 1e-5f;
+         expect("parity: headless short arrow remains editable after scaling", shortOk);
+         // Half size, still over the live minimum: the headed line stays live, its heads (sized from width) halve.
+         Shape halfL = line(0, 0, 100, 0, 5, true);
+         const bool halfOk = SN::TransformShape(halfL, mHalf) && halfL.type == Shape::kLine && std::fabs(halfL.width - 2.5f) < 1e-4f &&
+                             halfL.arrowE == 1 && std::fabs(halfL.x1 - 50) < 1e-3f;
+         expect("parity: scale above minimum still keeps live arrow editable", halfOk);
+         fprintf(stderr, "PROBE arrow transforms: aniso %d uni %d mirror %d turn %d diag %d %d zero %d short %d half %d\n", (int)aniso, (int)uni,
+                 (int)mir, (int)turnLive, (int)diagOk, (int)diag2Ok, (int)zeroOk, (int)shortOk, (int)halfOk);
+      }
+      {
+         // Path mode: each triangle drag is one step named "Triangle Tool" and adds a subpath to the Work Path,
+         // leaving no layer behind.
+         using SN = Scene2DNode;
+         std::vector<Shape> keepWork;
+         const bool hadWork = doc->FindPath(SN::kWorkPath) != nullptr;
+         if (hadWork)
+            keepWork = doc->FindPath(SN::kWorkPath)->subs;
+         doc->DeletePath(SN::kWorkPath);
+         const int kind0 = sShapeKind;
+         const bool mode0 = sShapePathMode;
+         const std::vector<int> sel0 = sSel;
+         sShapeKind = 6;
+         sShapePathMode = true;
+         const size_t layers0 = doc->Layers().size();
+         bool steps = true;
+         size_t subs[2] = { 0, 0 };
+         for (int i = 0; i < 2; i++)
+         {
+            sSel.clear();
+            const size_t u = gUndoStack.size();
+            sOp = Op();
+            sOp.kind = 12;
+            sOp.start = ImVec2(0, 0);
+            sOp.docStart = ImVec2(100.0f + 150.0f * i, 100.0f);
+            sMouseDoc = ImVec2(200.0f + 150.0f * i, 220.0f);
+            DragShape(doc, ImVec2(400, 400));
+            const bool made = sOp.made;
+            const bool moved = made && ShapeItemToWorkPath(doc);
+            sOp = Op();
+            steps = steps && moved && gUndoStack.size() == u + 1 && gUndoStack.back().label == "Triangle Tool";
+            const SN::DocPath* wp = doc->FindPath(SN::kWorkPath);
+            subs[i] = wp != nullptr ? wp->subs.size() : 0;
+         }
+         const bool noLayer = doc->Layers().size() == layers0;
+         fprintf(stderr, "PROBE path mode triangle: steps %d subs %zu %zu layers %zu->%zu\n", (int)steps, subs[0], subs[1], layers0,
+                 doc->Layers().size());
+         expect("parity: each path mode triangle is one step named triangle tool", steps && subs[0] == 1 && subs[1] == 2 && noLayer);
+         sShapeKind = kind0;
+         sShapePathMode = mode0;
+         sSel = sel0;
+         doc->DeletePath(SN::kWorkPath);
+         if (hadWork)
+            doc->SetWorkPath(keepWork);
+         doc->Commit();
+      }
+      {
+         // An inline path (a Pen path still being drawn) makes the shape and leaves the Work Path alone, unless it
+         // was drawn into the Work Path; an empty path or a one-anchor subpath is refused.
+         using SN = Scene2DNode;
+         auto knots = [](std::initializer_list<float> xy) {
+            Shape s;
+            s.type = Shape::kPath;
+            const std::vector<float> v(xy);
+            for (size_t i = 0; i + 1 < v.size(); i += 2)
+               s.pts.insert(s.pts.end(), { v[i], v[i + 1], v[i], v[i + 1], v[i], v[i + 1] });
+            return s;
+         };
+         std::vector<Shape> keepWork;
+         const bool hadWork = doc->FindPath(SN::kWorkPath) != nullptr;
+         if (hadWork)
+            keepWork = doc->FindPath(SN::kWorkPath)->subs;
+         doc->SetWorkPath({ knots({ 12, 12, 60, 12, 60, 60 }) });
+         const std::vector<Shape> drawn = { knots({ 5, 5, 30, 5, 30, 30 }) };
+         const float col[4] = { 1, 0, 0, 1 };
+         const size_t layers0 = doc->Layers().size();
+         const int id = doc->ShapesToShapeLayer(drawn, 0, col, false);
+         const Layer* sl = doc->FindLayer(id);
+         float dx = -1, dy = -1;
+         if (sl != nullptr && !sl->shapes.empty())
+            doc->BoxToDoc(*sl, sl->shapes[0].pts[0], sl->shapes[0].pts[1], dx, dy);
+         const bool made = sl != nullptr && sl->kind == Kind::Vector && about(dx, 5) && about(dy, 5) && doc->FindPath(SN::kWorkPath) != nullptr;
+         const int id2 = doc->ShapesToShapeLayer(drawn, 0, col, true);
+         const bool consumed = id2 > 0 && doc->FindPath(SN::kWorkPath) == nullptr;
+         const size_t layers1 = doc->Layers().size();
+         const bool refused = doc->ShapesToShapeLayer({}, 0, col, false) == 0 && doc->ShapesToShapeLayer({ knots({ 5, 5 }) }, 0, col, true) == 0 &&
+                              doc->Layers().size() == layers1;
+         fprintf(stderr, "PROBE inline path to shape: made %d (%.1f,%.1f) consumed %d refused %d layers %zu->%zu\n", (int)made, dx, dy,
+                 (int)consumed, (int)refused, layers0, layers1);
+         expect("parity: path to shape takes an inline path", made && consumed && refused && layers1 == layers0 + 2);
+         for (int l : { id, id2 })
+            if (doc->FindLayer(l) != nullptr)
+               doc->RemoveLayer(l);
+         doc->DeletePath(SN::kWorkPath);
+         if (hadWork)
+            doc->SetWorkPath(keepWork);
+         doc->Commit();
+      }
+      {
+         // Stroke Path with the Blur tool: the brush is the Blur tool's, so the white/black edge it follows goes
+         // grey while the far halves stay put; one history step, undone in one.
+         using SN = Scene2DNode;
+         auto rectPath = [](float x0, float y0, float x1, float y1) {
+            Shape s;
+            s.type = Shape::kRect;
+            s.x0 = x0, s.y0 = y0, s.x1 = x1, s.y1 = y1;
+            SN::ShapeToPath(s);
+            return s;
+         };
+         std::vector<Shape> keepWork;
+         const bool hadWork = doc->FindPath(SN::kWorkPath) != nullptr;
+         if (hadWork)
+            keepWork = doc->FindPath(SN::kWorkPath)->subs;
+         const float white[3] = { 1, 1, 1 }, black[3] = { 0, 0, 0 };
+         const int bp = doc->AddPaintLayer();
+         const float cx = std::floor(W * 0.5f), cy = std::floor(H * 0.5f);
+         doc->SetWorkPath({ rectPath(0, 0, cx, (float)H) });
+         doc->FillPath(SN::kWorkPath, bp, white, 1.0f, 0.0f);
+         doc->SetWorkPath({ rectPath(cx, 0, (float)W, (float)H) });
+         doc->FillPath(SN::kWorkPath, bp, black, 1.0f, 0.0f);
+         Shape edge;
+         edge.type = Shape::kPath;
+         edge.pts = { cx, cy - 60, cx, cy - 60, cx, cy - 60, cx, cy + 60, cx, cy + 60, cx, cy + 60 };
+         doc->SetWorkPath({ edge });
+         doc->Commit();
+         uint8_t was[4] = {}, after[4] = {}, far[4] = {}, back[4] = {};
+         const bool r0 = pixel({ bp }, (int)cx - 2, (int)cy, was);
+         const int tool0 = sTool;
+         sTool = kBlur;
+         BrushEngine::Brush b = ToolBrush();
+         sTool = tool0;
+         b.size = 24.0f;
+         const size_t u = gUndoStack.size();
+         PushUndoCheckpoint("Stroke path");
+         const bool stroked = doc->StrokePath(SN::kWorkPath, bp, b, false);
+         doc->Commit();
+         const bool r1 = pixel({ bp }, (int)cx - 2, (int)cy, after) && pixel({ bp }, (int)cx - 60, (int)cy, far);
+         const bool blurred = b.mode == BrushEngine::kBlur && stroked && r0 && r1 && was[0] > 250 && after[0] < 250 && after[0] > 5 && far[0] > 250;
+         const bool one = gUndoStack.size() == u + 1 && undoBack() && gUndoStack.size() == u;
+         const bool restored = one && pixel({ doc->FindLayer(bp) != nullptr ? bp : 0 }, (int)cx - 2, (int)cy, back) && back[0] > 250;
+         fprintf(stderr, "PROBE stroke path blur: mode %d stroked %d was %d after %d far %d one %d back %d\n", (int)b.mode, (int)stroked,
+                 was[0], after[0], far[0], (int)one, back[0]);
+         expect("parity: stroke path with the blur tool is one step", blurred && one && restored);
+         if (doc->FindLayer(bp) != nullptr)
+            doc->RemoveLayer(bp);
+         doc->DeletePath(SN::kWorkPath);
+         if (hadWork)
+            doc->SetWorkPath(keepWork);
+         doc->Commit();
       }
    }
    // Pixel-accurate hit on a 3D object: the box corner misses the sphere, the centre hits it.
@@ -16483,6 +27980,3013 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
       out = json();
       View2DRpc({ { "op", "layers" } }, out, err);
       expect("H5: layers lists the document", out.value("doc", false) && out["layers"].size() == doc->Layers().size());
+      // The select op's modify shapes reach ModifySelection (feather used to fall into the rect branch).
+      out = json();
+      View2DRpc({ { "op", "apply" }, { "calls", json::array({ { { "op", "select" }, { "shape", "rect" }, { "rect", { 20, 20, 60, 60 } } },
+                                                              { { "op", "select" }, { "shape", "feather" }, { "px", 4 } } }) } },
+                out, err);
+      doc = FindDoc();
+      const float edge = doc != nullptr ? doc->SelectionAt(20, 40) : 0.0f, mid = doc != nullptr ? doc->SelectionAt(40, 40) : 0.0f;
+      expect("H5: select feather softens the edge", out.value("ok", false) && edge > 0.15f && edge < 0.85f && mid > 0.95f);
+      if (out.value("ok", false))
+         Undo();
+      doc = FindDoc();
+      out = json();
+      View2DRpc({ { "op", "apply" }, { "calls", json::array({ { { "op", "select" }, { "shape", "object" } } }) } }, out, err);
+      expect("H5: select object without a box or a point is a typed error",
+             !out.value("ok", true) && out["errors"].size() == 1 && out["errors"][0]["code"] == "E_SHAPE");
+      if (doc == nullptr)
+         return fails;
+   }
+   // Block 3 (ai-tools.md 3.1-3.6): the agent looks, paints with a pen's pressure, draws paths and SVG, selects by
+   // colour, grows, masks, stacks effects and styles, and undoes only its own steps.
+   {
+      using nlohmann::json;
+      json out;
+      std::string err;
+      auto apply = [&](json calls) {
+         out = json();
+         err.clear();
+         View2DRpc({ { "op", "apply" }, { "label", "block3" }, { "calls", calls } }, out, err);
+         doc = FindDoc();
+         return out.value("ok", false);
+      };
+      auto firstCode = [&]() { return out.contains("errors") && !out["errors"].empty() ? out["errors"][0].value("code", std::string()) : std::string(); };
+      const int W = doc->Doc().w, H = doc->Doc().h;
+      const float cx = W * 0.5f, cy = H * 0.5f;
+      // look: a stroke shows up in the next look's changed box.
+      const bool madePaint = apply(json::array({ { { "op", "add" }, { "kind", "paint" } } }));
+      const int pl = madePaint ? out["ids"][0].get<int>() : 0;
+      json look;
+      View2DRpc({ { "op", "look" }, { "layer", pl }, { "max", 256 }, { "inline", true } }, look, err);
+      expect("B3: look returns a PNG no bigger than max", look.value("ok", false) && look["size"][0].get<int>() <= 256 &&
+                                                            look["size"][1].get<int>() <= 256 && look.value("png", std::string()).size() > 16);
+      apply(json::array({ { { "op", "stroke" }, { "layer", pl }, { "points", { cx - 60, cy, cx + 60, cy } }, { "size", 12 }, { "color", { 1, 0, 0 } } } }));
+      look = json();
+      View2DRpc({ { "op", "look" }, { "layer", pl }, { "max", 256 }, { "inline", true } }, look, err);
+      const json ch = look.contains("diff") && look["diff"].is_object() ? look["diff"].value("changed", json()) : json();
+      const bool boxOk = ch.is_array() && ch.size() == 4 && ch[0].get<float>() < cx - 40 && ch[2].get<float>() > cx + 40 &&
+                         ch[1].get<float>() < cy && ch[3].get<float>() > cy && ch[3].get<float>() - ch[1].get<float>() < 60;
+      expect("B3: look after a stroke reports where it landed", boxOk);
+      // Pressure: with pressureSize on, a ramp from full to light narrows the stroke.
+      apply(json::array({ { { "op", "brush" }, { "preset", "Hard round" }, { "pressureSize", true } },
+                          { { "op", "stroke" }, { "layer", pl }, { "points", { cx - 80, cy + 60, cx, cy + 60, cx + 80, cy + 60 } },
+                            { "pressure", { 1.0, 0.55, 0.1 } }, { "size", 30 }, { "color", { 0, 0, 1 } } } }));
+      std::vector<uint8_t> px;
+      doc->RenderLayerAlone(pl, 1 << 26, px);
+      auto tall = [&](int x) {
+         int n = 0;
+         for (int y = (int)cy + 30; y < (int)cy + 90 && y < H; y++)
+            n += px.size() == (size_t)W * H * 4 && px[((size_t)y * W + x) * 4 + 3] > 128 ? 1 : 0;
+         return n;
+      };
+      expect("B3: a pressure ramp narrows the stroke", tall((int)(cx - 70)) > tall((int)(cx + 70)) + 6);
+      // Brush names are checked; a misspelt preset gets the nearest.
+      apply(json::array({ { { "op", "brush" }, { "preset", "Hard rond" } } }));
+      expect("B3: a misspelt preset is a typed error with the nearest", firstCode() == "E_ENUM" && out["errors"][0]["near"][0] == "Hard round");
+      apply(json::array({ { { "op", "brush" }, { "pressureSize", false } } }));
+      // path: a star from SVG path data lands as one vector layer with its ten corners.
+      const bool star = apply(json::array({ { { "op", "path" }, { "d", "M50 0 L61 35 L98 35 L68 57 L79 91 L50 70 L21 91 L32 57 L2 35 L39 35 Z" },
+                                                { "fill", { 1, 0.8, 0 } } } }));
+      const Layer* sl = star ? doc->FindLayer(out["ids"][0].get<int>()) : nullptr;
+      expect("B3: a path's data lands as a vector layer, corners kept", sl != nullptr && sl->kind == Kind::Vector && sl->shapes.size() == 1 &&
+                                                                         sl->shapes[0].pts.size() == 60 && sl->shapes[0].closed);
+      // svg: two elements become two vector layers in a group.
+      const bool svg = apply(json::array({ { { "op", "svg" }, { "at", { 10, 10 } },
+                                             { "svg", "<svg viewBox='0 0 100 100'><rect x='0' y='0' width='40' height='40' fill='red'/>"
+                                                      "<circle cx='70' cy='70' r='20' fill='#00f'/></svg>" } } }));
+      const Layer* sg = svg ? doc->FindLayer(out["ids"][0].get<int>()) : nullptr;
+      int kids = 0;
+      if (sg != nullptr)
+         for (const Layer& x : doc->Layers())
+            kids += x.parent == sg->id && x.kind == Kind::Vector ? 1 : 0;
+      expect("B3: an SVG lands as editable vector layers in a group", sg != nullptr && sg->kind == Kind::Group && kids == 2);
+      apply(json::array({ { { "op", "svg" }, { "svg", "<svg><text>hi</text></svg>" } } }));
+      expect("B3: an SVG with nothing to import is a typed error", firstCode() == "E_SHAPE");
+      // gradient + color_range: black to white across a paint layer, then select the white end by a sample.
+      const bool grad = apply(json::array({ { { "op", "add" }, { "kind", "paint" } },
+                                            { { "op", "gradient" }, { "layer", -1 }, { "from", { 0, cy } }, { "to", { (float)W, cy } },
+                                              { "colors", { { 0, 0, 0 }, { 1, 1, 1 } } } } }));
+      const int gl = grad ? out["ids"][0].get<int>() : 0;
+      apply(json::array({ { { "op", "select" }, { "shape", "color_range" }, { "layer", gl }, { "allLayers", false },
+                            { "samples", { { W * 0.95f, cy } } }, { "fuzziness", 30 } } }));
+      expect("B3: color range selects the sampled end of a gradient",
+             out.value("ok", false) && doc->SelectionAt((int)(W * 0.95f), (int)cy) > 0.8f && doc->SelectionAt((int)(W * 0.05f), (int)cy) < 0.2f);
+      // grow: a box on the gradient grows along similar tones.
+      apply(json::array({ { { "op", "select" }, { "shape", "rect" }, { "rect", { W * 0.48f, cy - 4, W * 0.52f, cy + 4 } } },
+                          { { "op", "select" }, { "shape", "grow" }, { "tolerance", 40 }, { "layer", gl }, { "allLayers", false } } }));
+      expect("B3: grow reaches past the box", out.value("ok", false) && doc->SelectionAt((int)(W * 0.5f), (int)(cy + 40)) > 0.5f);
+      // depth: answers now, later ("analysing"), or a typed error when there is no model.
+      // The gradient layer is sampled: this document is never drawn here, so there is no composite to read.
+      apply(json::array({ { { "op", "select" }, { "shape", "depth" }, { "near", { 0.5, 1.0 } }, { "layer", gl }, { "allLayers", false } } }));
+      if (!(out.value("ok", false) || firstCode() == "E_MISSING"))
+         fprintf(stderr, "PROBE B3 depth: %.300s\n", out.dump().c_str());
+      expect("B3: depth select answers or says what is missing", out.value("ok", false) || firstCode() == "E_MISSING");
+      // mask: from a selection, then inverted.
+      apply(json::array({ { { "op", "select" }, { "shape", "rect" }, { "rect", { 0, 0, W * 0.5f, (float)H } } },
+                          { { "op", "mask" }, { "layer", gl }, { "action", "fromSelection" } } }));
+      const Layer* ml = doc->FindLayer(gl);
+      expect("B3: mask from a selection", out.value("ok", false) && ml != nullptr && ml->HasPixelMask());
+      // effect: a curves effect with points is one undo step and keeps the points sorted.
+      const size_t u0 = gUndoStack.size();
+      apply(json::array({ { { "op", "effect" }, { "layer", gl }, { "action", "add" }, { "name", "Curves" },
+                            { "points", { 1, 1, 0, 0, 0.5, 0.7 } }, { "opacity", 0.8 } } }));
+      ml = doc->FindLayer(gl);
+      const bool curveOk = ml != nullptr && !ml->effects.empty() && ml->effects.back().curve.size() == 6 &&
+                           ml->effects.back().curve[2] == 0.5f && ml->effects.back().curve[3] == 0.7f && ml->effects.back().opacity == 0.8f;
+      expect("B3: a curves effect lands with its points, one undo step", out.value("ok", false) && curveOk && gUndoStack.size() == u0 + 1);
+      apply(json::array({ { { "op", "effect" }, { "layer", gl }, { "action", "set" }, { "index", 9 }, { "amount", 1 } } }));
+      expect("B3: an effect index past the stack is a typed error", firstCode() == "E_LAYER");
+      // style: a drop shadow switched on with its settings.
+      apply(json::array({ { { "op", "style" }, { "layer", gl }, { "name", "Drop Shadow" }, { "distance", 14 }, { "size", 6 }, { "opacity", 0.5 } } }));
+      ml = doc->FindLayer(gl);
+      expect("B3: a layer style lands", out.value("ok", false) && ml != nullptr && ml->fx[0].on && ml->fx[0].dist == 14.0f && ml->fx[0].c[3] == 0.5f);
+      // Limits.
+      json many = json::array();
+      for (size_t k = 0; k <= kV2CallsMax; k++)
+         many.push_back({ { "op", "select" }, { "shape", "none" } });
+      apply(many);
+      expect("B3: too many calls is E_LIMIT", firstCode() == "E_LIMIT");
+      // Undo: the agent's step undoes over RPC; a user's step on top is refused.
+      json u;
+      View2DRpc({ { "op", "undo" } }, u, err);
+      doc = FindDoc();
+      expect("B3: agent undo takes back the agent's own step", u.value("ok", false));
+      PushUndoCheckpoint("Rename layer");
+      u = json();
+      View2DRpc({ { "op", "undo" } }, u, err);
+      expect("B3: agent undo after a user edit is refused", !u.value("ok", true) && u["errors"][0]["code"] == "E_UNDO");
+      Undo();   // the user's own checkpoint
+      // Clean up: every Block 3 step back off.
+      while (!gUndoStack.empty() && UndoLabelAt(0).rfind("Agent: block3", 0) == 0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+   }
+   // History snapshots (ledger-gaps Block B): a snapshot is gone back to, and as the History source it feeds
+   // Fill > History and the eraser's Erase to History.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("History test");
+      const int hl = doc->AddPaintLayer();
+      const float red[3] = { 1, 0, 0 }, blue[3] = { 0, 0, 1 };
+      const float mx = doc->Doc().w * 0.5f, my = doc->Doc().h * 0.5f;
+      doc->Deselect();
+      doc->FillPixels(hl, red, 1.0f);
+      const int snap = doc->AddSnapshot("red");
+      doc->FillPixels(hl, blue, 1.0f);
+      float c[3] = { 0, 0, 0 };
+      expect("History: the layer is blue after the snapshot", doc->Pick(mx, my, c, 1, hl) && c[2] > 0.9f);
+      expect("History: a snapshot becomes the History source", doc->SetHistorySource(snap) && doc->HistorySource() == snap);
+      expect("History: Fill from History brings the snapshot back",
+             doc->FillFromHistory(hl, 1.0f) && doc->Pick(mx, my, c, 1, hl) && c[0] > 0.9f && c[2] < 0.1f);
+      const int toolWas = sTool;
+      const bool histWas = sEraseHistory;
+      sTool = kEraser;
+      sEraseHistory = true;
+      BrushEngine::Brush eb = sEraser;
+      eb.mode = BrushEngine::kErase;
+      expect("History: Erase to History paints with the History source", EraseLocked(doc, hl, 0, eb).mode == BrushEngine::kUndo);
+      sTool = toolWas;
+      sEraseHistory = histWas;
+      doc->FillPixels(hl, blue, 1.0f);
+      expect("History: Go To snapshot restores the document", doc->RestoreSnapshot(snap) && doc->Pick(mx, my, c, 1, hl) && c[0] > 0.9f);
+      expect("History: a missing snapshot is refused", !doc->RestoreSnapshot(9999) && !doc->SetHistorySource(9999));
+      doc->SetHistorySource(-1);
+      expect("History: a snapshot deletes", doc->DeleteSnapshot(snap));
+      {
+         const size_t s0 = gUndoStack.size();
+         const std::string t0 = doc->DocText();
+         const int a = doc->AddSnapshot("a"), b = doc->AddSnapshot("b"), c3 = doc->AddSnapshot("c");
+         expect("History: new snapshot keeps the document and is not a history state", gUndoStack.size() == s0 && doc->DocText() == t0);
+         const int idB = doc->Snapshots()[(size_t)b].id, idC = doc->Snapshots()[(size_t)c3].id;
+         doc->RenameSnapshot(b, "bee");
+         doc->DeleteSnapshot(a);
+         const auto& sn = doc->Snapshots();
+         expect("History: rename and delete snapshots keep the other ids",
+                idB != idC && sn[(size_t)b - 1].id == idB && sn[(size_t)b - 1].name == "bee" && sn[(size_t)c3 - 1].id == idC);
+         expect("History: a snapshot can be the source", doc->SetHistorySource(c3 - 1) && doc->HistorySource() == c3 - 1);
+         doc->DeleteSnapshot(c3 - 1);
+         expect("History: deleting the source snapshot leaves no source", doc->HistorySource() == -1);
+         // Go To: one undoable step that Undo takes back; none when the document already is the snapshot.
+         doc->FillPixels(hl, red, 1.0f);
+         const int r = doc->AddSnapshot("red again");
+         doc->FillPixels(hl, blue, 1.0f);
+         const std::string was = doc->DocText();
+         const size_t s1 = gUndoStack.size();
+         expect("History: select snapshot returns to it as one undoable state",
+                GoToSnapshot(doc, r) && gUndoStack.size() == s1 + 1 && doc->Pick(mx, my, c, 1, hl) && c[0] > 0.9f);
+         expect("History: selecting the snapshot it is already at is no step", GoToSnapshot(doc, r) && gUndoStack.size() == s1 + 1);
+         Undo();
+         doc = FindDoc();
+         expect("History: undo after Go To brings the document back", doc != nullptr && doc->DocText() == was);
+      }
+      // New Snapshot From: one layer alone, or the visible layers merged; the document stays as it is.
+      if (doc != nullptr)
+      {
+         const int other = doc->AddPaintLayer();
+         doc->FillPixels(other, blue, 1.0f);
+         const size_t nLayers = doc->Layers().size();
+         const std::string t0 = doc->DocText();
+         static int sTestSnapFrame = 1 << 30;
+         const int one = doc->AddSnapshotFrom("one", Scene2DNode::SnapFrom::Layer, hl, ++sTestSnapFrame);
+         const int merged = doc->AddSnapshotFrom("merged", Scene2DNode::SnapFrom::Merged, 0, ++sTestSnapFrame);
+         expect("History: snapshots from merged layers or the current layer leave the document alone",
+                one >= 0 && merged >= 0 && doc->Layers().size() == nLayers && doc->DocText() == t0);
+         const std::string mergedText = doc->Snapshots()[(size_t)merged].text;
+         GoToSnapshot(doc, one);
+         const bool oneOk = doc->Layers().size() == 1 && doc->FindLayer(hl) != nullptr && doc->FindLayer(other) == nullptr;
+         doc->SetDocText(mergedText);
+         const bool mergedOk = doc->ChildrenOf(0).size() == 1 && doc->FindLayer(hl) == nullptr;
+         expect("History: a current layer snapshot holds that layer alone", oneOk);
+         expect("History: a merged snapshot holds one layer", mergedOk);
+         Undo();
+         doc = FindDoc();
+         if (doc == nullptr)
+            return fails;
+      }
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+   }
+   // History Options, history states as the History source, non-linear delete, purge, unrecorded visibility
+   // (ledger History rows). The patch's own undo stacks are set aside for the block and put back after it.
+   {
+      const HistoryOptions optWas = gHistoryOptions;
+      const std::string startWas = gHistoryStartLabel;
+      const unsigned long long droppedWas = gHistoryDropped;
+      const uint64_t docUidWas = sDocUid;
+      const bool dirtyWas = gPatchDirty;
+      std::deque<UndoEntry> keptUndo, keptRedo;
+      std::swap(keptUndo, gUndoStack);
+      std::swap(keptRedo, gRedoStack);
+      gHistoryRollback = HistoryRollback();
+      doc->Layers();
+      doc->Commit();
+      const std::string docTextWas = doc->DocText();
+      const Scene2DNode::Session sessionWas = doc->TakeSession();
+      const float red[3] = { 1, 0, 0 }, blue[3] = { 0, 0, 1 }, green[3] = { 0, 1, 0 };
+      const float mx = doc->Doc().w * 0.5f, my = doc->Doc().h * 0.5f;
+      doc->Deselect();
+      const int hl = doc->AddPaintLayer();
+      const uint64_t uid = UidOf(doc);
+      float c[3] = { 0, 0, 0 };
+      auto reDoc = [&]() {
+         doc = FindDoc();
+         if (doc != nullptr)
+            doc->Layers();
+         return doc != nullptr;
+      };
+      auto colourIs = [&](int ch) { return doc != nullptr && doc->Pick(mx, my, c, 1, hl) && c[ch] > 0.9f && c[(ch + 1) % 3] < 0.1f; };
+      auto fresh = [&]() {
+         gUndoStack.clear();
+         gRedoStack.clear();
+         gHistoryRollback = HistoryRollback();
+      };
+
+      // Options: Photoshop's defaults, kept in the workspace prefs.
+      {
+         const HistoryOptions d;
+         const bool defaults = d.firstSnapshot && !d.snapshotOnSave && !d.nonLinear && !d.newSnapshotDialog && d.visibilityUndoable;
+         gHistoryOptions.firstSnapshot = false;
+         gHistoryOptions.snapshotOnSave = true;
+         gHistoryOptions.nonLinear = true;
+         gHistoryOptions.newSnapshotDialog = true;
+         gHistoryOptions.visibilityUndoable = false;
+         SaveWorkspaceSettings();
+         gHistoryOptions = HistoryOptions();
+         LoadWorkspaceSettings();
+         const HistoryOptions r = gHistoryOptions;
+         const bool trip = !r.firstSnapshot && r.snapshotOnSave && r.nonLinear && r.newSnapshotDialog && !r.visibilityUndoable;
+         gHistoryOptions = optWas;
+         SaveWorkspaceSettings();
+         fprintf(stderr, "PROBE history options: defaults %d round trip %d\n", (int)defaults, (int)trip);
+         expect("parity: defaults match photoshop and round trip through prefs", defaults && trip);
+      }
+      // First snapshot: once per document, named after it, and the History Brush's first source.
+      {
+         gHistoryOptions.firstSnapshot = true;
+         Scene2DNode opened;
+         opened.SetDocText(docTextWas);
+         EnsureFirstSnapshot(&opened);
+         EnsureFirstSnapshot(&opened);
+         const bool on = opened.Snapshots().size() == 1 && opened.Snapshots()[0].name == DocName();
+         const bool src = opened.HistorySource() == 0;
+         gHistoryOptions.firstSnapshot = false;
+         Scene2DNode bare;
+         bare.SetDocText(docTextWas);
+         EnsureFirstSnapshot(&bare);
+         const bool off = bare.Snapshots().empty();
+         gHistoryOptions = optWas;
+         fprintf(stderr, "PROBE history first snapshot: on %d off %d source %d\n", (int)on, (int)off, (int)src);
+         expect("parity: a document starts with a first snapshot of itself", on);
+         expect("parity: first snapshot follows the option on new and open", on && off);
+         expect("parity: default source is the oldest state", src);
+         // The start row keeps its name ("New", or "Open" for an opened file) through Undo and Redo.
+         fresh();
+         PushUndoCheckpoint("label step");
+         const std::string before = gHistoryStartLabel;
+         Undo();
+         reDoc();
+         Redo();
+         const bool kept = reDoc() && gHistoryStartLabel == before && (before == "New" || before == "Open");
+         expect("parity: the first state stays new through undo and redo and is the default brush source", kept && src);
+      }
+      // A History row as the source: undo rows, redo rows until a new step discards them, and as states fall off.
+      {
+         fresh();
+         doc->FillPixels(hl, red, 1.0f);
+         PushUndoCheckpoint("hist red to blue");
+         doc->FillPixels(hl, blue, 1.0f);
+         PushUndoCheckpoint("hist blue to green");
+         doc->FillPixels(hl, green, 1.0f);
+         // Rows: u0 green (now), u1 blue, start red.
+         const bool set = SetHistorySourceFromState(1, 0) && HistorySourceIsState(1, 0);
+         const bool paints = doc->FillFromHistory(hl, 1.0f) && colourIs(2);
+         const bool start = SetHistorySourceFromState(2, 0) && doc->FillFromHistory(hl, 1.0f) && colourIs(0);
+         expect("parity: the history brush and fill paint from the set source", set && paints && start);
+         doc->FillPixels(hl, green, 1.0f);
+         Undo();   // now blue; the green it left is redo row 1
+         reDoc();
+         const bool redoSet = SetHistorySourceFromState(0, 1) && HistorySourceIsState(0, 1);
+         const bool redoPaints = doc->FillFromHistory(hl, 1.0f) && colourIs(1);
+         expect("parity: the brush and fill take redo rows", redoSet && redoPaints);
+         PushUndoCheckpoint("hist discards redo");
+         const bool dropped = doc->HistorySource() == Scene2DNode::kSourceNone && !doc->FillFromHistory(hl, 1.0f);
+         fprintf(stderr, "PROBE history source: set %d paints %d start %d redo %d %d dropped %d\n", (int)set, (int)paints,
+                 (int)start, (int)redoSet, (int)redoPaints, (int)dropped);
+         expect("parity: a redo state can be the source until a new step discards it", redoSet && redoPaints && dropped);
+         doc->FillPixels(hl, red, 1.0f);
+         SetHistorySourceFromState(1, 0);   // the green state the last step saved
+         gUndoStack.pop_front();            // the oldest state falls off, as past the limit
+         gHistoryDropped++;
+         const bool follows = HistorySourceIsState(1, 0) && doc->FillFromHistory(hl, 1.0f) && colourIs(1);
+         expect("parity: the source follows its state as older states fall off", follows);
+         // Purge: every state goes, snapshots stay, a state source falls back to the document as it is.
+         const size_t snaps = doc->Snapshots().size();
+         doc->AddSnapshot("purge keeps me");
+         const int freed = PurgeHistories();
+         const bool purged = freed >= 1 && gUndoStack.empty() && gRedoStack.empty() && doc->Snapshots().size() == snaps + 1;
+         const bool reset = doc->HistorySource() == -1;
+         fprintf(stderr, "PROBE history purge: freed %d purged %d reset %d\n", freed, (int)purged, (int)reset);
+         expect("parity: purging histories frees only what no snapshot keeps", purged);
+         expect("parity: purging histories resets a state source", reset);
+      }
+      // Snapshots: replace by name, Clear History leaves them, save snapshots, the name dialog.
+      {
+         fresh();
+         const size_t n0 = doc->Snapshots().size();
+         doc->AddSnapshot("same");
+         doc->FillPixels(hl, blue, 1.0f);
+         const int r = doc->AddSnapshot("same", true);
+         const bool replaced = doc->Snapshots().size() == n0 + 1 && r >= 0 && doc->Snapshots()[(size_t)r].name == "same";
+         PushUndoCheckpoint("before clear");
+         ClearHistory();
+         const bool cleared = doc->Snapshots().size() == n0 + 1;
+         expect("parity: replace existing snapshot and clear history", replaced && cleared);
+         gHistoryOptions.snapshotOnSave = false;
+         const size_t s0 = doc->Snapshots().size();
+         SnapshotDocsOnSave();
+         const bool off = doc->Snapshots().size() == s0;
+         gHistoryOptions.snapshotOnSave = true;
+         SnapshotDocsOnSave();
+         const bool on = doc->Snapshots().size() == s0 + 1;
+         SnapshotDocsOnSave();
+         const bool same = doc->Snapshots().size() == s0 + 1;
+         doc->FillPixels(hl, red, 1.0f);
+         SnapshotDocsOnSave();
+         const bool changed = doc->Snapshots().size() == s0 + 2;
+         gHistoryOptions = optWas;
+         fprintf(stderr, "PROBE history save snapshot: off %d on %d same %d changed %d\n", (int)off, (int)on, (int)same, (int)changed);
+         expect("parity: a save adds a snapshot only with the option", off && on);
+         expect("parity: saving an unchanged document adds no duplicate snapshot", same && changed);
+         const size_t d0 = doc->Snapshots().size();
+         sSnapNameOpen = false;
+         gHistoryOptions.newSnapshotDialog = true;
+         const bool asks = !BeginNewSnapshot(doc, false) && sSnapNameOpen && doc->Snapshots().size() == d0;
+         sSnapNameOpen = false;
+         gHistoryOptions.newSnapshotDialog = false;
+         const bool direct = BeginNewSnapshot(doc, false) && doc->Snapshots().size() == d0 + 1;
+         const bool alt = !BeginNewSnapshot(doc, true) && sSnapNameOpen;
+         sSnapNameOpen = false;
+         gHistoryOptions = optWas;
+         expect("parity: show new snapshot dialog reads the option", asks && direct && alt);
+      }
+      // Non-linear history: another state deletes without touching the document; delete works from the oldest state.
+      {
+         fresh();
+         doc->FillPixels(hl, red, 1.0f);
+         PushUndoCheckpoint("nl a");
+         doc->FillPixels(hl, blue, 1.0f);
+         PushUndoCheckpoint("nl b");
+         doc->FillPixels(hl, green, 1.0f);
+         gPatchDirty = false;
+         gHistoryOptions.nonLinear = true;
+         const bool other = DeleteHistoryState(1, 0) && gUndoStack.size() == 1 && !gPatchDirty && colourIs(1);
+         expect("parity: non linear delete of another state keeps a clean document clean", other);
+         Undo();
+         reDoc();
+         const bool enabled = gUndoStack.empty() && CanDeleteHistoryState();
+         gHistoryOptions.nonLinear = false;
+         const bool linearOff = !CanDeleteHistoryState();
+         gHistoryOptions.nonLinear = true;
+         const bool delRedo = DeleteHistoryState(0, 1) && gRedoStack.empty();
+         gHistoryOptions = optWas;
+         fprintf(stderr, "PROBE history non-linear: other %d enabled %d linear off %d redo %d\n", (int)other, (int)enabled,
+                 (int)linearOff, (int)delRedo);
+         expect("parity: non linear delete is enabled while the oldest state is current", enabled && linearOff && delRedo);
+      }
+      // Non-linear history keeps the undone states when a new step comes; Delete takes only the one asked for.
+      {
+         fresh();
+         gHistoryOptions.nonLinear = true;
+         PushUndoCheckpoint("nl f1");
+         doc->FillPixels(hl, red, 1.0f);
+         PushUndoCheckpoint("nl f2");
+         doc->FillPixels(hl, blue, 1.0f);
+         PushUndoCheckpoint("nl f3");
+         doc->FillPixels(hl, green, 1.0f);
+         Undo();
+         Undo();
+         bool kept = reDoc() && colourIs(0);
+         PushUndoCheckpoint("nl inv");
+         doc->FillPixels(hl, blue, 1.0f);
+         kept = kept && gUndoStack.size() == 4 && gRedoStack.empty() && gUndoStack[1].label == "nl f2" && gUndoStack[2].label == "nl f3" &&
+                gUndoStack[3].label == "nl inv";
+         Undo();
+         const bool back = reDoc() && colourIs(1);   // stepping back from the new step reaches the last kept state (green)
+         Redo();
+         reDoc();
+         const bool one = DeleteHistoryState(2, 0) && gUndoStack.size() == 3 && reDoc() && colourIs(2) && gUndoStack[1].label == "nl f3";
+         fprintf(stderr, "PROBE history non-linear keeps: kept %d back %d one %d undo %zu\n", (int)kept, (int)back, (int)one, gUndoStack.size());
+         expect("parity: non linear history keeps later states and delete removes only one", kept && back && one);
+         // A later (undone) state: only it goes, and Redo reaches the one after it.
+         fresh();
+         PushUndoCheckpoint("nl f1");
+         doc->FillPixels(hl, red, 1.0f);
+         PushUndoCheckpoint("nl f2");
+         doc->FillPixels(hl, green, 1.0f);
+         PushUndoCheckpoint("nl f3");
+         doc->FillPixels(hl, blue, 1.0f);
+         Undo();
+         Undo();
+         reDoc();
+         const bool later = DeleteHistoryState(0, 1) && gRedoStack.size() == 1 && reDoc() && colourIs(0);
+         Redo();
+         const bool reach = reDoc() && colourIs(2) && gRedoStack.empty();
+         fprintf(stderr, "PROBE history non-linear later: %d reach %d\n", (int)later, (int)reach);
+         expect("parity: non linear delete removes a later state", later && reach);
+         gHistoryOptions = optWas;
+      }
+      // Layer visibility left out of History: no step, kept through Undo, Redo and a refused edit; a snapshot has its own.
+      {
+         fresh();
+         gHistoryOptions.visibilityUndoable = true;
+         size_t s0 = gUndoStack.size();
+         SetLayerVisible(doc, doc->FindLayer(hl), false, "Hide layer");
+         const bool recOn = gUndoStack.size() == s0 + 1 && !doc->FindLayer(hl)->visible;
+         SetLayerVisible(doc, doc->FindLayer(hl), true, "Show layer");
+         gHistoryOptions.visibilityUndoable = false;
+         PushUndoCheckpoint("vis edit");
+         doc->FillPixels(hl, red, 1.0f);
+         s0 = gUndoStack.size();
+         SetLayerVisible(doc, doc->FindLayer(hl), false, "Hide layer");
+         const bool recOff = gUndoStack.size() == s0 && !doc->FindLayer(hl)->visible;
+         expect("parity: layer visibility is a history state only when undoable", recOn && recOff);
+         Undo();
+         const bool keptUndo = reDoc() && !doc->FindLayer(hl)->visible;
+         Redo();
+         const bool keptRedo = reDoc() && !doc->FindLayer(hl)->visible;
+         expect("parity: stepping through history keeps unrecorded visibility", keptUndo && keptRedo);
+         const size_t u0b = gUndoStack.size();
+         PushUndoCheckpoint("refused edit");
+         RollbackUndoTo(u0b);
+         Undo();
+         const bool keptRb = reDoc() && !doc->FindLayer(hl)->visible && gRedoStack.size() == 1;
+         Redo();
+         reDoc();
+         expect("parity: rollback keeps unrecorded visibility", keptRb);
+         SetLayerVisible(doc, doc->FindLayer(hl), true, nullptr);
+         const int snap = doc->AddSnapshot("eyes open");
+         SetLayerVisible(doc, doc->FindLayer(hl), false, nullptr);
+         const bool went = GoToSnapshot(doc, snap) && doc->FindLayer(hl)->visible && sUnrecordedVis[uid].empty();
+         fprintf(stderr, "PROBE history visibility: on %d off %d undo %d redo %d rollback %d snapshot %d\n", (int)recOn, (int)recOff,
+                 (int)keptUndo, (int)keptRedo, (int)keptRb, (int)went);
+         expect("parity: selecting a snapshot undoes its own visibility change", went);
+         gHistoryOptions = optWas;
+         sUnrecordedVis.clear();
+      }
+      // A step taken back at once at the 200-state limit gives back the oldest state and the Redo list.
+      {
+         fresh();
+         UndoEntry light;
+         light.arrangeOnly = true;
+         while (gUndoStack.size() < kMaxUndoDepth)
+            gUndoStack.push_back(light);
+         gUndoStack.front().label = "limit oldest";
+         gRedoStack.push_back(light);
+         gRedoStack.back().label = "limit redo";
+         const size_t u0c = gUndoStack.size();
+         PushUndoCheckpoint("limit refused");
+         const bool pushed = gUndoStack.size() == u0c + 1 && gRedoStack.empty();
+         RollbackUndoTo(u0c);
+         const bool back = gUndoStack.size() == kMaxUndoDepth && gUndoStack.front().label == "limit oldest" &&
+                           gRedoStack.size() == 1 && gRedoStack.back().label == "limit redo";
+         fprintf(stderr, "PROBE history limit: pushed %d back %d\n", (int)pushed, (int)back);
+         expect("parity: rollback past the state limit restores the list", pushed && back);
+      }
+      // New Document from a state: that state in a document of its own, which opens with a snapshot of it.
+      {
+         fresh();
+         doc->FillPixels(hl, red, 1.0f);
+         PushUndoCheckpoint("newdoc red");
+         doc->FillPixels(hl, blue, 1.0f);
+         const size_t nodes0 = gNodes.size();
+         gHistoryOptions.firstSnapshot = true;
+         const std::string labelBefore = gHistoryStartLabel;   // the purge check above moved it
+         const bool made = NewDocumentFromState(1, 0, "");
+         Scene2DNode* nd = FindDoc();
+         bool copied = false, snapped = false;
+         if (made && nd != nullptr && UidOf(nd) != uid)
+         {
+            nd->Layers();
+            copied = gNodes.size() == nodes0 + 1 && nd->Pick(mx, my, c, 1, hl) && c[0] > 0.9f && c[2] < 0.1f;
+            snapped = nd->Snapshots().size() == 1 && nd->HistorySource() == -1;
+         }
+         gHistoryOptions = optWas;
+         fprintf(stderr, "PROBE history new document: made %d copied %d snapshot %d\n", (int)made, (int)copied, (int)snapped);
+         expect("parity: new document from a state copies it into a fresh document", made && copied);
+         expect("parity: the new document dialogs document has the state new under its snapshot", snapped && gHistoryStartLabel == labelBefore);
+         if (made)
+            Undo();   // the new document goes
+         sDocUid = docUidWas;
+         reDoc();
+      }
+      // Every background of a new document gives the same first state (PhotoCraft new_document_history_name_tests):
+      // the step is "New document" and the history's start row keeps its name.
+      {
+         bool all = true;
+         gHistoryStartLabel = "New";   // a fresh file's start row (the purge check above renamed it); restored below
+         for (int bg = 0; bg < 4; bg++)
+         {
+            const std::string labelBefore = gHistoryStartLabel;
+            const size_t n0 = gUndoStack.size();
+            PushUndoCheckpoint("New document");
+            Scene2DNode* nd = MakeDoc(0.0f, 0.0f, "");
+            bool ok = nd != nullptr;
+            if (ok)
+            {
+               nd->Doc().background = bg;
+               nd->Commit();
+               // The new document is one step named "New document"; picking its background after is an edit of its own.
+               ok = gUndoStack.size() >= n0 + 1 && gUndoStack[n0].label == "New document" && gHistoryStartLabel == labelBefore &&
+                    (labelBefore == "New" || labelBefore == "Open");
+               while (gUndoStack.size() > n0)
+                  Undo();
+            }
+            fprintf(stderr, "PROBE history new background %d: %d (doc %d steps %zu -> %zu last '%s' start '%s' -> '%s')\n", bg, (int)ok,
+                    (int)(nd != nullptr), n0, gUndoStack.size(), gUndoStack.empty() ? "" : gUndoStack.back().label.c_str(), labelBefore.c_str(),
+                    gHistoryStartLabel.c_str());
+            all = all && ok;
+            sDocUid = docUidWas;
+            reDoc();
+         }
+         expect("parity: every background and mode of file new gives new", all);
+      }
+      // Put the patch's history and the document back as they were.
+      gUndoStack = std::move(keptUndo);
+      gRedoStack = std::move(keptRedo);
+      gHistoryRollback = HistoryRollback();
+      gHistoryDropped = droppedWas;
+      gHistoryOptions = optWas;
+      gHistoryStartLabel = startWas;
+      sDocUid = docUidWas;
+      sUnrecordedVis.clear();
+      if (!reDoc())
+         return fails;
+      doc->SetDocText(docTextWas);
+      doc->PutSession(sessionWas);
+      gPatchDirty = dirtyWas;
+   }
+   // Art History (ledger Block B): PhotoCraft's art_history tests, ported (ArtHistory.cpp), then one stroke in the
+   // document: the History Brush with an Art style paints the History source back along the stroke.
+   {
+      int artBad = 0;
+      for (const auto& [name, ok] : ArtHistory::SelfTests())
+      {
+         std::string what = "parity: " + name;
+         std::replace(what.begin(), what.end(), '_', ' ');
+         expect(what.c_str(), ok);
+         artBad += ok ? 0 : 1;
+      }
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("Art History test");
+      const int al = doc->AddPaintLayer();
+      const float red[3] = { 1, 0, 0 }, blue[3] = { 0, 0, 1 };
+      const float mx = doc->Doc().w * 0.5f, my = doc->Doc().h * 0.5f;
+      doc->Deselect();
+      doc->FillPixels(al, red, 1.0f);
+      const int snap = doc->AddSnapshot("art red");
+      doc->FillPixels(al, blue, 1.0f);
+      const bool src = doc->SetHistorySource(snap);
+      Scene2DNode::ArtOptions o;
+      o.on = true;
+      o.style = (int)ArtHistory::Style::TightShort;
+      doc->SetArtHistory(o);
+      BrushEngine::Brush b = sRetouch;
+      b.mode = BrushEngine::kUndo;
+      b.size = 40.0f;
+      b.hardness = 1.0f;
+      b.opacity = b.flow = 1.0f;
+      b.lockAlpha = false;
+      bool began = doc->BeginPaint(al, 0, b, mx - 60.0f, my, 1.0f);
+      const bool live = doc->Painting();
+      for (int k = 1; k <= 12; k++)
+         doc->PaintTo(mx - 60.0f + k * 10.0f, my, 1.0f);
+      doc->EndPaint();
+      float on[3] = { 0, 0, 0 }, off[3] = { 0, 0, 0 };
+      const bool pickOn = doc->Pick(mx, my, on, 1, al), pickOff = doc->Pick(mx, my + 120.0f, off, 1, al);
+      const bool reset = !doc->ArtHistoryOptions().on;
+      // Without the option the same brush paints the source the ordinary way (no art dabs).
+      expect("Art History: the stroke paints the History source back", src && began && live && pickOn && on[0] > 0.9f && on[2] < 0.1f);
+      expect("Art History: away from the stroke the layer is untouched", pickOff && off[2] > 0.9f && off[0] < 0.1f);
+      expect("Art History: the option applies to one stroke at a time", reset);
+      fprintf(stderr, "PROBE art history: selftests bad %d src %d began %d live %d on %.2f,%.2f off %.2f,%.2f reset %d\n", artBad,
+              (int)src, (int)began, (int)live, on[0], on[2], off[0], off[2], (int)reset);
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+      doc->Layers();
+   }
+   // Erase to History / Fill > History against a state that never held the layer (ledger Block B, PhotoCraft
+   // retouch_cmds and fill_cmds): one layer gives its own pixels, a lone shape its solid colour, anything else white;
+   // with more layers the stroke is refused ("did not exist"). A pixel lock in the state limits edits, not reads.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("History lack test");
+      const float mx = doc->Doc().w * 0.5f, my = doc->Doc().h * 0.5f;
+      doc->Deselect();
+      // The live document with an empty paint layer; `build` makes the state the source is.
+      auto stateWith = [&](int& target, const std::function<void()>& build) {
+         target = doc->AddPaintLayer();
+         doc->Commit();
+         const std::string keep = doc->DocText();
+         std::vector<int> ids;
+         for (const Layer& l : doc->Layers())
+            ids.push_back(l.id);
+         for (int id : ids)
+            if (doc->FindLayer(id) != nullptr)
+               doc->RemoveLayer(id);
+         build();
+         doc->Commit();
+         const std::string text = doc->DocText();
+         doc->SetDocText(keep);
+         doc->Layers();
+         return text;
+      };
+      const int toolWas = sTool;
+      const bool histWas = sEraseHistory;
+      auto eraseHistory = [&](int id) {
+         sTool = kEraser;
+         sEraseHistory = true;
+         BrushEngine::Brush eb = sEraser;
+         eb.mode = BrushEngine::kErase;
+         eb.size = 12.0f;
+         eb.hardness = 1.0f;
+         eb.opacity = eb.flow = 1.0f;
+         eb.lockAlpha = false;
+         eb = EraseLocked(doc, id, 0, eb);
+         const bool ok = doc->BeginPaint(id, 0, eb, mx - 10.0f, my, 1.0f);
+         if (ok)
+         {
+            doc->PaintTo(mx + 10.0f, my, 1.0f);
+            doc->EndPaint();
+         }
+         sTool = toolWas;
+         sEraseHistory = histWas;
+         return ok;
+      };
+      const float red[3] = { 1, 0, 0 }, white[3] = { 1, 1, 1 };
+      float c[3] = { 0, 0, 0 };
+      int q = 0, lone = 0;
+      // One paint layer at half opacity: its own pixels come back, not its opacity.
+      std::string st = stateWith(q, [&] {
+         lone = doc->AddPaintLayer();
+         doc->FillPixels(lone, red, 1.0f);
+         doc->FindLayer(lone)->opacity = 0.5f;
+      });
+      bool src = lone != q && doc->SetHistorySourceText(st, 1);
+      bool ok = src && eraseHistory(q) && doc->Pick(mx, my, c, 1, q) && c[0] > 0.99f && c[1] < 0.01f && c[2] < 0.01f &&
+                doc->FindLayer(q)->opacity > 0.99f;
+      expect("parity: erase to history paints a new layer with the single layers own pixels not its opacity", ok);
+      // The same with the document's background transparent or white: the single layer state is the source either way.
+      {
+         const int bgWas = doc->Doc().background;
+         bool both = true;
+         for (int bg : { 3, 0 })
+         {
+            doc->Doc().background = bg;
+            doc->Commit();
+            int qb = 0, lb = 0;
+            const std::string sb = stateWith(qb, [&] {
+               lb = doc->AddPaintLayer();
+               doc->FillPixels(lb, red, 1.0f);
+            });
+            float cb[3] = { 0, 0, 0 };
+            const bool okb = doc->SetHistorySourceText(sb, 1) && eraseHistory(qb) && doc->Pick(mx, my, cb, 1, qb) && cb[0] > 0.99f && cb[1] < 0.01f;
+            fprintf(stderr, "PROBE history lack background %d: %d\n", bg, (int)okb);
+            both = both && okb;
+            doc->RemoveLayer(qb);
+         }
+         doc->Doc().background = bgWas;
+         doc->Commit();
+         expect("parity: erase to history paints a new layer from a single layer state background or not", both);
+      }
+      fprintf(stderr, "PROBE history lack lone paint: src %d ok %d rgb %.2f %.2f %.2f\n", (int)src, (int)ok, c[0], c[1], c[2]);
+      // One shape with a solid fill: its colour, past its path too; only under the stroke.
+      auto shapeState = [&](int fillType, bool fillOn) {
+         return stateWith(q, [&] {
+            const int v = doc->AddVectorLayer();
+            Scene2DNode::Shape sh;
+            sh.type = Scene2DNode::Shape::kRect;
+            sh.x0 = sh.y0 = 1.0f;
+            sh.x1 = sh.y1 = 5.0f;
+            sh.fillOn = fillOn;
+            sh.fillType = fillType;
+            sh.fillC[0] = sh.fillC[1] = 0.0f;
+            sh.fillC[2] = 1.0f;
+            if (fillType != 0)
+               sh.fillStops = { { 0.0f, { 1, 0, 0, 1 } }, { 1.0f, { 0, 0, 1, 1 } } };
+            sh.strokeOn = !fillOn;
+            doc->FindLayer(v)->shapes.push_back(sh);
+         });
+      };
+      st = shapeState(0, true);
+      src = doc->SetHistorySourceText(st, 1);
+      const bool painted = eraseHistory(q) && doc->Pick(mx, my, c, 1, q);
+      float far[3] = { 0, 0, 0 };
+      const bool farPainted = doc->Pick(mx, my - 40.0f, far, 1, q);
+      expect("parity: erase to history paints a single solid shapes colour past its path",
+             src && painted && c[2] > 0.99f && c[0] < 0.01f && c[1] < 0.01f && !farPainted);
+      fprintf(stderr, "PROBE history lack shape: src %d painted %d rgb %.2f %.2f %.2f far %d\n", (int)src, (int)painted, c[0], c[1], c[2], (int)farPainted);
+      // A gradient shape, or one with no fill: white past its path.
+      bool whiteAll = true;
+      for (int k = 0; k < 2; k++)
+      {
+         st = shapeState(k == 0 ? 1 : 0, k == 0);
+         const bool w = doc->SetHistorySourceText(st, 1) && eraseHistory(q) && doc->Pick(mx, my, c, 1, q) && c[0] > 0.99f && c[1] > 0.99f &&
+                        c[2] > 0.99f && !doc->Pick(mx, my - 40.0f, far, 1, q);
+         whiteAll = whiteAll && w;
+         fprintf(stderr, "PROBE history lack white %d: %d rgb %.2f %.2f %.2f\n", k, (int)w, c[0], c[1], c[2]);
+      }
+      expect("parity: erase to history paints white past the path of a single shape without a solid fill", whiteAll);
+      expect("parity: erase to history paints white past a shapes path in every colour mode", whiteAll);   // RGB is the one document mode
+      // Two layers, neither the target: refused, naming the layer.
+      st = stateWith(q, [&] {
+         doc->FillPixels(doc->AddPaintLayer(), red, 1.0f);
+         doc->FillPixels(doc->AddPaintLayer(), white, 1.0f);
+      });
+      src = doc->SetHistorySourceText(st, 1);
+      const bool refused = !eraseHistory(q) && doc->HistoryRefusal().find("did not exist") != std::string::npos && !doc->Pick(mx, my, c, 1, q);
+      expect("parity: erase to history on a new layer without pixels names the target not the document", src && refused);
+      fprintf(stderr, "PROBE history lack refuse: src %d refused %d why '%s'\n", (int)src, (int)refused, doc->HistoryRefusal().c_str());
+      // Fill > History reads a state whose pixels were locked.
+      const int fl = doc->AddPaintLayer();
+      doc->FillPixels(fl, white, 1.0f);
+      doc->FindLayer(fl)->lock |= Scene2DNode::kLockPixels;
+      doc->Commit();
+      const int lockedSnap = doc->AddSnapshot("locked white");
+      doc->FindLayer(fl)->lock &= ~Scene2DNode::kLockPixels;
+      doc->Commit();
+      doc->FillPixels(fl, red, 1.0f);
+      const bool lockedFill = doc->SetHistorySource(lockedSnap) && doc->FillFromHistory(fl, 1.0f) && doc->Pick(mx, my, c, 1, fl) && c[0] > 0.99f &&
+                              c[1] > 0.99f && c[2] > 0.99f;
+      expect("parity: history fill reads a source when its pixels were locked", lockedFill);
+      // Fill > History with a selection past the canvas edge reads only its part inside the canvas.
+      doc->FillPixels(fl, red, 1.0f);
+      doc->SelectRect(-1000.0f, -1000.0f, 20.0f, 20.0f, 0, 0.0f, false);
+      float in[3] = { 0, 0, 0 }, out[3] = { 0, 0, 0 };
+      const bool selFill = doc->FillFromHistory(fl, 1.0f) && doc->Pick(5.0f, 5.0f, in, 1, fl) && doc->Pick(mx, my, out, 1, fl) && in[1] > 0.99f &&
+                           out[0] > 0.99f && out[1] < 0.01f;
+      doc->Deselect();
+      expect("parity: history fill reads only the selection inside the canvas", selFill);
+      fprintf(stderr, "PROBE history fill: locked %d sel %d in %.2f out %.2f,%.2f\n", (int)lockedFill, (int)selFill, in[1], out[0], out[1]);
+      doc->SetHistorySource(-1);
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+      doc->Layers();
+   }
+   // Text styles (PhotoCraft text_styles.rs and its type-style command tests): styled runs inside one text layer, and
+   // named Character / Paragraph Styles that resolve defaults <- Basic Paragraph <- paragraph <- character <- overrides.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("Text styles test");
+      using N = Scene2DNode;
+      const float tx = doc->Doc().w * 0.25f, ty = doc->Doc().h * 0.25f;
+      auto runsOf = [&](int id) {
+         const Layer* l = doc->FindLayer(id);
+         return l != nullptr ? N::CharRuns(*l) : std::vector<N::TextRun>();
+      };
+      auto runAt = [&](int id, size_t at) {
+         const std::vector<N::TextRun> r = runsOf(id);
+         return r.empty() ? N::RunStyle() : r[N::RunAt(r, at)].st;
+      };
+      // Save and load: the document text read back from scratch.
+      auto reload = [&]() {
+         doc->Commit();
+         const std::string t = doc->DocText();
+         doc->SetDocText("");
+         doc->Layers();
+         doc->SetDocText(t);
+         doc->Layers();
+         doc->Commit();
+         return t;
+      };
+      const N::StyleAttrs boldBig = { { "bold", "1" }, { "size", "40" } };
+      const N::StyleAttrs bold = { { "bold", "1" } }, italic = { { "italic", "1" } };
+      std::string err;
+
+      // Runs and the summary.
+      const int t1 = doc->AddTextLayer("Hello world", tx, ty, 0.0f);
+      doc->StyleTextRange(t1, 0, 5, boldBig);
+      const Layer* l1 = doc->FindLayer(t1);
+      const std::vector<N::TextRun> r1 = runsOf(t1);
+      const bool summary0 = l1 != nullptr && r1.size() == 2 && r1[0].len == 5 && l1->bold && l1->fontSize == 40.0f;
+      doc->StyleTextRange(t1, 5, 11, { { "size", "20" } });
+      const bool summary1 = doc->FindLayer(t1)->fontSize == 40.0f;
+      doc->ReplaceText(t1, 0, 5, "");
+      const bool summary2 = doc->FindLayer(t1)->fontSize == 20.0f && !doc->FindLayer(t1)->bold && doc->FindLayer(t1)->text == " world";
+      expect("parity: summary follows first run", summary0 && summary1 && summary2);
+      fprintf(stderr, "PROBE summary: runs %zu bold %d size %.0f -> %.0f\n", r1.size(), (int)(l1 && l1->bold), l1 ? l1->fontSize : 0.0f,
+              doc->FindLayer(t1)->fontSize);
+
+      // Serialization.
+      doc->ReplaceText(t1, 0, 0, "Hello");
+      doc->StyleTextRange(t1, 0, 5, boldBig);
+      const std::vector<N::TextRun> before = runsOf(t1);
+      const std::string saved = reload();
+      const bool ser = runsOf(t1) == before && doc->DocText() == saved && saved.find("trun ") != std::string::npos;
+      expect("parity: styles serialize", ser);
+      fprintf(stderr, "PROBE styles serialize: runs %zu same %d\n", before.size(), (int)ser);
+
+      // Edits keep the styles of the text they don't touch.
+      {
+         Layer* l = doc->FindLayer(t1);
+         l->text = "Hello brave world";   // a straight field edit, as the Text card makes
+         doc->Commit();
+         const bool keep = runAt(t1, 0).bold && runAt(t1, 4).size == 40.0f && !runAt(t1, 8).bold && !runAt(t1, 14).bold &&
+                           runAt(t1, 14).size == 20.0f;
+         expect("parity: edit text keeps the styles of unchanged text", keep);
+         // Typing at a caret takes the style before it (the on-canvas editor's path).
+         l = doc->FindLayer(t1);
+         N::EditRunText(*l, "HelloX brave world", 5);
+         doc->Commit();
+         const bool caret = runAt(t1, 5).bold && runAt(t1, 5).size == 40.0f;
+         expect("parity: typing at the caret takes the style before it", caret);
+         fprintf(stderr, "PROBE edit keeps: keep %d caret %d text '%s'\n", (int)keep, (int)caret, doc->FindLayer(t1)->text.c_str());
+      }
+      {
+         // Replacing a range keeps the rest; the new text takes the replaced range's first character's style.
+         const int t2 = doc->AddTextLayer("abcdef", tx, ty, 0.0f);
+         doc->StyleTextRange(t2, 0, 3, bold);
+         doc->StyleTextRange(t2, 3, 6, italic);
+         doc->ReplaceText(t2, 2, 5, "XY");
+         const bool first = doc->FindLayer(t2)->text == "abXYf" && runAt(t2, 2).bold && runAt(t2, 3).bold && !runAt(t2, 3).italic &&
+                            runAt(t2, 4).italic && runAt(t2, 0).bold;
+         expect("parity: replacing a selection keeps its first characters style", first);
+         doc->ReplaceText(t2, 4, 5, "zz");
+         const bool rep = doc->FindLayer(t2)->text == "abXYzz" && runAt(t2, 4).italic && runAt(t2, 5).italic && runAt(t2, 1).bold;
+         expect("parity: edit replace keeps styles", rep);
+         fprintf(stderr, "PROBE replace: first %d rep %d runs %zu\n", (int)first, (int)rep, runsOf(t2).size());
+         // A reversed range changes nothing; empty text styles its one run.
+         doc->Commit();
+         const std::string t0 = doc->DocText();
+         doc->StyleTextRange(t2, 4, 1, boldBig);
+         expect("parity: style range reversed is a no op", doc->DocText() == t0);
+         const int t3 = doc->AddTextLayer("", tx, ty, 0.0f);
+         doc->StyleTextRange(t3, 0, 0, { { "size", "50" }, { "italic", "1" } });
+         doc->ReplaceText(t3, 0, 0, "hi");
+         const bool empty = doc->FindLayer(t3)->fontSize == 50.0f && runsOf(t3).size() == 1 && runAt(t3, 1).italic && runAt(t3, 1).size == 50.0f;
+         expect("parity: style range on empty text", empty);
+         fprintf(stderr, "PROBE empty text: size %.0f runs %zu\n", doc->FindLayer(t3)->fontSize, runsOf(t3).size());
+         doc->RemoveLayer(t3);
+         doc->RemoveLayer(t2);
+         doc->Commit();
+      }
+      {
+         // Typing then saving keeps the runs.
+         Layer* l = doc->FindLayer(t1);
+         N::EditRunText(*l, l->text + "!", l->text.size());
+         doc->Commit();
+         const std::vector<N::TextRun> b = runsOf(t1);
+         reload();
+         expect("parity: styles survive typing and save", runsOf(t1) == b && b.size() >= 2);
+      }
+
+      // Named styles: names and ids.
+      uint32_t c1 = 0, c2 = 0, c3 = 0, p1 = 0;
+      const bool made = doc->NewCharStyle(0, 0, c1, &err, &italic) && doc->NewCharStyle(0, 0, c2, &err, &bold) &&
+                        doc->DuplicateStyle(false, c1, c3, &err) && doc->NewParaStyle(0, 0, p1, &err, nullptr, nullptr);
+      const N::TextStyles& ts = doc->TypeStyles();
+      const bool names = made && c1 != 0 && c2 != c1 && c3 != c1 && c3 != c2 && ts.Char(c1)->name == "Character Style 1" &&
+                         ts.Char(c2)->name == "Character Style 2" && ts.Char(c3)->name == "Character Style 1 copy" &&
+                         ts.Para(p1)->name == "Paragraph Style 1" && ts.Para(0)->name == N::kBasicParagraph &&
+                         ts.character.size() == 3 && ts.character[1].id == c3 && !doc->RenameStyle(true, 0, "X") &&
+                         doc->RenameStyle(false, c2, "Character Style 1") && doc->TypeStyles().Char(c2)->name != "Character Style 1" &&
+                         doc->RenameStyle(false, c2, "Emphasis") && doc->TypeStyles().Char(c2)->name == "Emphasis";
+      expect("parity: names and ids", names);
+      fprintf(stderr, "PROBE names: c1 %u c2 %u c3 %u p1 %u '%s'\n", c1, c2, c3, p1, made ? doc->TypeStyles().Char(c3)->name.c_str() : "");
+
+      // Attribute sets validate and diff.
+      {
+         N::RunStyle s;
+         std::string e1, e2;
+         const bool bad = !N::ApplyCharAttrs(s, { { "bogus", "1" } }, &e1) && !N::ApplyCharAttrs(s, { { "size", "big" } }, &e2) &&
+                          e1.find("unknown") != std::string::npos && !e2.empty() && s == N::RunStyle();
+         N::RunStyle s2 = s;
+         s2.bold = true;
+         s2.size = 12.0f;
+         const N::StyleAttrs d = N::DiffAttrs(N::CharAttrsOf(s2), N::CharAttrsOf(s));
+         N::StyleAttrs back;
+         const N::StyleAttrs odd = { { "font", "A;B=C\\D" }, { "color", "1 0 0 1" } };
+         const bool text = N::ParseAttrsText(N::AttrsText(odd), back) && back == odd;
+         N::ParaStyle pp;
+         const bool para = !N::ApplyParaAttrs(pp, { { "align", "7" } }) && N::ApplyParaAttrs(pp, { { "align", "2" } }) && pp.align == 2;
+         const bool ok = bad && d.size() == 2 && d.count("bold") && d.count("size") && text && para;
+         expect("parity: attrs validate and diff", ok);
+         fprintf(stderr, "PROBE attrs: bad %d diff %zu text %d para %d err '%s'\n", (int)bad, d.size(), (int)text, (int)para, e1.c_str());
+      }
+
+      // Resolution: defaults <- Basic Paragraph <- paragraph style <- character style.
+      {
+         const int t4 = doc->AddTextLayer("abcdef", tx, ty, 0.0f);
+         const N::StyleAttrs basicChr = { { "size", "30" } };
+         const N::StyleAttrs pPara = { { "align", "2" } }, pChr = { { "bold", "1" } };
+         doc->SetStyleAttrs(true, 0, nullptr, &basicChr);
+         doc->SetStyleAttrs(true, p1, &pPara, &pChr);
+         doc->ApplyParaStyle(t4, p1, true);
+         doc->ApplyCharStyle(t4, 0, 3, c1, true);
+         const N::RunStyle a = runAt(t4, 0), b = runAt(t4, 4);
+         const bool res = a.size == 30.0f && a.bold && a.italic && a.charStyle == c1 && b.size == 30.0f && b.bold && !b.italic &&
+                          b.charStyle == 0 && doc->FindLayer(t4)->align == 2 && doc->StyleLabel(t4, 0, false) == "Character Style 1" &&
+                          doc->StyleLabel(t4, 0, true) == "Paragraph Style 1";
+         expect("parity: resolution layers styles", res);
+         fprintf(stderr, "PROBE resolution: a %.0f %d%d b %.0f %d%d align %d '%s'\n", a.size, (int)a.bold, (int)a.italic, b.size, (int)b.bold,
+                 (int)b.italic, doc->FindLayer(t4)->align, doc->StyleLabel(t4, 0, false).c_str());
+
+         // Overrides survive restyling.
+         doc->StyleTextRange(t4, 0, 3, { { "size", "70" } });
+         const N::StyleAttrs c1New = { { "italic", "1" }, { "size", "20" }, { "underline", "1" } };
+         doc->SetStyleAttrs(false, c1, nullptr, &c1New);
+         const N::RunStyle o = runAt(t4, 1);
+         const bool ov = o.size == 70.0f && o.underline && o.italic && o.bold && doc->StyleLabel(t4, 1, false) == "Character Style 1+";
+         expect("parity: overrides survive restyling", ov);
+         fprintf(stderr, "PROBE overrides: size %.0f ul %d label '%s'\n", o.size, (int)o.underline, doc->StyleLabel(t4, 1, false).c_str());
+
+         // Character style lifecycle: new, apply, change, delete (the text keeps its look).
+         uint32_t red = 0;
+         const N::StyleAttrs redA = { { "color", "1 0 0 1" } }, blueA = { { "color", "0 0 1 1" } };
+         const bool life0 = doc->NewCharStyle(0, 0, red, &err, &redA) && doc->ApplyCharStyle(t4, 3, 6, red, true) && runAt(t4, 4).c[0] == 1.0f;
+         const bool life1 = doc->SetStyleAttrs(false, red, nullptr, &blueA) && runAt(t4, 4).c[2] == 1.0f && runAt(t4, 4).c[0] == 0.0f;
+         const bool life2 = doc->DeleteStyle(false, red) && runAt(t4, 4).c[2] == 1.0f && runAt(t4, 4).charStyle == 0 &&
+                            doc->TypeStyles().Char(red) == nullptr && doc->StyleLabel(t4, 4, false) == "None+";
+         expect("parity: character style lifecycle", life0 && life1 && life2);
+         fprintf(stderr, "PROBE lifecycle: %d %d %d '%s'\n", (int)life0, (int)life1, (int)life2, doc->StyleLabel(t4, 4, false).c_str());
+
+         // Paragraph styles and Basic Paragraph.
+         const int t5 = doc->AddTextLayer("plain", tx, ty, 0.0f);
+         const bool fresh = doc->StyleLabel(t5, 0, true) == N::kBasicParagraph && doc->FindLayer(t5)->paraStyle == 0;
+         const N::StyleAttrs sb = { { "spaceBefore", "6" } };
+         doc->SetStyleAttrs(true, 0, &sb, &basicChr);
+         const bool inherit = doc->FindLayer(t4)->spaceBefore == 6.0f && doc->FindLayer(t5)->spaceBefore == 6.0f;
+         const bool guard = !doc->DeleteStyle(true, 0) && !doc->RenameStyle(true, 0, "x") && !doc->ApplyCharStyle(t4, 0, 0, 9999, false);
+         const bool del = doc->DeleteStyle(true, p1) && doc->FindLayer(t4)->align == 2 && doc->FindLayer(t4)->paraStyle == 0 && runAt(t4, 4).bold;
+         expect("parity: paragraph styles and basic paragraph", fresh && inherit && guard && del);
+         fprintf(stderr, "PROBE paragraph: fresh %d inherit %d guard %d del %d\n", (int)fresh, (int)inherit, (int)guard, (int)del);
+         doc->RemoveLayer(t5);
+
+         // New style from the text, and Redefine.
+         uint32_t fromSel = 0;
+         const bool fs = doc->NewCharStyle(t1, 0, fromSel, &err);
+         const N::CharStyleDef* fd = doc->TypeStyles().Char(fromSel);
+         const bool took = fs && fd != nullptr && fd->attrs.count("bold") && fd->attrs.at("bold") == "1" && fd->attrs.count("size") &&
+                           runAt(t1, 0).charStyle == 0;
+         doc->ApplyCharStyle(t1, 0, 5, fromSel, false);
+         const bool clean = doc->StyleLabel(t1, 0, false) == doc->TypeStyles().Char(fromSel)->name;
+         doc->StyleTextRange(t1, 0, 5, italic);
+         const bool dirty = doc->StyleLabel(t1, 0, false).back() == '+';
+         const bool redef = doc->RedefineStyle(false, fromSel, t1, 0) && doc->TypeStyles().Char(fromSel)->attrs.count("italic") &&
+                            doc->StyleLabel(t1, 0, false).back() != '+';
+         expect("parity: new style from selection and redefine", took && clean && dirty && redef);
+         fprintf(stderr, "PROBE from selection: took %d clean %d dirty %d redef %d\n", (int)took, (int)clean, (int)dirty, (int)redef);
+
+         // Preview validates without changing anything; with two layers and a local override it matches the commit.
+         doc->ApplyCharStyle(t4, 0, 0, c2, false);
+         doc->ApplyCharStyle(t1, 6, 8, c2, false);
+         doc->StyleTextRange(t1, 6, 7, { { "size", "33" } });
+         doc->Commit();
+         const std::string src = doc->DocText();
+         std::string out, perr;
+         const N::StyleAttrs badA = { { "size", "big" } }, goodA = { { "bold", "1" }, { "underline", "1" }, { "size", "18" } };
+         const bool pv0 = !doc->PreviewStyleAttrs(false, c2, nullptr, &badA, out, &perr) && out == src && doc->DocText() == src && !perr.empty();
+         const bool pv1 = doc->PreviewStyleAttrs(false, c2, nullptr, &goodA, out, &perr) && out != src && doc->DocText() == src &&
+                          !runAt(t1, 7).underline;
+         expect("parity: preview options validates without mutating source", pv0 && pv1);
+         doc->SetStyleAttrs(false, c2, nullptr, &goodA);
+         const bool same = doc->DocText() == out, keep = runAt(t1, 6).size == 33.0f, ul = runAt(t1, 7).underline && runAt(t4, 0).underline;
+         const bool match = same && keep && ul;
+         expect("parity: isolated options preview matches commit with multiple layers and local overrides", match);
+         fprintf(stderr, "PROBE preview: bad %d good %d same %d keep %d ul %d size7 %.0f err '%s'\n", (int)pv0, (int)pv1, (int)same, (int)keep,
+                 (int)ul, runAt(t1, 7).size, perr.c_str());
+
+         // Disabled states: a style that is gone, a layer that is not text.
+         const int px = doc->AddPaintLayer();
+         uint32_t none = 0;
+         std::string derr;
+         const bool dis = !doc->ApplyCharStyle(px, 0, 0, c2, false) && !doc->ApplyParaStyle(px, 0, false) && !doc->ApplyParaStyle(t4, 9999, false) &&
+                          !doc->NewCharStyle(px, 0, none, &derr) && derr == "not a text layer" && !doc->DuplicateStyle(true, 9999, none) &&
+                          !doc->RedefineStyle(false, c2, px, 0) && !doc->StyleTextRange(px, 0, 1, bold);
+         expect("parity: disabled states", dis);
+         fprintf(stderr, "PROBE disabled: %d\n", (int)dis);
+         doc->RemoveLayer(px);
+         doc->RemoveLayer(t4);
+      }
+
+      // Exhausted ids: refused with a reason, nothing changes, and still exhausted after a save.
+      {
+         doc->Doc().textStyles.character.push_back({ std::numeric_limits<uint32_t>::max(), "Last", {} });
+         doc->Doc().textStyles.paragraph.push_back({ std::numeric_limits<uint32_t>::max(), "Last", {}, {} });
+         doc->Commit();
+         const std::string t0 = doc->DocText();
+         const size_t depth = gUndoStack.size();
+         uint32_t id = 0;
+         std::string e1, e2, e3;
+         const bool refuse = !doc->NewCharStyle(0, 0, id, &e1) && e1 == "character style id space exhausted" &&
+                             !doc->NewParaStyle(0, 0, id, &e2) && e2 == "paragraph style id space exhausted" &&
+                             !doc->DuplicateStyle(false, c1, id, &e3) && doc->DocText() == t0 && gUndoStack.size() == depth;
+         expect("parity: exhausted style ids return errors without history changes", refuse);
+         reload();
+         uint32_t n1 = 0, n2 = 0;
+         const bool kept = doc->TypeStyles().Char(std::numeric_limits<uint32_t>::max()) != nullptr &&
+                           !doc->TypeStyles().NextCharId(n1) && !doc->TypeStyles().NextParaId(n2);
+         expect("parity: exhausted style ids survive serialization", kept);
+         fprintf(stderr, "PROBE exhausted: refuse %d kept %d '%s'\n", (int)refuse, (int)kept, e1.c_str());
+         // The "Last" styles go again, so the checks after this one have ids to make styles with.
+         auto& tsx = doc->Doc().textStyles;
+         tsx.character.erase(std::remove_if(tsx.character.begin(), tsx.character.end(),
+                                            [](const auto& d) { return d.id == std::numeric_limits<uint32_t>::max(); }),
+                             tsx.character.end());
+         tsx.paragraph.erase(std::remove_if(tsx.paragraph.begin(), tsx.paragraph.end(),
+                                            [](const auto& d) { return d.id == std::numeric_limits<uint32_t>::max(); }),
+                             tsx.paragraph.end());
+         doc->Commit();
+      }
+      // Type menu (PhotoCraft type_extra_cmds / type_cmds / type_spell_cmds tests): OpenType, numerals, stylistic sets,
+      // kerning, size keys, glyphs, lorem ipsum, missing fonts, default styles and spelling.
+      {
+         const size_t npos = std::string::npos;
+         const int ta = doc->AddTextLayer("Office 1111", tx, ty, 0.0f);
+         const int tb = doc->AddTextLayer("first fit", tx, ty, 0.0f);
+         bool on = false;
+         std::string oerr;
+         const bool togg = doc->SetTypeFeature({ ta }, "dlig", -1, npos, npos, &on) && on && N::FeatureOn(runAt(ta, 0), "dlig") &&
+                           doc->SetTypeFeature({ ta }, "frac", 1, npos, npos) && N::FeatureOn(runAt(ta, 0), "frac") &&
+                           doc->SetTypeFeature({ ta }, "liga", 0, npos, npos) && !N::FeatureOn(runAt(ta, 0), "liga") &&
+                           runAt(ta, 0).features.find("-liga") != std::string::npos;
+         expect("parity: opentype toggles store features", togg);
+         expect("parity: numerals are registered with their menu path", TypeMenuPath("Numerals") == "Type > OpenType > Numerals");
+         expect("parity: stylistic sets are registered with their menu path", TypeMenuPath("Stylistic Sets") == "Type > OpenType > Stylistic Sets");
+         // Numerals replace lnum/onum/pnum/tnum and keep the rest; a range edits only its characters.
+         const bool numKeep = doc->SetNumerals({ ta }, N::Numerals::TabularOldstyle, npos, npos) &&
+                              N::NumeralsOf(runAt(ta, 0)) == N::Numerals::TabularOldstyle && N::FeatureOn(runAt(ta, 0), "dlig") &&
+                              doc->SetNumerals({ ta }, N::Numerals::Lining, npos, npos) && N::NumeralsOf(runAt(ta, 0)) == N::Numerals::Lining &&
+                              !N::FeatureOn(runAt(ta, 0), "tnum") && N::FeatureOn(runAt(ta, 0), "frac");
+         expect("parity: numerals replace figure tags and keep other features", numKeep);
+         const bool numRange = doc->SetNumerals({ ta }, N::Numerals::Tabular, 7, 11) && N::NumeralsOf(runAt(ta, 8)) == N::Numerals::Tabular &&
+                               N::NumeralsOf(runAt(ta, 0)) == N::Numerals::Lining;
+         expect("parity: numerals range edits only those characters", numRange);
+         const bool numAll = doc->SetNumerals({ ta, tb }, N::Numerals::Oldstyle, npos, npos) &&
+                             N::NumeralsOf(runAt(ta, 0)) == N::Numerals::Oldstyle && N::NumeralsOf(runAt(tb, 0)) == N::Numerals::Oldstyle;
+         expect("parity: numerals apply to every listed layer", numAll);
+         doc->Commit();
+         const std::string pre = doc->DocText();
+         PushUndoCheckpoint("Numerals");
+         doc->SetNumerals({ ta, tb }, N::Numerals::ProportionalLining, npos, npos);
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         expect("parity: numerals are one undo step each", doc->DocText() == pre);
+         doc->SetNumerals({ ta }, N::Numerals::TabularLining, npos, npos);
+         const std::vector<N::TextRun> nb = runsOf(ta);
+         reload();
+         expect("parity: numerals survive a pcraft round trip", runsOf(ta) == nb && N::NumeralsOf(runAt(ta, 0)) == N::Numerals::TabularLining);
+         // Tabular figures: every digit takes the same advance.
+         // The width is the ink's, so both strings start and end on an 8: only the inner advances can differ.
+         const int tw1 = doc->AddTextLayer("8118", tx, ty, 0.0f), tw8 = doc->AddTextLayer("8888", tx, ty, 0.0f);
+         doc->SetNumerals({ tw1, tw8 }, N::Numerals::Tabular, npos, npos);
+         int w1 = 0, h1 = 0, w8 = 0, h8 = 0;
+         doc->TextSize(*doc->FindLayer(tw1), w1, h1);
+         doc->TextSize(*doc->FindLayer(tw8), w8, h8);
+         const bool tab = w1 > 0 && std::abs(w1 - w8) <= 1;
+         doc->SetNumerals({ tw1, tw8 }, N::Numerals::Proportional, npos, npos);
+         int p1 = 0, p8 = 0;
+         doc->TextSize(*doc->FindLayer(tw1), p1, h1);
+         doc->TextSize(*doc->FindLayer(tw8), p8, h8);
+         fprintf(stderr, "PROBE numerals widths: tabular %d/%d proportional %d/%d\n", w1, w8, p1, p8);
+         expect("parity: numerals tabular changes inter digit widths", tab && (p1 != w1 || p8 != w8 || p1 != p8));
+         doc->RemoveLayer(tw1);
+         doc->RemoveLayer(tw8);
+         // Stylistic sets: independent, range direction from the range start, every listed layer, undo, round trip.
+         bool s1 = false, s2 = false;
+         const bool sets = doc->SetTypeFeature({ tb }, "ss01", -1, npos, npos, &s1) && s1 &&
+                           doc->SetTypeFeature({ tb }, "ss02", -1, npos, npos, &s2) && s2 && N::FeatureOn(runAt(tb, 0), "ss01") &&
+                           doc->SetTypeFeature({ tb }, "ss01", -1, npos, npos, &s1) && !s1 && N::FeatureOn(runAt(tb, 0), "ss02") &&
+                           !N::FeatureOn(runAt(tb, 0), "ss01");
+         expect("parity: stylistic sets toggle independently and keep other features", sets);
+         doc->SetTypeFeature({ tb }, "ss03", 1, 0, 3);
+         bool dir = true;
+         const bool rangeDir = doc->SetTypeFeature({ tb }, "ss03", -1, 0, 9, &dir) && !dir && !N::FeatureOn(runAt(tb, 5), "ss03");
+         expect("parity: stylistic set range edits only those characters and direction follows the range start", rangeDir);
+         const bool setsAll = doc->SetTypeFeature({ ta, tb }, "ss05", 1, npos, npos) && N::FeatureOn(runAt(ta, 0), "ss05") &&
+                              N::FeatureOn(runAt(tb, 0), "ss05");
+         expect("parity: stylistic sets apply to every listed layer", setsAll);
+         doc->Commit();
+         const std::string spre = doc->DocText();
+         PushUndoCheckpoint("Stylistic Set");
+         doc->SetTypeFeature({ ta, tb }, "ss07", 1, npos, npos);
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         const std::vector<N::TextRun> sb = runsOf(tb);
+         reload();
+         expect("parity: stylistic set toggles are one undo step each", doc->DocText() == spre);
+         expect("parity: stylistic sets survive a pcraft round trip", runsOf(tb) == sb && N::FeatureOn(runAt(tb, 0), "ss05"));
+         // Sets change glyphs: the system face's alternates (ss01 opens 6 and 9, ss02 a single-storey a) differ in pixels.
+         {
+            const int tg2 = doc->AddTextLayer("a 1469 ag", tx, ty, 0.0f);
+#ifdef __APPLE__
+            // The empty font is Helvetica, which has no stylistic sets; the system face (SF) has them.
+            if (Layer* g = doc->FindLayer(tg2))
+               g->font = ".AppleSystemUIFont";
+            doc->Commit();
+#endif
+            static int sSetFrame = 1 << 23;
+            std::vector<uint8_t> p0, p1;
+            const bool r0 = doc->RenderSet({ tg2 }, ++sSetFrame, p0);
+            doc->SetTypeFeature({ tg2 }, "ss01", 1, npos, npos);
+            doc->SetTypeFeature({ tg2 }, "ss02", 1, npos, npos);
+            const bool r1 = doc->RenderSet({ tg2 }, ++sSetFrame, p1);
+            size_t diff = 0;
+            for (size_t i = 3; r0 && r1 && i < p0.size() && i < p1.size(); i += 4)
+               diff += std::abs((int)p0[i] - (int)p1[i]) > 64;
+            fprintf(stderr, "PROBE stylistic set pixels: %zu differ\n", diff);
+            expect("parity: stylistic sets change inter glyphs", r0 && r1 && diff > 20);
+            doc->RemoveLayer(tg2);
+         }
+         std::string lerr;
+         const int px = doc->AddPaintLayer();
+         const bool refused = !doc->SetTypeFeature({ px }, "ss01", 1, npos, npos, nullptr, &lerr) && !lerr.empty() &&
+                              !doc->SetTypeFeature({ ta }, "zzzz", 1, npos, npos);
+         expect("parity: type features need type layers and known tags", refused);
+         fprintf(stderr, "PROBE opentype: togg %d keep %d range %d all %d sets %d dir %d err '%s'\n", (int)togg, (int)numKeep,
+                 (int)numRange, (int)numAll, (int)sets, (int)rangeDir, lerr.c_str());
+
+         // Kerning: a range takes a mode; Alt+arrow kerns the pair from what shows now; size keys; relative steps.
+         const int tk = doc->AddTextLayer("AVATAR", tx, ty, 0.0f);
+         const bool kr = doc->SetRangeKerning(tk, 0, 3, 2, 50.0f) && runAt(tk, 1).kernMode == 2 && runAt(tk, 1).kern == 50.0f &&
+                         runAt(tk, 4).kernMode == 0 && doc->SetRangeKerning(tk, 0, 3, 1, 0.0f) && runAt(tk, 0).kernMode == 1;
+         expect("parity: edit sets kerning over a range", kr);
+         doc->SetRangeKerning(tk, npos, npos, 0, 0.0f);
+         const N::RunStyle k0 = runAt(tk, 0);
+         const float pair = std::round(Platform::PairKerning(k0.font, k0.size, "A", "V") / k0.size * 1000.0f);
+         const bool kp = doc->KernPair(tk, 1, -20.0f) && runAt(tk, 0).kernMode == 2 && runAt(tk, 0).kern == pair - 20.0f &&
+                         doc->KernPair(tk, 1, -20.0f) && runAt(tk, 0).kern == pair - 40.0f && runAt(tk, 1).kernMode == 0 &&
+                         !doc->KernPair(tk, 0, 10.0f);
+         fprintf(stderr, "PROBE kern pair: font pair %g now %g\n", pair, runAt(tk, 0).kern);
+         expect("parity: kern pair steps from the shown kerning", kp);
+         doc->StyleTextRange(tk, 0, 2, { { "size", "40" } });
+         doc->StyleTextRange(tk, 2, 6, { { "size", "20" } });
+         const bool sz = doc->StepTypeSize(tk, npos, npos, 2.0f) && runAt(tk, 0).size == 42.0f && runAt(tk, 3).size == 22.0f &&
+                         doc->StepTypeSize(tk, npos, npos, -100.0f) && runAt(tk, 0).size == 1.0f;
+         doc->StyleTextRange(tk, 0, 6, { { "size", "20" } });
+         doc->FindLayer(tk)->sx = doc->FindLayer(tk)->sy = 2.0f;
+         doc->Commit();
+         const bool szScale = doc->StepTypeSize(tk, npos, npos, 2.0f) && std::fabs(runAt(tk, 0).size - 21.0f) < 1e-3f;
+         doc->FindLayer(tk)->sx = doc->FindLayer(tk)->sy = 1.0f;
+         std::string serr;
+         const bool szNeed = !doc->StepTypeSize(px, npos, npos, 2.0f, &serr) && !serr.empty();
+         fprintf(stderr, "PROBE size keys: step %d scale %d need %d size %.2f\n", (int)sz, (int)szScale, (int)szNeed, runAt(tk, 0).size);
+         expect("parity: size keys step each run and respect layer scale", sz && szScale);
+         expect("parity: size keys need a type layer", szNeed);
+         const float lead0 = doc->FindLayer(tk)->leading, shift0 = doc->FindLayer(tk)->baseShift;
+         const bool rel = doc->StepTypeStyle(tk, 0, 2, 25.0f, 4.0f, 3.0f) && runAt(tk, 0).tracking == 25.0f && runAt(tk, 3).tracking == 0.0f &&
+                          doc->FindLayer(tk)->leading > lead0 && doc->FindLayer(tk)->baseShift == shift0 + 3.0f &&
+                          !doc->StepTypeStyle(tk, 0, 2, NAN, 0.0f, 0.0f);
+         expect("parity: relative steps move each character from its own value", rel);
+
+         // Glyphs and Lorem Ipsum.
+         const int tg = doc->AddTextLayer("ab", tx, ty, 0.0f);
+         size_t caret = 0;
+         const bool gl = doc->InsertTypeText(tg, 1, 1, "\xC2\xA9", &caret) && doc->FindLayer(tg)->text == "a\xC2\xA9" "b" && caret == 3 &&
+                         doc->InsertTypeText(tg, 0, 3, "\xE2\x80\xA2", &caret) && doc->FindLayer(tg)->text == "\xE2\x80\xA2" "b" && caret == 3;
+         expect("parity: insert glyph at caret and over range", gl);
+         const size_t tgEnd = doc->FindLayer(tg)->text.size();   // npos: at the end of the text
+         const int lt = doc->PasteLoremIpsum(tg, npos, &caret);
+         const bool lorem = lt == tg && doc->FindLayer(tg)->text.find(N::LoremIpsum()) == tgEnd && doc->FindLayer(tb)->text == "first fit" &&
+                            doc->PasteLoremIpsum(px, 0) == -1;
+         if (!lorem)
+            fprintf(stderr, "PROBE lorem: lt %d tg %d at %zu want %zu tb '%s'\n", lt, tg, doc->FindLayer(tg)->text.find(N::LoremIpsum()), tgEnd,
+                    doc->FindLayer(tb)->text.c_str());
+         const int ln = doc->PasteLoremIpsum(0, 0);
+         const bool loremNew = ln > 0 && doc->FindLayer(ln) != nullptr && doc->FindLayer(ln)->text == N::LoremIpsum();
+         expect("parity: paste lorem ipsum inserts into the layer param not the active layer", lorem);
+         expect("parity: lorem ipsum makes a box when no layer is given", loremNew);
+
+         // Missing fonts: listed, warned, replaced; a run whose font resolves keeps it.
+         const int tm = doc->AddTextLayer("gone here", tx, ty, 0.0f);
+         doc->StyleTextRange(tm, 0, 4, { { "font", "No Such Font Zq" } });
+         doc->StyleTextRange(tm, 5, 9, { { "font", "Helvetica" } });
+         const std::vector<std::string> miss = doc->MissingFonts();
+         const bool warn = !N::FontWarning("No Such Font Zq").empty() && N::FontWarning("Helvetica").empty();
+         const int rep = doc->ReplaceMissingFonts({}, "Courier");
+         const bool kept = miss.size() == 1 && miss[0] == "No Such Font Zq" && rep >= 1 && runAt(tm, 0).font == "Courier" &&
+                           runAt(tm, 6).font == "Helvetica" && doc->MissingFonts().empty();
+         fprintf(stderr, "PROBE missing fonts: %zu replaced %d warn %d kept %d\n", miss.size(), rep, (int)warn, (int)kept);
+         // PostScript faces (PhotoCraft type_extra_cmds tests): a run naming an installed face exactly is not missing and
+         // Replace All Missing Fonts leaves it, even when no family has that name; a near name still is missing.
+         {
+#ifdef __APPLE__
+            const char* face = "Helvetica-Bold";            // family "Helvetica"
+            const char* camel = "HelveticaNeue-Bold";       // family "Helvetica Neue": the name has no space to split on
+#else
+            const char* face = "DejaVuSans-Bold";
+            const char* camel = "DejaVuSansMono";
+#endif
+            const int tp = doc->AddTextLayer("face here", tx, ty, 0.0f);
+            doc->StyleTextRange(tp, 0, 4, { { "font", face } });
+            doc->StyleTextRange(tp, 5, 9, { { "font", camel } });
+            const bool exact = Platform::FontFaceInstalled(face) && Platform::FontFaceInstalled(camel) && N::FontWarning(face).empty() &&
+                               N::FontWarning(camel).empty();
+            const bool near = !Platform::FontFaceInstalled(std::string(face) + "Zq31") && !N::FontWarning(std::string(face) + "Zq31").empty();
+            const int rep2 = doc->ReplaceMissingFonts({}, "Courier");
+            const bool keptFace = doc->MissingFonts().empty() && runAt(tp, 0).font == face && runAt(tp, 6).font == camel;
+            fprintf(stderr, "PROBE postscript faces: exact %d near %d replaced %d kept %d\n", (int)exact, (int)near, rep2, (int)keptFace);
+            expect("parity: installed postscript face is not missing or replaced", exact && keptFace && rep2 == 0);
+            expect("parity: exact postscript face outside the guessed family is not missing", exact && near);
+            expect("parity: camel case and underscore postscript names resolve to their installed faces", exact);
+            doc->RemoveLayer(tp);
+         }
+         // Create, set style and edit each leave the layer's warnings.
+         const int tw = doc->AddTextLayer("warn me", tx, ty, 0.0f);
+         const bool wCreate = doc->LastTypeWarnings() == doc->TypeWarnings(tw);
+         doc->StyleTextRange(tw, 0, 4, { { "font", "No Such Font Zq" } });
+         const bool wStyle = doc->LastTypeWarnings().size() == 1 &&
+                             doc->LastTypeWarnings()[0].find("No Such Font Zq") != std::string::npos;
+         doc->InsertTypeText(tw, 7, 7, "!");
+         const bool wEdit = doc->LastTypeWarnings().size() == 1 && doc->TypeWarnings(tw).size() == 1;
+         doc->RemoveLayer(tw);
+         fprintf(stderr, "PROBE type warnings: create %d style %d edit %d\n", (int)wCreate, (int)wStyle, (int)wEdit);
+         expect("parity: missing font emits warning in create set style and edit", warn && miss.size() == 1 && wCreate && wStyle && wEdit);
+         {
+            // Style Options: a family with the style picked under it is stored as the pair and styles the run.
+            uint32_t cs = 0;
+            const N::StyleAttrs sz = { { "size", "20" } };
+            const bool made = doc->NewCharStyle(0, 0, cs, nullptr, &sz);
+            const N::StyleAttrs pick = { { "font", "Arial" }, { "font_style", "Bold Italic" } };
+            const bool set = made && doc->SetStyleAttrs(false, cs, nullptr, &pick);
+            const N::CharStyleDef* d = doc->TypeStyles().Char(cs);
+            const bool pair = d != nullptr && d->attrs.count("font_family") && d->attrs.at("font_family") == "Arial" &&
+                              d->attrs.count("font_style") && d->attrs.at("font_style") == "Bold Italic" && !d->attrs.count("font");
+            N::RunStyle rs;
+            const bool applied = N::ApplyCharAttrs(rs, pick) && rs.font == "Arial" && rs.bold && rs.italic;
+            const N::StyleAttrs bad = { { "font_style", "Wobbly" } };
+            const bool refuses = !doc->SetStyleAttrs(false, cs, nullptr, &bad);
+            fprintf(stderr, "PROBE style options: made %d set %d pair %d applied %d refuses %d\n", (int)made, (int)set, (int)pair,
+                    (int)applied, (int)refuses);
+            expect("parity: style options take a family with the style picked under it", set && pair && applied && refuses);
+            if (made)
+               doc->DeleteStyle(false, cs);
+         }
+         {
+            // Apply Box: not finite counts as 0, sizes clamp to 1 .. FLT_MAX.
+            const int bx = doc->AddTextLayer("Hello", tx, ty, 0.0f);
+            float bw = 0.0f, bh = 0.0f;
+            const double nan = std::nan(""), inf = std::numeric_limits<double>::infinity();
+            const double b1[4] = { nan, inf, nan, -inf };
+            const bool c1 = doc->ApplyTextBox(bx, b1, &bw, &bh) && bw == 1.0f && bh == 1.0f && doc->FindLayer(bx)->x == 0.0f &&
+                            doc->FindLayer(bx)->y == 0.0f;
+            const double b2[4] = { 5.0, 6.0, 1e300, std::numeric_limits<double>::max() };
+            const float fmax = std::numeric_limits<float>::max();
+            const bool c2 = doc->ApplyTextBox(bx, b2, &bw, &bh) && bw == fmax && bh == fmax && doc->FindLayer(bx)->x == 5.0f &&
+                            doc->FindLayer(bx)->y == 6.0f;
+            const double b3[4] = { 0.0, 0.0, -20.0, 0.25 };
+            const bool c3 = doc->ApplyTextBox(bx, b3, &bw, &bh) && bw == 1.0f && bh == 1.0f;
+            doc->RemoveLayer(bx);
+            fprintf(stderr, "PROBE apply box clamps: %d %d %d\n", (int)c1, (int)c2, (int)c3);
+            expect("parity: apply box clamps sizes to a finite minimum and maximum", c1 && c2 && c3);
+         }
+         {
+            // Point <-> paragraph: for each alignment the ink stays (2 px) and no new line wraps; vertical keeps columns.
+            bool horiz = true, vert = true;
+            for (int al = 0; al < 3; al++)
+               for (int v = 0; v < 2; v++)
+               {
+                  const int ct = doc->AddTextLayer("Hello world", 150.0f, 100.0f, 0.0f);
+                  Layer* cl = doc->FindLayer(ct);
+                  cl->fontSize = 30.0f;
+                  cl->align = al;
+                  doc->Commit();
+                  if (v == 1)
+                     doc->SetVerticalType(ct, true);
+                  float lo0[2], hi0[2], lo1[2], hi1[2], lo2[2], hi2[2];
+                  int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+                  doc->Bounds(ct, lo0, hi0);
+                  doc->TextSize(*doc->FindLayer(ct), w0, h0);
+                  const bool noPoint = !doc->ConvertTextKind(ct, false);
+                  const bool toBox = doc->ConvertTextKind(ct, true) && doc->FindLayer(ct)->boxW > 0.0f;
+                  doc->Bounds(ct, lo1, hi1);
+                  doc->TextSize(*doc->FindLayer(ct), w1, h1);
+                  const bool toPoint = doc->ConvertTextKind(ct, false) && doc->FindLayer(ct)->boxW == 0.0f;
+                  doc->Bounds(ct, lo2, hi2);
+                  // The box is wider than the ink by the glyphs' side bearings (it wraps at advances, not ink), so the
+                  // edge the alignment holds is what stays: left, centre or right; columns keep their left.
+                  const float bear = std::ceil(30.0f * 0.15f);   // the 30 px size set above
+                  auto heldX = [&](const float* lo, const float* hi) { return v == 1 || al == 0 ? lo[0] : al == 1 ? (lo[0] + hi[0]) * 0.5f : hi[0]; };
+                  auto near = [&](const float* la, const float* ha, const float* lb, const float* hb) {
+                     return std::fabs(heldX(la, ha) - heldX(lb, hb)) <= 2.0f && std::fabs(la[1] - lb[1]) <= 2.0f;
+                  };
+                  const bool ok = noPoint && toBox && toPoint && near(lo0, hi0, lo1, hi1) && near(lo0, hi0, lo2, hi2) && std::abs(h1 - h0) <= 1 &&
+                                  w1 >= w0 - 2 && w1 - w0 <= (int)bear + 2;
+                  fprintf(stderr, "PROBE convert align %d vertical %d: %d (%.1f,%.1f)->(%.1f,%.1f)->(%.1f,%.1f) h %d->%d w %d->%d\n", al, v,
+                          (int)ok, lo0[0], lo0[1], lo1[0], lo1[1], lo2[0], lo2[1], h0, h1, w0, w1);
+                  (v == 0 ? horiz : vert) &= ok;
+                  doc->RemoveLayer(ct);
+               }
+            expect("parity: point and paragraph conversion keep the text in place", horiz);
+            expect("parity: vertical point and paragraph conversion keep the columns in place", vert);
+         }
+         {
+            // Paragraph -> point hardens each soft wrap into a line break; the words and the line count stay.
+            const int ht = doc->AddTextLayer("one two three four five six", tx, ty, 120.0f);
+            doc->FindLayer(ht)->fontSize = 18.0f;
+            doc->Commit();
+            int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+            doc->TextSize(*doc->FindLayer(ht), w0, h0);
+            const bool conv = doc->ConvertTextKind(ht, false);
+            const Layer* hl = doc->FindLayer(ht);
+            doc->TextSize(*hl, w1, h1);
+            std::string flat = hl->text;
+            const int nl = (int)std::count(flat.begin(), flat.end(), '\n');
+            flat.erase(std::remove(flat.begin(), flat.end(), '\n'), flat.end());
+            const bool ok = conv && nl >= 1 && nl == doc->LastHardenedWraps() && flat == "one two three four five six" &&
+                            hl->boxW == 0.0f && std::abs(h1 - h0) <= 4;
+            fprintf(stderr, "PROBE harden soft wraps: %d breaks, h %d -> %d, text '%s'\n", nl, h0, h1, hl->text.c_str());
+            expect("parity: paragraph to point hardens soft wraps", ok);
+            doc->RemoveLayer(ht);
+         }
+         {
+            // Orientation: one command both ways, the same parameters (a type layer and the direction).
+            const int ot = doc->AddTextLayer("AB", tx, ty, 0.0f);
+            const int op = doc->AddPaintLayer();
+            bool (N::*cmd)(int, bool) = &N::SetVerticalType;
+            const bool same = (doc->*cmd)(ot, true) && doc->FindLayer(ot)->vertical && (doc->*cmd)(ot, false) &&
+                              !doc->FindLayer(ot)->vertical && !(doc->*cmd)(op, true) && !(doc->*cmd)(op, false);
+            doc->RemoveLayer(ot);
+            doc->RemoveLayer(op);
+            expect("parity: vertical orientation params match horizontal", same);
+         }
+         {
+            // Vertical Type: a click or a drag makes a new vertical type layer, named so in History.
+            bool named = true;
+            const bool wasV = sTypeVertical;
+            sTypeVertical = true;
+            for (int box = 0; box < 2; box++)
+            {
+               const size_t u = gUndoStack.size();
+               sOp.start = ImVec2(0.0f, 0.0f);
+               sOp.docStart = ImVec2(100.0f, 20.0f);
+               sMouseDoc = box ? ImVec2(160.0f, 220.0f) : ImVec2(100.0f, 20.0f);
+               TextRelease(doc, box ? ImVec2(200.0f, 200.0f) : ImVec2(0.0f, 0.0f));
+               const Layer* nl = doc->FindLayer(sTextEdit);
+               const bool ok = gUndoStack.size() == u + 1 && gUndoStack.back().label == "New Vertical Type Layer" && nl != nullptr &&
+                               nl->vertical && (nl->boxW > 0.0f) == (box == 1);
+               fprintf(stderr, "PROBE vertical type layer (%s): %d\n", box ? "paragraph" : "point", (int)ok);
+               named &= ok;
+               const int nid = sTextEdit;
+               EndTextEdit(doc);
+               if (doc->FindLayer(nid) != nullptr)
+                  doc->RemoveLayer(nid);
+               while (gUndoStack.size() > u)
+                  gUndoStack.pop_back();
+            }
+            sTypeVertical = wasV;
+            expect("parity: vertical text is a new vertical type layer", named && std::string(N::NewTypeLayerName(false, false)) == "New text");
+         }
+         expect("parity: replacing missing family preserves a resolved run with the same label", kept);
+
+         // Default type style: saved from a layer, given to new layers, loaded onto one; Update All re-renders.
+         doc->StyleTextRange(tg, 0, npos, { { "size", "33" }, { "italic", "1" } });
+         const bool defSave = doc->SaveDefaultTypeStyle(tg) && doc->HasDefaultTypeStyle() && doc->DefaultTypeStyle().size == 33.0f;
+         const int td = doc->AddTextLayer("new", tx, ty, 0.0f);
+         const bool defNew = runAt(td, 0).size == 33.0f && runAt(td, 0).italic;
+         doc->StyleTextRange(tk, 0, npos, { { "size", "12" } });
+         const bool defLoad = doc->LoadDefaultTypeStyle(tk) && runAt(tk, 0).size == 33.0f && doc->UpdateAllTextLayers() >= 3;
+         expect("parity: lorem update fonts and default styles", defSave && defNew && defLoad && lorem);
+         fprintf(stderr, "PROBE default type: save %d new %d load %d\n", (int)defSave, (int)defNew, (int)defLoad);
+
+         // Spelling: lists words with suggestions, changes one or all, learns words.
+         const int ts1 = doc->AddTextLayer("teh cat and teh dog", tx, ty, 0.0f);
+         doc->FindLayer(ts1)->name = "Spell One";
+         const int ts2 = doc->AddTextLayer("zqxwv", tx, ty, 0.0f);
+         std::vector<N::Misspelling> ms = doc->CheckSpelling({ ts1 }, {});
+         const bool listed = ms.size() == 2 && ms[0].word == "teh" && ms[0].start == 0 && ms[0].end == 3 && ms[1].start == 12 &&
+                             !ms[0].suggestions.empty();
+         const bool one = doc->SpellChange(ts1, 0, 3, "teh", "the") && doc->FindLayer(ts1)->text == "the cat and teh dog" &&
+                          !doc->SpellChange(ts1, 0, 3, "teh", "the");
+         doc->ReplaceText(ts1, 0, 3, "teh");
+         const int all = doc->SpellChangeAll({ ts1 }, "teh", "the");
+         N::AddToDictionary("zqxwv");
+         const bool learned = doc->CheckSpelling({ ts2 }, {}).empty();
+         N::RemoveFromDictionary("zqxwv");
+         const bool unlearned = doc->CheckSpelling({ ts2 }, {}).size() == 1 && doc->CheckSpelling({ ts2 }, { "zqxwv" }).empty();
+         fprintf(stderr, "PROBE spelling: listed %zu one %d all %d learned %d unlearned %d\n", ms.size(), (int)one, all, (int)learned,
+                 (int)unlearned);
+         expect("parity: lists changes and learns words",
+                listed && one && all == 2 && doc->FindLayer(ts1)->text == "the cat and the dog" && learned && unlearned);
+         const bool byName = doc->TextLayerByName("Spell One") == ts1 && doc->TextLayerByName("No Such Layer") == 0;
+         expect("parity: named layer list and change all resolve a nonactive layer", byName);
+         const std::vector<size_t> co = N::CharOffsets("\xC2\xA9" "ab", { 0, 2, 3, 4 });
+         expect("parity: char offsets matches per offset counting", co.size() == 4 && co[1] == 1 && co[2] == 2 && co[3] == 3);
+         expect("parity: missing named spelling layer is an error for list and change all",
+                doc->TextLayerByName("No Such Layer") == 0 && doc->CheckSpelling({ 999999 }, {}).empty() && doc->SpellChangeAll({ 999999 }, "the", "teh") == 0);
+         doc->ReplaceText(ts1, 0, 3, "teh");
+         const int noLayer = doc->SpellChangeAll({}, "teh", "the");
+         expect("parity: change without layer edits the active type layer", noLayer >= 1 && doc->FindLayer(ts1)->text.rfind("the", 0) == 0);
+         std::string derr2;
+         expect("parity: disabled without type", doc->HasTextLayer() && doc->CheckSpelling({ px }, {}).empty() &&
+                                                    !doc->SpellChange(px, 0, 1, "a", "b", &derr2) && !doc->SetTypeFeature({ px }, "liga", 1, npos, npos));
+
+         // Shared attribute names take both spellings.
+         const bool names = doc->StyleTextRange(tg, 0, npos, { { "align", "centre" } }) && doc->StyleTextRange(tg, 0, npos, { { "align", "center" } }) &&
+                            doc->StyleTextRange(tg, 0, npos, { { "kerning", "optical" } }) && runAt(tg, 0).kernMode == 1 &&
+                            doc->StyleTextRange(tg, 0, npos, { { "caps", "allcaps" } }) && runAt(tg, 0).caps;
+         expect("parity: shared attribute names accept both spellings", names);
+         fprintf(stderr, "PROBE shared names: %d\n", (int)names);
+         for (int id : { ts2, ts1, td, tm, ln, tg, tk, px, tb, ta })
+            doc->RemoveLayer(id);
+         doc->Commit();
+      }
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+      doc->Layers();
+   }
+   // Wrap around (periodic painting and clone, ledger-gaps Block B): the page tiles, so a dab past one edge comes back
+   // on the other and the clone source reads across the seam. Smudge never wraps.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("Wrap test");
+      const int wl = doc->AddPaintLayer();
+      const float white[3] = { 1, 1, 1 }, blue[3] = { 0, 0, 1 };
+      const float W = (float)doc->Doc().w, H = (float)doc->Doc().h, my = H * 0.5f;
+      doc->Deselect();
+      auto dab = [&](int mode, float x, float y, float size, bool wrap, const float* rgb, float ox = 0.0f, float oy = 0.0f) {
+         BrushEngine::Brush b;
+         b.mode = mode;
+         b.hardness = 1.0f;
+         b.size = size;
+         b.wrap = wrap;
+         b.color[0] = rgb[0];
+         b.color[1] = rgb[1];
+         b.color[2] = rgb[2];
+         b.sourceOffset[0] = ox;
+         b.sourceOffset[1] = oy;
+         const bool ok = doc->BeginPaint(wl, 0, b, x, y, 1.0f);
+         if (ok)
+            doc->EndPaint();
+         return ok;
+      };
+      auto isBlue = [&](float x, float y) { float c[3] = {}; return doc->Pick(x, y, c, 1, wl) && c[2] > 0.9f && c[0] < 0.1f; };
+      auto isWhite = [&](float x, float y) { float c[3] = {}; return doc->Pick(x, y, c, 1, wl) && c[0] > 0.9f && c[2] > 0.9f; };
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W - 2.0f, my, 16.0f, false, blue);
+      expect("Wrap: an ordinary dab stops at the edge", isBlue(W - 1.5f, my) && isWhite(3.5f, my));
+      dab(BrushEngine::kNormal, W - 2.0f, my, 16.0f, true, blue);
+      expect("every wrapping stroke paints the canvas as on the canvas tiled three by three", isBlue(3.5f, my) && isWhite(9.5f, my));
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W - 2.0f, H - 2.0f, 24.0f, true, blue);
+      expect("Wrap: a dab through a corner comes back on all four", isBlue(3.5f, 3.5f) && isBlue(W - 1.5f, 3.5f) && isBlue(3.5f, H - 1.5f));
+      // Inside the canvas a wrapped dab is an ordinary one, pixel for pixel at the rim.
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W * 0.5f, my, 16.0f, true, blue);
+      float rimW[3] = {}, rimO[3] = {};
+      doc->Pick(W * 0.5f + 7.5f, my, rimW, 1, wl);
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W * 0.5f, my, 16.0f, false, blue);
+      doc->Pick(W * 0.5f + 7.5f, my, rimO, 1, wl);
+      expect("a wrapped stroke inside the canvas paints as an ordinary one", std::fabs(rimW[0] - rimO[0]) < 0.02f && std::fabs(rimW[2] - rimO[2]) < 0.02f);
+      // A dab bigger than the canvas, centred off it, still lands on it (the nearest copy covers every pixel).
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, -2.0f * W, my, 3.0f * std::max(W, H), true, blue);
+      expect("a wrapped dab bigger than the canvas stays on it", isBlue(W * 0.5f, my) && isBlue(1.5f, 1.5f));
+      // Periodic clone: the source left of x = 0 is read from the right edge.
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W - 6.0f, my, 10.0f, false, blue);
+      dab(BrushEngine::kClone, 6.0f, my, 6.0f, false, white, -12.0f, 0.0f);
+      const bool clamped = isWhite(6.5f, my);
+      dab(BrushEngine::kClone, 6.0f, my, 6.0f, true, white, -12.0f, 0.0f);
+      expect("periodic clone projection is disjoint and matches pixel modulo", clamped && isBlue(6.5f, my));
+      {
+         // The rest of periodic clone (PhotoCraft's periodic clone suite), on a blue disc at the middle.
+         auto red = [&](float x, float y) { float c[3] = { 1, 1, 1 }; doc->Pick(x, y, c, 1, wl); return c[0]; };
+         auto clone = [&](float x, float y, float size, bool wrap, float ox, float oy, float opacity, float flow, bool end) {
+            BrushEngine::Brush b;
+            b.mode = BrushEngine::kClone;
+            b.hardness = 1.0f;
+            b.size = size;
+            b.wrap = wrap;
+            b.opacity = opacity;
+            b.flow = flow;
+            b.sourceOffset[0] = ox;
+            b.sourceOffset[1] = oy;
+            const bool ok = doc->BeginPaint(wl, 0, b, x, y, 1.0f);
+            if (ok && end)
+               doc->EndPaint();
+            return ok;
+         };
+         auto disc = [&]() {
+            doc->FillPixels(wl, white, 1.0f);
+            dab(BrushEngine::kNormal, W * 0.5f, my, 24.0f, false, blue);
+         };
+         // Inside the canvas, under a selection, a wrapped clone is the ordinary one: inside and outside the selection.
+         disc();
+         doc->SelectRect(0.0f, 0.0f, W * 0.25f + 2.0f, H, 0, 0.0f, false);
+         clone(W * 0.25f, my, 10.0f, true, W * 0.25f, 0.0f, 1.0f, 1.0f, true);
+         const float inW = red(W * 0.25f - 2.5f, my), outW = red(W * 0.25f + 3.5f, my);
+         disc();
+         clone(W * 0.25f, my, 10.0f, false, W * 0.25f, 0.0f, 1.0f, 1.0f, true);
+         const float inO = red(W * 0.25f - 2.5f, my), outO = red(W * 0.25f + 3.5f, my);
+         doc->Deselect();
+         fprintf(stderr, "PROBE periodic clone interior: in %.2f/%.2f out %.2f/%.2f\n", inW, inO, outW, outO);
+         expect("parity: periodic clone interior matches ordinary brush masks and transparency",
+                inO < 0.1f && outO > 0.9f && std::fabs(inW - inO) < 0.02f && std::fabs(outW - outO) < 0.02f);
+         // Through a corner: what the live stroke shows is what the commit keeps, on every copy.
+         disc();
+         const float ox = W * 0.5f - 1.0f, oy = my - 1.0f;
+         float live = 1.0f, kept = 1.0f;
+         if (clone(1.0f, 1.0f, 8.0f, true, ox, oy, 1.0f, 1.0f, false))
+         {
+            live = red(W - 0.5f, H - 0.5f);
+            doc->EndPaint();
+            kept = red(W - 0.5f, H - 0.5f);
+         }
+         fprintf(stderr, "PROBE periodic clone corner: live %.2f kept %.2f\n", live, kept);
+         expect("parity: periodic clone live matches commit through a corner", kept < 0.1f && std::fabs(live - kept) < 0.02f);
+         // Low flow: going back over the seam builds up on both sides of it.
+         disc();
+         float once = 1.0f, twice = 1.0f;
+         if (clone(1.0f, my, 6.0f, true, ox, 0.0f, 1.0f, 0.3f, false))
+         {
+            once = red(W - 0.5f, my);
+            doc->PaintTo(3.0f, my, 1.0f);
+            doc->PaintTo(1.0f, my, 1.0f);
+            doc->PaintTo(3.0f, my, 1.0f);
+            doc->PaintTo(1.0f, my, 1.0f);
+            doc->EndPaint();
+            twice = red(W - 0.5f, my);
+         }
+         fprintf(stderr, "PROBE periodic clone flow: once %.2f again %.2f\n", once, twice);
+         expect("parity: periodic clone low flow revisits accumulate across tile aliases", once < 0.98f && twice < once - 0.05f);
+         // A wrapped clone stroke undoes to the very pixels it began on.
+         disc();
+         const float before = red(1.5f, my), beforeAlias = red(W - 0.5f, my);
+         PushUndoCheckpoint("Wrap clone");
+         clone(1.0f, my, 8.0f, true, ox, 0.0f, 1.0f, 1.0f, true);
+         const float after = red(W - 0.5f, my);
+         Undo();
+         doc = FindDoc();
+         const bool back = doc != nullptr && std::fabs(red(1.5f, my) - before) < 0.02f && std::fabs(red(W - 0.5f, my) - beforeAlias) < 0.02f;
+         fprintf(stderr, "PROBE periodic clone undo: after %.2f back %d\n", after, (int)back);
+         expect("parity: periodic clone live offer commits and undoes the same pixels as replay", after < 0.1f && back);
+         if (doc == nullptr)
+            return fails;
+         // Another document as the source (cross-document clone): its pixels, laid on this canvas, are what is copied.
+         const int ew = (int)W, eh = (int)H;
+         std::vector<uint8_t> ext((size_t)ew * eh * 4, 0);
+         for (size_t i = 0; i < ext.size(); i += 4)
+            ext[i] = 255, ext[i + 3] = 255;   // a red page
+         doc->FillPixels(wl, white, 1.0f);
+         doc->SetCloneExternal(ext, ew, eh);
+         float g0 = 0.0f, g1 = 0.0f;
+         float c[3] = { 0, 0, 0 };
+         if (clone(W * 0.5f, my, 10.0f, false, 0.0f, 0.0f, 1.0f, 1.0f, false))
+         {
+            doc->Pick(W * 0.5f, my, c, 1, wl);
+            g0 = c[1];
+            doc->EndPaint();
+         }
+         float k[3] = { 0, 0, 0 };
+         doc->Pick(W * 0.5f, my, k, 1, wl);
+         g1 = k[1];
+         fprintf(stderr, "PROBE cross doc clone: live g %.2f kept %.2f %.2f %.2f\n", g0, k[0], k[1], k[2]);
+         expect("parity: clone from another document samples the layer it was set on", k[0] > 0.9f && k[1] < 0.1f && k[2] < 0.1f);
+         expect("parity: live clone from another document matches the commit", std::fabs(g0 - g1) < 0.02f);
+         // Larger than the canvas, at half opacity, under a selection: half red once over the selection, white past it.
+         doc->FillPixels(wl, white, 1.0f);
+         doc->SelectRect(W * 0.5f, 0.0f, W, H, 0, 0.0f, false);
+         clone(-W, my, 3.0f * std::max(W, H), true, 0.0f, 0.0f, 0.5f, 1.0f, true);
+         doc->Deselect();
+         float in[3] = {}, outS[3] = {};
+         doc->Pick(W * 0.75f, my, in, 1, wl);
+         doc->Pick(W * 0.25f, my, outS, 1, wl);
+         doc->SetCloneExternal({}, 0, 0);
+         fprintf(stderr, "PROBE periodic clone large: in %.2f %.2f out %.2f\n", in[0], in[1], outS[1]);
+         expect("parity: periodic clone large footprint applies opacity once and respects destination masks",
+                in[0] > 0.9f && std::fabs(in[1] - 0.5f) < 0.08f && outS[1] > 0.9f);
+      }
+      // Smudge with Wrap on still stops at the edge.
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W - 3.0f, my, 6.0f, false, blue);
+      dab(BrushEngine::kSmudge, W - 2.0f, my, 12.0f, true, blue);
+      expect("the tools the reference application does not wrap stop at the canvas edge", isWhite(2.5f, my));
+      // Offset (wrap-around move): pixels pushed past the right edge come back on the left; without wrap they are gone.
+      doc->FillPixels(wl, white, 1.0f);
+      dab(BrushEngine::kNormal, W - 3.0f, my, 6.0f, false, blue);
+      expect("translate wrap folds pixels back into the canvas",
+             doc->OffsetPixels(wl, 6, 0, true) && isBlue(2.5f, my) && isWhite(W - 3.5f, my));
+      expect("Offset: down moves the pixels down", doc->OffsetPixels(wl, 0, 4, true) && isBlue(2.5f, my + 4.0f) && isWhite(2.5f, my));
+      expect("Offset: without wrap the pixels leave and the strip clears",
+             doc->OffsetPixels(wl, 0, -(int)H, false) == true && !isBlue(2.5f, my + 4.0f) && !isWhite(2.5f, my));
+      expect("Offset: nothing to move is refused", !doc->OffsetPixels(wl, 0, 0, true));
+      {
+         // A vector mask over the pixels wraps with them: a mask on the right edge comes back on the left.
+         doc->FillPixels(wl, white, 1.0f);
+         dab(BrushEngine::kNormal, W - 3.0f, my, 6.0f, false, blue);
+         Layer* ml = doc->FindLayer(wl);
+         Scene2DNode::Shape mr;
+         mr.type = Scene2DNode::Shape::kRect;
+         mr.x0 = W - 8.0f, mr.y0 = my - 4.0f, mr.x1 = W, mr.y1 = my + 4.0f;
+         ml->vmask.assign(1, mr);
+         ml->hasVMask = true;
+         doc->Commit();
+         const bool moved = doc->OffsetPixels(wl, 8, 0, true);
+         const Layer* ol = doc->FindLayer(wl);
+         const bool folded = ol != nullptr && ol->vmask.size() == 1 && std::fabs(ol->vmask[0].x0) < 0.01f && std::fabs(ol->vmask[0].x1 - 8.0f) < 0.01f;
+         if (Layer* cl = doc->FindLayer(wl))
+         {
+            cl->vmask.clear();
+            cl->hasVMask = false;
+         }
+         doc->Commit();
+         fprintf(stderr, "PROBE wrap vector mask: moved %d folded %d\n", (int)moved, (int)folded);
+         expect("parity: translate wrap folds a linked vector mask with raster", moved && folded && isBlue(5.5f, my));
+      }
+      // A wrap of a layer that runs past the canvas folds only the canvas part (PhotoCraft's contained wrap): a
+      // sample left of the canvas stays where it is, and so does a vector mask off the canvas.
+      {
+         doc->FillPixels(wl, white, 1.0f);
+         dab(BrushEngine::kNormal, 3.5f, my, 3.0f, false, blue);
+         doc->CropTo(10.0f, 0.0f, W, H);   // x 3.5 is now 6.5 px left of the canvas; nothing deleted
+         Layer* ml = doc->FindLayer(wl);
+         Scene2DNode::Shape mr;
+         mr.type = Scene2DNode::Shape::kRect;
+         mr.x0 = -30, mr.y0 = 0, mr.x1 = -12, mr.y1 = 20;
+         ml->vmask.push_back(mr);
+         ml->hasVMask = true;
+         doc->Commit();
+         const bool moved = doc->OffsetPixels(wl, 5, 0, true);
+         const Layer* ol = doc->FindLayer(wl);
+         const bool maskStays = ol != nullptr && ol->vmask.size() == 1 && ol->vmask[0].x0 == -30.0f && ol->vmask[0].x1 == -12.0f;
+         if (Layer* cl = doc->FindLayer(wl))
+         {
+            cl->vmask.clear();
+            cl->hasVMask = false;
+         }
+         doc->CropTo(-10.0f, 0.0f, W - 10.0f, H);   // the canvas back as it was
+         const bool stays = moved && isBlue(3.5f, my) && !isBlue(8.5f, my);
+         fprintf(stderr, "PROBE wrap off canvas: moved %d stays %d mask %d\n", (int)moved, (int)stays, (int)maskStays);
+         expect("parity: translate wrap leaves off canvas samples in place", stays);
+         expect("parity: translate wrap leaves an off canvas vector mask in place", moved && maskStays);
+      }
+      // Crop with Delete Cropped Pixels: the paint layer loses what lies outside; type and vector layers stay whole,
+      // and inside the new canvas it shows as the same crop without delete.
+      {
+         doc->FillPixels(wl, white, 1.0f);
+         dab(BrushEngine::kNormal, 3.5f, my, 3.0f, false, blue);
+         dab(BrushEngine::kNormal, W * 0.5f, my, 6.0f, false, blue);
+         const int tx = doc->AddTextLayer("Keep", 2.0f, my, 0.0f);
+         int tw0 = 0, th0 = 0;
+         doc->TextSize(*doc->FindLayer(tx), tw0, th0);
+         const float tx0 = doc->FindLayer(tx)->x;
+         doc->CropTo(10.0f, 0.0f, W, H, true);
+         const Layer* tl = doc->FindLayer(tx);
+         int tw1 = 0, th1 = 0;
+         doc->TextSize(*tl, tw1, th1);
+         const bool typeWhole = tl != nullptr && tl->kind == Kind::Text && tl->text == "Keep" && tw1 == tw0 && th1 == th0 &&
+                                std::fabs(tl->x - (tx0 - 10.0f)) < 1e-3f;
+         const bool inside = isBlue(W * 0.5f - 10.0f, my);
+         doc->CropTo(-10.0f, 0.0f, W - 10.0f, H);
+         const bool gone = !isBlue(3.5f, my) && isBlue(W * 0.5f, my);
+         fprintf(stderr, "PROBE crop delete: type whole %d inside %d gone %d\n", (int)typeWhole, (int)inside, (int)gone);
+         expect("parity: delete cropped pixels keeps type and smart objects whole", typeWhole && inside && gone);
+         // Turned: the same crop with and without delete shows the same pixels on the new canvas.
+         doc->FillPixels(wl, white, 1.0f);
+         dab(BrushEngine::kNormal, W * 0.5f, my, 8.0f, false, blue);
+         dab(BrushEngine::kNormal, 2.5f, 2.5f, 4.0f, false, blue);
+         const size_t ut = gUndoStack.size();
+         const float pts[5][2] = { { 0.5f, 0.5f }, { 4.5f, 3.5f }, { W * 0.5f - 6.0f, my }, { W * 0.5f - 6.0f, my + 3.0f }, { W - 20.5f, H - 6.5f } };
+         float keep[5][3] = {}, del[5][3] = {};
+         PushUndoCheckpoint("Crop document");
+         doc->CropRotated(W * 0.5f, H * 0.5f, W - 12.0f, H - 12.0f, 7.0f, false);
+         for (int i = 0; i < 5; i++)
+            doc->Pick(pts[i][0], pts[i][1], keep[i], 1, wl);
+         while (gUndoStack.size() > ut)
+            Undo();
+         doc = FindDoc();
+         doc->Layers();
+         PushUndoCheckpoint("Crop document");
+         doc->CropRotated(W * 0.5f, H * 0.5f, W - 12.0f, H - 12.0f, 7.0f, true);
+         const Layer* tt = doc->FindLayer(tx);
+         float diff = 0.0f;
+         for (int i = 0; i < 5; i++)
+         {
+            doc->Pick(pts[i][0], pts[i][1], del[i], 1, wl);
+            for (int c = 0; c < 3; c++)
+               diff = std::max(diff, std::fabs(keep[i][c] - del[i][c]));
+         }
+         const bool turnedWhole = tt != nullptr && tt->text == "Keep";
+         fprintf(stderr, "PROBE turned crop delete: diff %.3f type %d\n", diff, (int)turnedWhole);
+         expect("parity: turned crop deleting pixels matches turning the whole canvas", diff < 0.02f);
+         expect("parity: turned crop deleting pixels keeps type and smart objects whole", turnedWhole && diff < 0.02f);
+         while (gUndoStack.size() > ut)
+            Undo();
+         doc = FindDoc();
+         doc->Layers();
+      }
+      // Type Mask (PhotoCraft type_mask_cmds, type_mask_off_canvas_tests): the typed text becomes the selection, no
+      // layer is left, the part past the canvas is kept, and it is the shape Select Layer Pixels gives for that text.
+      {
+         using SN = Scene2DNode;
+         auto count = [&]() {
+            size_t n = 0;
+            for (uint8_t v : doc->SelectionPixels())
+               n += v > 127 ? 1 : 0;
+            return doc->HasSelection() ? n : 0;
+         };
+         auto words = [&](const char* t, float x, float y) {
+            const int id = doc->AddTextLayer(t, x, y, 0.0f);
+            if (Layer* l = doc->FindLayer(id))
+               l->fontSize = std::round(H * 0.4f);
+            doc->Commit();
+            return id;
+         };
+         doc->Deselect();
+         int t = words("HI", W * 0.5f, my);
+         doc->SelectLayerPixels(t, SN::kSelNew, 0);
+         const size_t want = count();
+         doc->Deselect();
+         const bool made = doc->TypeMaskSelect(t, SN::kSelNew) && doc->FindLayer(t) == nullptr;
+         const size_t got = count();
+         const bool same = want > 20 && (got > want ? got - want : want - got) <= want / 50 + 2;
+         fprintf(stderr, "PROBE type mask: want %zu got %zu made %d\n", want, got, (int)made);
+         expect("parity: the selection is the glyph shape the type mask of the same text makes", made && same);
+         expect("parity: typed text selects its glyphs without a layer", made && got > 0);
+         // Started on the pasteboard: the glyphs left of the canvas are selected, and come in when the selection moves.
+         doc->Deselect();
+         t = words("HI", 0.0f, my);
+         if (Layer* pl = doc->FindLayer(t))
+         {
+            pl->x -= H * 0.2f;   // the text starts left of the canvas: its first glyph is on the pasteboard
+            doc->Commit();
+         }
+         int ex0 = 0, ey0 = 0, ex1 = 0, ey1 = 0;
+         const size_t onLeft = doc->TypeMaskSelect(t, SN::kSelNew) ? count() : 0;
+         const bool past = doc->SelectionExtent(ex0, ey0, ex1, ey1) && ex0 < 0;
+         doc->ShiftSelection(W * 0.5f, 0.0f);
+         const size_t movedIn = count();
+         fprintf(stderr, "PROBE type mask pasteboard: x0 %d on %zu moved %zu\n", ex0, onLeft, movedIn);
+         expect("parity: a mask started on the pasteboard selects the glyphs left of the canvas", past && movedIn > onLeft + 10);
+         // The same text masked off the left edge and moved on is, pixel for pixel, the mask made there.
+         {
+            const float cx = std::floor(W * 0.5f), shift = std::floor(W * 0.5f);
+            doc->Deselect();
+            t = words("HI", cx - shift, my);
+            doc->TypeMaskSelect(t, SN::kSelNew);
+            doc->ShiftSelection(shift, 0.0f);
+            const std::vector<uint8_t> movedSel = doc->SelectionPixels();
+            doc->Deselect();
+            t = words("HI", cx, my);
+            doc->TypeMaskSelect(t, SN::kSelNew);
+            const std::vector<uint8_t>& there = doc->SelectionPixels();
+            int worst = 255;
+            if (movedSel.size() == there.size())
+            {
+               worst = 0;
+               for (size_t i = 0; i < there.size(); i++)
+                  worst = std::max(worst, std::abs((int)movedSel[i] - (int)there[i]));
+            }
+            fprintf(stderr, "PROBE type mask moved on: worst %d\n", worst);
+            expect("parity: moving the selection onto the canvas shows the whole outline", worst <= 1 && count() > 20);
+         }
+         // Vertical type off the bottom: the part below the canvas is kept, and comes in when moved up.
+         doc->Deselect();
+         t = words("HI", W * 0.5f, H);
+         doc->SetVerticalType(t, true);
+         const size_t onBottom = doc->TypeMaskSelect(t, SN::kSelNew) ? count() : 0;
+         const bool below = doc->SelectionExtent(ex0, ey0, ex1, ey1) && ey1 > (int)H;
+         doc->ShiftSelection(0.0f, -H * 0.5f);
+         const size_t movedUp = count();
+         fprintf(stderr, "PROBE type mask vertical: y1 %d on %zu moved %zu\n", ey1, onBottom, movedUp);
+         expect("parity: a vertical mask keeps the part below the canvas", below && movedUp > onBottom + 10);
+         // No glyphs: Add and Subtract keep an earlier selection, New and Intersect clear it.
+         bool noGlyphs = true;
+         for (int op = 0; op < 4; op++)
+            for (int earlier = 0; earlier < 2; earlier++)
+            {
+               doc->Deselect();
+               if (earlier)
+                  doc->SelectRect(2.0f, 2.0f, 12.0f, 12.0f, SN::kSelNew, 0.0f, false);
+               const size_t before = count();
+               t = words("   ", W * 0.5f, my);
+               doc->TypeMaskSelect(t, op);
+               const bool kept = earlier && (op == SN::kSelAdd || op == SN::kSelSub);
+               noGlyphs = noGlyphs && (kept ? count() == before && before > 0 : count() == 0) && doc->FindLayer(t) == nullptr;
+            }
+         expect("parity: a mask with no glyphs keeps or clears as before", noGlyphs);
+         // A session is one "Type Mask" state: the edits typed during it fold into it.
+         doc->Deselect();
+         const size_t us = gUndoStack.size();
+         const bool maskWas = sTypeMask;
+         sTypeMask = true;
+         sTypeMaskOp = SN::kSelNew;
+         sTextUndo0 = gUndoStack.size();
+         PushUndoCheckpoint("Type Mask");
+         sTextEdit = words("H", W * 0.5f, my);
+         sTextNew = true;
+         PushUndoCheckpoint("Type text");
+         PushUndoCheckpoint("Type text");
+         EndTextEdit(doc);
+         sTypeMask = maskWas;
+         const bool oneState = gUndoStack.size() == us + 1 && gUndoStack.back().label == "Type Mask" && doc->HasSelection();
+         expect("parity: a type mask session is still one type mask state", oneState);
+         doc->Deselect();
+      }
+      // Replace Color (PhotoCraft adjust_cmds): the same clicks as Color Range, in click order, change what Color Range
+      // would select, one undo step.
+      {
+         using SN = Scene2DNode;
+         const float red[3] = { 0.85f, 0.1f, 0.1f }, green[3] = { 0.1f, 0.8f, 0.15f }, black[3] = { 0, 0, 0 };
+         const float g25[3] = { 0.25f, 0.25f, 0.25f }, g65[3] = { 0.65f, 0.65f, 0.65f }, g75[3] = { 0.75f, 0.75f, 0.75f };
+         doc->Deselect();
+         auto sample = [&](float x, float y, bool sub) {
+            SelectMaths::Sample k;
+            float c[3] = {};
+            doc->Pick(x, y, c, 1, wl);
+            std::copy(c, c + 3, k.rgb);
+            k.x = x;
+            k.y = y;
+            k.subtract = sub;
+            return k;
+         };
+         auto rgbAt = [&](float x, float y, float* c) { doc->Pick(x, y, c, 1, wl); };
+         auto moved = [&](const float* a, const float* b) { return std::max({ std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[2] - b[2]) }) > 0.1f; };
+         auto covered = [&](float x, float y) {
+            const int cx = (int)x, cy = (int)H - 1 - (int)y;
+            const std::vector<uint8_t>& m = doc->SelectionPixels();
+            return doc->HasSelection() && m.size() == (size_t)doc->Doc().w * doc->Doc().h && m[(size_t)cy * doc->Doc().w + cx] > 127;
+         };
+         // The selection's soft weight at a point (0..1): a soft weight changes the pixel only part way.
+         auto weight = [&](float x, float y) {
+            const int cx = (int)x, cy = (int)H - 1 - (int)y;
+            const std::vector<uint8_t>& m = doc->SelectionPixels();
+            return doc->HasSelection() && m.size() == (size_t)doc->Doc().w * doc->Doc().h ? m[(size_t)cy * doc->Doc().w + cx] / 255.0f : 0.0f;
+         };
+         // Agrees with Color Range where the weight is clearly in or out; a weight between moves the pixel part way.
+         auto agrees = [&](const float* a, const float* b, float w) { return w > 0.7f ? moved(a, b) : w < 0.05f ? !moved(a, b) : true; };
+         const float xs[3] = { W * 0.2f, W * 0.5f, W * 0.8f };
+         doc->FillPixels(wl, white, 1.0f);
+         dab(BrushEngine::kNormal, xs[0], my, 12.0f, false, red);
+         dab(BrushEngine::kNormal, xs[1], my, 12.0f, false, blue);
+         dab(BrushEngine::kNormal, xs[2], my, 12.0f, false, green);
+         float before[3][3], after[3][3];
+         for (int i = 0; i < 3; i++)
+            rgbAt(xs[i], my, before[i]);
+         SelectMaths::RangeParams rp;
+         rp.fuzziness = 40.0f;
+         const std::vector<SelectMaths::Sample> two = { sample(xs[0], my, false), sample(xs[1], my, false) };
+         const size_t ur = gUndoStack.size();
+         PushUndoCheckpoint("Replace Color");
+         const bool ran = doc->ReplaceColor(wl, two, rp, 120.0f, 20.0f, 0.0f);
+         for (int i = 0; i < 3; i++)
+            rgbAt(xs[i], my, after[i]);
+         bool addsMatch = ran && moved(after[0], before[0]) && moved(after[1], before[1]) && !moved(after[2], before[2]);
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         float back[3];
+         rgbAt(xs[0], my, back);
+         addsMatch = addsMatch && gUndoStack.size() == ur && !moved(back, before[0]);
+         doc->SelectColorRange(two, rp, false, SN::kSelNew, false, wl);
+         addsMatch = addsMatch && covered(xs[0], my) && covered(xs[1], my) && !covered(xs[2], my);
+         doc->Deselect();
+         std::string rerr;
+         const bool refused = !doc->ReplaceColor(wl, { sample(xs[0], my, false), SelectMaths::Sample{ { 0, 0, 0 }, 9999.0f, my, true } }, rp, 120.0f,
+                                                 0.0f, 0.0f, &rerr) &&
+                              rerr.find("replaceColor") != std::string::npos && rerr.find("outside") != std::string::npos;
+         fprintf(stderr, "PROBE replace colour adds: %d refused %d (%s)\n", (int)addsMatch, (int)refused, rerr.c_str());
+         expect("parity: replace color adds and subtracts samples as color range does", addsMatch && refused);
+         // Click order + - +: dark grey, mid grey taken out, light grey; Replace Color changes what Color Range covers.
+         doc->FillPixels(wl, black, 1.0f);
+         const float gx[4] = { W * 0.15f, W * 0.4f, W * 0.65f, W * 0.9f };
+         dab(BrushEngine::kNormal, gx[0], my, 12.0f, false, g25);
+         dab(BrushEngine::kNormal, gx[1], my, 12.0f, false, g65);
+         dab(BrushEngine::kNormal, gx[2], my, 12.0f, false, g75);
+         SelectMaths::RangeParams gp;
+         gp.fuzziness = 20.0f;
+         const std::vector<SelectMaths::Sample> order = { sample(gx[0], my, false), sample(gx[1], my, true), sample(gx[2], my, false) };
+         float gb[4][3], ga[4][3];
+         for (int i = 0; i < 4; i++)
+            rgbAt(gx[i], my, gb[i]);
+         PushUndoCheckpoint("Replace Color");
+         doc->ReplaceColor(wl, order, gp, 0.0f, 0.0f, 50.0f);
+         for (int i = 0; i < 4; i++)
+            rgbAt(gx[i], my, ga[i]);
+         Undo();
+         doc = FindDoc();
+         doc->Layers();
+         doc->SelectColorRange(order, gp, false, SN::kSelNew, false, wl);
+         bool agree = true;
+         float gw[4];
+         for (int i = 0; i < 4; i++)
+         {
+            gw[i] = weight(gx[i], my);
+            agree = agree && agrees(ga[i], gb[i], gw[i]);
+         }
+         // Dark grey in, mid grey taken out then partly re-added by the light grey after it, black out.
+         const bool lightBack = covered(gx[2], my) && !covered(gx[3], my) && gw[0] > 0.7f && gw[1] < gw[2];
+         doc->Deselect();
+         for (int i = 0; i < 4; i++)
+            fprintf(stderr, "PROBE replace colour order %d: before %.3f after %.3f moved %d weight %.2f\n", i, gb[i][0], ga[i][0],
+                    (int)moved(ga[i], gb[i]), gw[i]);
+         fprintf(stderr, "PROBE replace colour order: agree %d light %d\n", (int)agree, (int)lightBack);
+         expect("parity: replace color follows the click order as color range does", agree && lightBack);
+         // A subtract inside a wide added range: the add reaches every grey, the subtract takes the mid grey back out,
+         // and Replace Color leaves exactly what Color Range leaves out.
+         {
+            SelectMaths::RangeParams wp;
+            wp.fuzziness = 200.0f;
+            const std::vector<SelectMaths::Sample> wide = { sample(gx[0], my, false), sample(gx[1], my, true) };
+            float wa[4][3];
+            PushUndoCheckpoint("Replace Color");
+            doc->ReplaceColor(wl, wide, wp, 0.0f, 0.0f, 50.0f);
+            for (int i = 0; i < 4; i++)
+               rgbAt(gx[i], my, wa[i]);
+            Undo();
+            doc = FindDoc();
+            doc->Layers();
+            doc->SelectColorRange(wide, wp, false, SN::kSelNew, false, wl);
+            bool wAgree = true;
+            float ww[4];
+            for (int i = 0; i < 4; i++)
+            {
+               ww[i] = weight(gx[i], my);
+               wAgree = wAgree && agrees(wa[i], gb[i], ww[i]);
+            }
+            // The subtract takes the mid grey (and the light grey next to it) out; the dark grey keeps part of the add.
+            auto shift = [&](int i) { return std::fabs(wa[i][0] - gb[i][0]); };
+            const bool out = ww[1] < 0.05f && !moved(wa[1], gb[1]) && ww[0] > ww[1] + 0.1f && shift(0) > shift(1) + 0.01f;
+            doc->Deselect();
+            fprintf(stderr, "PROBE replace colour subtract inside: agree %d weights %.2f %.2f %.2f %.2f shifts %.3f %.3f %.3f %.3f\n",
+                    (int)wAgree, ww[0], ww[1], ww[2], ww[3], shift(0), shift(1), shift(2), shift(3));
+            expect("parity: replace color subtracting inside the added range takes a colour out", wAgree && out);
+         }
+         // Localized Color Clusters: the same cream left and right, a click on the left with a short range changes only
+         // the left one; without clusters both change; a selection that does not start at the origin keeps the click
+         // where it was made.
+         {
+            const float cream[3] = { 0.9f, 0.88f, 0.79f }, cream2[3] = { 0.88f, 0.86f, 0.76f }, grey[3] = { 0.5f, 0.5f, 0.5f };
+            const float lx = W * 0.1f, rx = W * 0.9f, mx = W * 0.5f, qx = W * 0.3f;
+            auto paintCreams = [&](bool second) {
+               doc->FillPixels(wl, grey, 1.0f);
+               dab(BrushEngine::kNormal, lx, my, 24.0f, false, cream);
+               dab(BrushEngine::kNormal, rx, my, 24.0f, false, cream);
+               if (second)
+                  dab(BrushEngine::kNormal, mx, my, 24.0f, false, cream2);
+               doc->Commit();
+            };
+            paintCreams(false);
+            float b0[3], b1[3], bg[3], a0[3], a1[3], ag[3];
+            rgbAt(lx, my, b0), rgbAt(rx, my, b1), rgbAt(qx, my, bg);
+            SelectMaths::RangeParams cp;
+            cp.fuzziness = 20.0f;
+            const std::vector<SelectMaths::Sample> left = { sample(lx, my, false) };
+            doc->ReplaceColor(wl, left, cp, 180.0f, 60.0f, 0.0f);
+            rgbAt(lx, my, a0), rgbAt(rx, my, a1);
+            const bool everywhere = moved(a0, b0) && moved(a1, b1);
+            paintCreams(false);
+            cp.localized = true;
+            cp.localRange = 30.0f;
+            doc->ReplaceColor(wl, left, cp, 180.0f, 60.0f, 0.0f);
+            rgbAt(lx, my, a0), rgbAt(rx, my, a1), rgbAt(qx, my, ag);
+            const bool nearOnly = moved(a0, b0) && !moved(a1, b1) && !moved(ag, bg);
+            paintCreams(false);
+            doc->SelectRect(2, 4, W - 4, H - 8, SN::kSelNew, 0.0f, false);
+            doc->ReplaceColor(wl, left, cp, 180.0f, 60.0f, 0.0f);
+            rgbAt(lx, my, a0), rgbAt(rx, my, a1);
+            const bool inSel = moved(a0, b0) && !moved(a1, b1);
+            doc->Deselect();
+            std::string lerr;
+            const bool needsClicks = !doc->ReplaceColor(wl, {}, cp, 180.0f, 0.0f, 0.0f, &lerr) && lerr.find("samples") != std::string::npos;
+            fprintf(stderr, "PROBE replace colour clusters: everywhere %d near %d sel %d clicks %d\n", (int)everywhere, (int)nearOnly, (int)inSel,
+                    (int)needsClicks);
+            expect("parity: replace color localized clusters only change the colour near the sample", everywhere && nearOnly && inSel && needsClicks);
+            // Two creams clicked, with clusters: each changes near its click, the far cream and the grey stay; Color
+            // Range covers the same places.
+            paintCreams(true);
+            float c0[3], c1[3], c2[3], c3[3];
+            rgbAt(lx, my, c0), rgbAt(mx, my, c1), rgbAt(rx, my, c2), rgbAt(qx, my, c3);
+            const std::vector<SelectMaths::Sample> both = { sample(lx, my, false), sample(mx, my, false) };
+            SelectMaths::RangeParams np = cp;
+            np.localRange = 20.0f;
+            doc->ReplaceColor(wl, both, np, 180.0f, 60.0f, 0.0f);
+            float d0[3], d1[3], d2[3], d3[3];
+            rgbAt(lx, my, d0), rgbAt(mx, my, d1), rgbAt(rx, my, d2), rgbAt(qx, my, d3);
+            const bool each = moved(d0, c0) && moved(d1, c1) && !moved(d2, c2) && !moved(d3, c3);
+            paintCreams(true);
+            doc->SelectColorRange(both, np, false, SN::kSelNew, false, wl);
+            const bool rangeAgrees = covered(lx, my) && covered(mx, my) && !covered(rx, my) && !covered(qx, my);
+            doc->Deselect();
+            fprintf(stderr, "PROBE replace colour two clusters: each %d range %d\n", (int)each, (int)rangeAgrees);
+            expect("parity: replace color localized clusters with several samples", each && rangeAgrees);
+         }
+         // Subtract-only clicks start from the From colour (null: the foreground); a bad colour changes nothing.
+         {
+            const float rx0 = W * 0.25f, bx0 = W * 0.75f, rgbRed[3] = { 0.85f, 0.1f, 0.1f }, rgbBlue[3] = { 0.1f, 0.15f, 0.85f };
+            auto paintRB = [&]() {
+               doc->FillPixels(wl, rgbRed, 1.0f);
+               dab(BrushEngine::kNormal, bx0, my, 30.0f, false, rgbBlue);
+               doc->Commit();
+            };
+            SelectMaths::RangeParams sp;
+            sp.fuzziness = 40.0f;
+            paintRB();
+            float r0[3], b0[3], r1[3], b1[3];
+            rgbAt(rx0, my, r0), rgbAt(bx0, my, b0);
+            const std::vector<SelectMaths::Sample> takeBlue = { sample(bx0, my, true) };
+            const bool ranFrom = doc->ReplaceColor(wl, takeBlue, sp, 120.0f, 0.0f, 0.0f, nullptr, rgbRed);
+            rgbAt(rx0, my, r1), rgbAt(bx0, my, b1);
+            const bool fromOk = ranFrom && moved(r1, r0) && !moved(b1, b0);
+            expect("parity: replace color subtract only starts from the from colour", fromOk);
+            // The panel passes the foreground as the From colour, so a null colour reads as the foreground.
+            paintRB();
+            float fg0[3];
+            std::copy(sFg, sFg + 3, fg0);
+            std::copy(rgbRed, rgbRed + 3, sFg);
+            const bool ranFg = doc->ReplaceColor(wl, takeBlue, sp, 120.0f, 0.0f, 0.0f, nullptr, sFg);
+            rgbAt(rx0, my, r1);
+            const bool fgOk = ranFg && moved(r1, r0);
+            expect("parity: replace color subtract only reads a null colour as the foreground", fgOk);
+            // Bad From colours: refused with nothing changed and no history step.
+            paintRB();
+            const std::string text0 = doc->DocText();
+            const size_t steps0 = gUndoStack.size();
+            bool badOk = true;
+            const float nanv = std::numeric_limits<float>::quiet_NaN();
+            const float bads[4][3] = { { nanv, 0, 0 }, { 1e30f, 0, 0 }, { -0.5f, 0, 0 }, { 0, 2, 0 } };
+            for (const auto& bc : bads)
+            {
+               std::string berr;
+               badOk = badOk && !doc->ReplaceColor(wl, takeBlue, sp, 90.0f, 0.0f, 0.0f, &berr, bc) && berr.find("bad colour") != std::string::npos;
+            }
+            badOk = badOk && doc->DocText() == text0 && gUndoStack.size() == steps0;
+            std::copy(fg0, fg0 + 3, sFg);
+            fprintf(stderr, "PROBE replace colour from: from %d fg %d bad %d\n", (int)fromOk, (int)fgOk, (int)badOk);
+            expect("parity: replace color null records foreground and bad color does not edit", fgOk && badOk);
+         }
+      }
+      // Type in Shape (PhotoCraft type.fillPath with a shape): area type takes the shape layer's outline, hole and all.
+      {
+         Layer& v = doc->AddLayer(Kind::Vector, 0, 0);
+         Scene2DNode::Shape outer, hole;
+         outer.type = hole.type = Scene2DNode::Shape::kRect;
+         outer.x0 = 20, outer.y0 = 20, outer.x1 = 320, outer.y1 = 220;
+         hole.x0 = 140, hole.y0 = 80, hole.x1 = 200, hole.y1 = 160;
+         hole.op = Scene2DNode::Shape::kSubtract;
+         v.shapes = { outer, hole };
+         const int vid = v.id;
+         doc->Commit();
+         int terr = 0;
+         const size_t pathsWas = doc->Paths().size();
+         const int at = doc->AddTypeInShape(vid, "words words words words words words", vid, &terr);
+         const Layer* al = doc->FindLayer(at);
+         const bool hole2 = al != nullptr && al->typeMode == 2 && al->typePath.size() == 2 && al->typePath[1].op == Scene2DNode::Shape::kSubtract &&
+                            doc->Paths().size() == pathsWas;
+         fprintf(stderr, "PROBE type in shape: id %d subs %zu err %d\n", at, al != nullptr ? al->typePath.size() : (size_t)0, terr);
+         expect("parity: fill path uses a shape layer with its hole", hole2);
+         doc->RemoveLayer(at);
+         doc->RemoveLayer(vid);
+      }
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+      doc->Layers();
+   }
+   // Pattern Stamp (ledger-gaps Block B): the checker tile repeats from the surface origin, and a whole-number scale
+   // repeats it exactly bigger.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("Pattern test");
+      const int pl = doc->AddPaintLayer();
+      sPatternPick = 0;   // Checker: 8 px squares
+      UsePattern(doc);
+      auto stamp = [&](float scale) {
+         BrushEngine::Brush b;
+         b.mode = BrushEngine::kPatternStamp;
+         b.hardness = 1.0f;
+         b.size = 4.0f * (float)std::max(doc->Doc().w, doc->Doc().h);
+         b.patternScale = scale;
+         const bool ok = doc->BeginPaint(pl, 0, b, doc->Doc().w * 0.5f, doc->Doc().h * 0.5f, 1.0f);
+         if (ok)
+            doc->EndPaint();
+         return ok;
+      };
+      float c0[3] = {}, c1[3] = {}, c2[3] = {};
+      const float y = 4.5f;
+      const bool one = stamp(1.0f) && doc->Pick(4.5f, y, c0, 1, pl) && doc->Pick(12.5f, y, c1, 1, pl);
+      expect("Pattern stamp: the tile repeats (neighbouring squares differ)", one && std::fabs(c0[0] - c1[0]) > 0.9f);
+      const bool two = stamp(2.0f) && doc->Pick(4.5f, y, c0, 1, pl) && doc->Pick(12.5f, y, c1, 1, pl) && doc->Pick(20.5f, y, c2, 1, pl);
+      expect("Pattern stamp: scale 2 doubles the squares", two && std::fabs(c0[0] - c1[0]) < 0.1f && std::fabs(c1[0] - c2[0]) > 0.9f);
+      // Aligned keeps the document's phase wherever a stroke starts; not aligned starts the tile at the first dab.
+      auto stampAt = [&](float x0, bool aligned) {
+         BrushEngine::Brush b;
+         b.mode = BrushEngine::kPatternStamp;
+         b.hardness = 1.0f;
+         b.size = 4.0f * (float)std::max(doc->Doc().w, doc->Doc().h);
+         b.patternAligned = aligned;
+         const bool ok = doc->BeginPaint(pl, 0, b, x0, 0.5f, 1.0f);
+         if (ok)
+            doc->EndPaint();
+         return ok;
+      };
+      float a0[3] = {}, a1[3] = {};
+      const bool al = stampAt(100.0f, true) && doc->Pick(4.5f, y, a0, 1, pl) && stampAt(205.0f, true) && doc->Pick(4.5f, y, a1, 1, pl);
+      expect("Pattern stamp: aligned strokes keep the document phase", al && std::fabs(a0[0] - a1[0]) < 0.1f);
+      float n0[3] = {}, n1[3] = {};
+      const bool un = stampAt(0.0f, false) && doc->Pick(4.5f, y, n0, 1, pl) && stampAt(8.0f, false) && doc->Pick(4.5f, y, n1, 1, pl);
+      expect("Pattern stamp: not aligned, each stroke starts the tile at its first dab", un && std::fabs(n0[0] - n1[0]) > 0.9f);
+      // An explicit phase of one square flips the checker in both modes.
+      auto stampPhase = [&](float x0, bool aligned, float phase) {
+         BrushEngine::Brush b;
+         b.mode = BrushEngine::kPatternStamp;
+         b.hardness = 1.0f;
+         b.size = 4.0f * (float)std::max(doc->Doc().w, doc->Doc().h);
+         b.patternAligned = aligned;
+         b.patternPhase[0] = phase;
+         const bool ok = doc->BeginPaint(pl, 0, b, x0, 0.5f, 1.0f);
+         if (ok)
+            doc->EndPaint();
+         return ok;
+      };
+      float p0[3] = {}, p1[3] = {}, q0[3] = {}, q1[3] = {};
+      const bool ph = stampPhase(100.0f, true, 0.0f) && doc->Pick(4.5f, y, p0, 1, pl) && stampPhase(100.0f, true, 8.0f) &&
+                      doc->Pick(4.5f, y, p1, 1, pl) && stampPhase(0.0f, false, 0.0f) && doc->Pick(4.5f, y, q0, 1, pl) &&
+                      stampPhase(0.0f, false, 8.0f) && doc->Pick(4.5f, y, q1, 1, pl);
+      expect("Pattern stamp: explicit phase overrides both alignment modes",
+             ph && std::fabs(p0[0] - p1[0]) > 0.9f && std::fabs(q0[0] - q1[0]) > 0.9f);
+      // A rectangular tile repeats at its own width and height.
+      {
+         const int tw = 16, th = 4;
+         std::vector<uint8_t> tile((size_t)tw * th * 4, 255);
+         for (int ty = 0; ty < th; ty++)
+            for (int tx = 0; tx < tw; tx++)
+            {
+               uint8_t* t = &tile[((size_t)ty * tw + tx) * 4];
+               t[0] = tx < tw / 2 ? 255 : 0;
+               t[1] = ty < th / 2 ? 255 : 0;
+               t[2] = 0;
+            }
+         float r0[3] = {}, r1[3] = {}, r2[3] = {}, g0[3] = {}, g1[3] = {};
+         const bool rect = doc->SetPattern(tile, tw, th, 0x5EC7A9u) && stamp(1.0f) && doc->Pick(4.5f, 0.5f, r0, 1, pl) &&
+                           doc->Pick(12.5f, 0.5f, r1, 1, pl) && doc->Pick(20.5f, 0.5f, r2, 1, pl) && doc->Pick(4.5f, 2.5f, g0, 1, pl) &&
+                           doc->Pick(4.5f, 4.5f, g1, 1, pl);
+         expect("Pattern stamp: a rectangular pattern uses each axis size",
+                rect && std::fabs(r0[0] - r1[0]) > 0.9f && std::fabs(r0[0] - r2[0]) < 0.1f && std::fabs(r0[1] - g0[1]) > 0.9f &&
+                    std::fabs(r0[1] - g1[1]) < 0.1f);
+      }
+      // One stroke, one undo step: undo leaves the layer as it was.
+      {
+         const int el = doc->AddPaintLayer();
+         sPatternPick = 0;
+         UsePattern(doc);
+         PushUndoCheckpoint("Pattern stamp");
+         BrushEngine::Brush b;
+         b.mode = BrushEngine::kPatternStamp;
+         b.hardness = 1.0f;
+         b.size = 40.0f;
+         const bool painted = doc->BeginPaint(el, 0, b, 20.0f, 20.0f, 1.0f);
+         if (painted)
+            doc->EndPaint();
+         std::vector<uint8_t> px;
+         int pw = 0, phh = 0;
+         const bool had = painted && doc->ReadPaint(el, px, pw, phh) && px.size() >= (size_t)pw * phh * 4 &&
+                          px[((size_t)(phh - 1 - 20) * pw + 20) * 4 + 3] > 0;
+         Undo();
+         doc = FindDoc();
+         bool clear = doc != nullptr && doc->ReadPaint(el, px, pw, phh) && px.size() >= (size_t)pw * phh * 4;
+         if (clear)
+            for (size_t i = 3; i < px.size() && clear; i += 4)
+               clear = px[i] == 0;
+         expect("Pattern stamp: paints the tile and one undo takes it back", had && clear);
+         if (doc == nullptr)
+            return fails;
+      }
+      // Per-dynamic curves and Fade (PhotoCraft brush_dynamics tests): size and opacity each answer pressure through
+      // their own curve, a preset round trip keeps the curve and setting it back gives the linear response; Fade
+      // ramps a dynamic to nothing over its step count.
+      {
+         const float dx = doc->Doc().w * 0.5f, dy = doc->Doc().h * 0.5f;
+         auto dabAt = [&](const BrushEngine::Brush& b, float p, int& width, float& alpha) {
+            const int l = doc->AddPaintLayer();
+            const bool ok = doc->BeginPaint(l, 0, b, dx, dy, p);
+            if (ok)
+               doc->EndPaint();
+            std::vector<uint8_t> px;
+            int pw = 0, ph = 0;
+            width = 0;
+            alpha = 0.0f;
+            if (ok && doc->ReadPaint(l, px, pw, ph) && px.size() >= (size_t)pw * ph * 4)
+            {
+               const int rr = ph - 1 - (int)dy;
+               for (int x = 0; x < pw; x++)
+                  width += px[((size_t)rr * pw + x) * 4 + 3] > 0 ? 1 : 0;
+               alpha = px[((size_t)rr * pw + (int)dx) * 4 + 3] / 255.0f;
+            }
+            doc->RemoveLayer(l);
+            return ok;
+         };
+         BrushEngine::Brush cb;
+         cb.mode = BrushEngine::kNormal;
+         cb.hardness = 1.0f;
+         cb.size = 40.0f;
+         cb.pressureSize = true;
+         cb.pressureOpacity = true;
+         cb.sizeCurveMid = 0.2f;
+         int wCurve = 0, wLin = 0, wBack = 0;
+         float aCurve = 0.0f, aLin = 0.0f, aBack = 0.0f;
+         const bool c1 = dabAt(cb, 0.5f, wCurve, aCurve);
+         BrushEngine::Brush lin = cb;
+         lin.sizeCurveMid = 0.5f;
+         const bool c2 = dabAt(lin, 0.5f, wLin, aLin);
+         fprintf(stderr, "PROBE curves: curve width %d alpha %.2f linear width %d alpha %.2f\n", wCurve, aCurve, wLin, aLin);
+         // The width that shows (alpha over half a level) of a hard round dab of this diameter at opacity 0.5: the
+         // measured tip (BrushEngine RoundTip) has a soft shoulder of about a pixel past its radius.
+         auto shows = [&](float dia) {
+            int n = 0;
+            for (int x = 0; x < (int)doc->Doc().w; x++)
+               n += BrushEngine::RoundTipWeight(std::fabs((float)x + 0.5f - dx), dia * 0.5f, 1.0f) * 0.5f * 255.0f >= 0.5f ? 1 : 0;
+            return n;
+         };
+         expect("parity: each dynamic responds through its own curve",
+                c1 && c2 && std::abs(wCurve - shows(8.0f)) <= 2 && std::abs(wLin - shows(20.0f)) <= 2 && std::fabs(aCurve - 0.5f) < 0.06f &&
+                    std::fabs(aLin - 0.5f) < 0.06f);
+         // Round trip through the preset fields, then set the curve back to linear.
+         std::map<std::string, std::vector<float>> kept;
+         BrushFields(cb, [&](const char* n, float* v, int c) { kept[n] = std::vector<float>(v, v + c); });
+         BrushEngine::Brush rt;
+         BrushFields(rt, [&](const char* n, float* v, int c) {
+            auto it = kept.find(n);
+            if (it != kept.end())
+               for (int k = 0; k < c && k < (int)it->second.size(); k++)
+                  v[k] = it->second[k];
+         });
+         const bool kept1 = std::fabs(rt.sizeCurveMid - 0.2f) < 1e-4f && std::fabs(rt.opacityCurveMid - 0.5f) < 1e-4f;
+         rt.sizeCurveMid = 0.5f;
+         const bool c3 = dabAt(rt, 0.5f, wBack, aBack);
+         fprintf(stderr, "PROBE curve preset: kept %d back width %d\n", kept1, wBack);
+         expect("parity: set brush takes a per dynamic curve and a patch resets it", kept1 && c3 && wBack == wLin);
+         // Fade: opacity ramps to nothing over ten dabs, so the far end of a long drag stays clear.
+         BrushEngine::Brush fb;
+         fb.mode = BrushEngine::kNormal;
+         fb.hardness = 1.0f;
+         fb.size = 10.0f;
+         fb.spacing = 0.5f;
+         fb.fadeOpacity = 10;
+         const int fl = doc->AddPaintLayer();
+         const float x0 = dx - 100.0f;
+         bool fok = doc->BeginPaint(fl, 0, fb, x0, dy, 1.0f);
+         if (fok)
+         {
+            for (int k = 1; k <= 40; k++)
+               doc->PaintTo(x0 + 5.0f * k, dy, 1.0f);
+            doc->EndPaint();
+         }
+         std::vector<uint8_t> fp;
+         int fw = 0, fh = 0;
+         float aStart = 0.0f, aMid = 0.0f, aFar = 1.0f;
+         if (fok && doc->ReadPaint(fl, fp, fw, fh) && fp.size() >= (size_t)fw * fh * 4)
+         {
+            const int rr = fh - 1 - (int)dy;
+            auto at = [&](float x) { return fp[((size_t)rr * fw + (int)x) * 4 + 3] / 255.0f; };
+            aStart = at(x0);
+            aMid = at(x0 + 25.0f);
+            aFar = at(x0 + 150.0f);
+         }
+         else
+            fok = false;
+         fprintf(stderr, "PROBE fade: start %.2f mid %.2f far %.2f\n", aStart, aMid, aFar);
+         expect("parity: fade ramps over steps", fok && aStart > 0.5f && aMid > 0.0f && aMid < aStart && aFar == 0.0f);
+         doc->RemoveLayer(fl);
+      }
+      // Pattern stamp parity (PhotoCraft pattern_stamp tests): blend modes, Behind, Impressionist, measured origins, the
+      // live stroke against its commit, the mask target and the tile seam.
+      {
+         const float big = 4.0f * (float)std::max(doc->Doc().w, doc->Doc().h);
+         const float cx = doc->Doc().w * 0.5f, cy = doc->Doc().h * 0.5f;
+         auto solidTile = [&](float r, float g, float bl) {
+            std::vector<uint8_t> t((size_t)16 * 16 * 4, 255);
+            for (size_t i = 0; i < t.size(); i += 4)
+            {
+               t[i] = (uint8_t)std::lround(r * 255.0f);
+               t[i + 1] = (uint8_t)std::lround(g * 255.0f);
+               t[i + 2] = (uint8_t)std::lround(bl * 255.0f);
+            }
+            return doc->SetPattern(t, 16, 16, 0);
+         };
+         auto greyDab = [&](int id, float x, float yy, float size, float g) {
+            BrushEngine::Brush b;
+            b.mode = BrushEngine::kNormal;
+            b.hardness = 1.0f;
+            b.size = size;
+            b.color[0] = b.color[1] = b.color[2] = g;
+            const bool ok = doc->BeginPaint(id, 0, b, x, yy, 1.0f);
+            if (ok)
+               doc->EndPaint();
+            return ok;
+         };
+         auto patBrush = [&](int blend) {
+            BrushEngine::Brush b;
+            b.mode = BrushEngine::kPatternStamp;
+            b.hardness = 1.0f;
+            b.size = big;
+            b.sourceBlend = blend;
+            return b;
+         };
+         auto stampWith = [&](int id, const BrushEngine::Brush& b, float x, float yy) {
+            const bool ok = doc->BeginPaint(id, 0, b, x, yy, 1.0f);
+            if (ok)
+               doc->EndPaint();
+            return ok;
+         };
+         auto near3 = [](const float* c, float r, float g, float bl) {
+            return std::fabs(c[0] - r) < 0.04f && std::fabs(c[1] - g) < 0.04f && std::fabs(c[2] - bl) < 0.04f;
+         };
+         // Other modes still paint over the pixels: red over mid grey multiplies, screens or replaces.
+         {
+            const int bl = doc->AddPaintLayer();
+            float m[3] = {}, s[3] = {}, n[3] = {};
+            const bool ok = solidTile(1.0f, 0.0f, 0.0f) && greyDab(bl, cx, cy, big, 0.5f) && stampWith(bl, patBrush(1), cx, cy) &&
+                            doc->Pick(cx, cy, m, 1, bl) && greyDab(bl, cx, cy, big, 0.5f) && stampWith(bl, patBrush(2), cx, cy) &&
+                            doc->Pick(cx, cy, s, 1, bl) && greyDab(bl, cx, cy, big, 0.5f) && stampWith(bl, patBrush(0), cx, cy) &&
+                            doc->Pick(cx, cy, n, 1, bl);
+            fprintf(stderr, "PROBE pattern blend: multiply %.2f %.2f %.2f screen %.2f %.2f %.2f normal %.2f %.2f %.2f\n", m[0], m[1], m[2], s[0], s[1],
+                    s[2], n[0], n[1], n[2]);
+            expect("parity: other modes still paint over the pixels",
+                   ok && near3(m, 0.5f, 0.0f, 0.0f) && near3(s, 1.0f, 0.5f, 0.5f) && near3(n, 1.0f, 0.0f, 0.0f));
+            doc->RemoveLayer(bl);
+         }
+         // The live picture while a stroke is down equals the picture once it is committed.
+         auto livePicture = [&]() {
+            static int frame = 7400000;
+            doc->CookIfNeeded(++frame);
+            std::vector<uint8_t> px;
+            int w = 0, h = 0;
+            doc->ReadOutput(px, w, h);
+            return px;
+         };
+         auto liveVsCommit = [&](int id, const BrushEngine::Brush& b, float x, float yy, int& diff, bool& changed) {
+            const std::vector<uint8_t> before = livePicture();
+            if (!doc->BeginPaint(id, 0, b, x, yy, 1.0f))
+               return false;
+            doc->PaintTo(x + 4.0f, yy, 1.0f);
+            const std::vector<uint8_t> live = livePicture();
+            doc->EndPaint();
+            const std::vector<uint8_t> done = livePicture();
+            diff = 0;
+            changed = live != before;
+            if (live.size() != done.size() || live.empty())
+               return false;
+            for (size_t i = 0; i < live.size(); i++)
+               diff = std::max(diff, std::abs((int)live[i] - (int)done[i]));
+            return true;
+         };
+         {
+            const int ll = doc->AddPaintLayer();
+            sPatternPick = 0;
+            UsePattern(doc);
+            int diff = 255;
+            bool changed = false;
+            BrushEngine::Brush b = patBrush(0);
+            b.size = 60.0f;
+            const bool ok = liveVsCommit(ll, b, cx, cy, diff, changed);
+            fprintf(stderr, "PROBE pattern live: ok %d changed %d diff %d\n", ok, changed, diff);
+            expect("parity: live pattern stamp matches the commit", ok && changed && diff <= 2);
+            doc->RemoveLayer(ll);
+         }
+         // Behind paints only where the layer is clear, live and committed alike.
+         {
+            const int bh = doc->AddPaintLayer();
+            float under[3] = {}, open[3] = {};
+            const bool ok = solidTile(1.0f, 0.0f, 0.0f) && greyDab(bh, cx, cy, 20.0f, 0.5f) && stampWith(bh, patBrush(7), cx, cy) &&
+                            doc->Pick(cx, cy, under, 1, bh) && doc->Pick(cx + 60.0f, cy, open, 1, bh);
+            expect("parity: pattern stamp behind keeps painted pixels and fills the clear ones", ok && near3(under, 0.5f, 0.5f, 0.5f) && near3(open, 1.0f, 0.0f, 0.0f));
+            const int bh2 = doc->AddPaintLayer();
+            int diff = 255;
+            bool changed = false;
+            const bool ok2 = greyDab(bh2, cx, cy, 20.0f, 0.5f) && liveVsCommit(bh2, patBrush(7), cx, cy, diff, changed);
+            fprintf(stderr, "PROBE pattern behind live: ok %d changed %d diff %d\n", ok2, changed, diff);
+            expect("parity: the live behind stroke matches the commit", ok2 && changed && diff <= 2);
+            doc->RemoveLayer(bh2);
+            doc->RemoveLayer(bh);
+         }
+         // Impressionist: seeded, so the same seed replays the same stroke and another seed scatters differently; with
+         // Behind picked it still paints as in Normal (over painted pixels).
+         {
+            sPatternPick = 0;
+            UsePattern(doc);
+            auto impStroke = [&](int id, uint32_t seed, int blend, std::vector<uint8_t>& px) {
+               BrushEngine::Brush b = patBrush(blend);
+               b.impressionist = true;
+               b.seed = seed;
+               b.size = 6.0f;
+               if (!doc->BeginPaint(id, 0, b, 10.0f, 10.0f, 1.0f))
+                  return false;
+               doc->PaintTo(100.0f, 10.0f, 1.0f);
+               doc->PaintTo(100.0f, 60.0f, 1.0f);
+               doc->EndPaint();
+               int w = 0, h = 0;
+               return doc->ReadPaint(id, px, w, h) && !px.empty();
+            };
+            const int i1 = doc->AddPaintLayer(), i2 = doc->AddPaintLayer(), i3 = doc->AddPaintLayer();
+            std::vector<uint8_t> a, b2, c;
+            const bool ok = impStroke(i1, 1234u, 0, a) && impStroke(i2, 1234u, 0, b2) && impStroke(i3, 99u, 0, c);
+            fprintf(stderr, "PROBE pattern impressionist: ok %d same %d other differs %d\n", ok, a == b2, a != c);
+            expect("parity: pattern stamp impressionist is seeded and replayable", ok && a == b2 && a != c);
+            const int i4 = doc->AddPaintLayer();
+            std::vector<uint8_t> d;
+            float g[3] = {};
+            const bool ok4 = greyDab(i4, cx, cy, big, 0.5f) && impStroke(i4, 1234u, 7, d) && doc->Pick(55.0f, 10.0f, g, 1, i4);
+            // The same seeded stroke in Normal over the same grey: Behind must give the same pixels, and must paint.
+            const int i5 = doc->AddPaintLayer();
+            std::vector<uint8_t> e;
+            const bool ok5 = greyDab(i5, cx, cy, big, 0.5f) && impStroke(i5, 1234u, 0, e);
+            expect("parity: impressionist paints as in normal when behind is picked",
+                   ok4 && ok5 && d == e && std::fabs(g[0] - 0.5f) > 0.05f);
+            doc->RemoveLayer(i5);
+            doc->RemoveLayer(i4);
+            doc->RemoveLayer(i3);
+            doc->RemoveLayer(i2);
+            doc->RemoveLayer(i1);
+         }
+         // Measured origins (PhotoCraft's stamp_phase): not aligned, each axis starts from half its tile plus one pixel,
+         // mirrored about the first point, whatever the tip size. Left half red, right half blue.
+         {
+            const int ml = doc->AddPaintLayer();
+            struct Case { int edge; float first; float origin; };
+            const Case cases[] = { { 20, 5.0f, 6.0f }, { 20, 50.0f, 1.0f }, { 20, 61.0f, 10.0f }, { 20, 45.0f, 6.0f }, { 30, 150.0f, 16.0f } };
+            bool all = doc->Doc().w > 200;
+            for (const Case& k : cases)
+            {
+               std::vector<uint8_t> t((size_t)k.edge * k.edge * 4, 255);
+               for (int ty = 0; ty < k.edge; ty++)
+                  for (int tx = 0; tx < k.edge; tx++)
+                  {
+                     uint8_t* q = &t[((size_t)ty * k.edge + tx) * 4];
+                     q[0] = tx < k.edge / 2 ? 255 : 0;
+                     q[1] = 0;
+                     q[2] = tx < k.edge / 2 ? 0 : 255;
+                  }
+               for (float tip : { big, 0.75f * big })
+               {
+                  BrushEngine::Brush b = patBrush(0);
+                  b.patternAligned = false;
+                  b.size = tip;
+                  float r0[3] = {}, b0[3] = {}, wrapc[3] = {};
+                  const bool ok = doc->SetPattern(t, k.edge, k.edge, 0) && stampWith(ml, b, k.first, 4.5f) && doc->Pick(k.origin + 1.5f, 4.5f, r0, 1, ml) &&
+                                  doc->Pick(k.origin + k.edge / 2 + 1.5f, 4.5f, b0, 1, ml) && doc->Pick(k.origin - 0.5f, 4.5f, wrapc, 1, ml);
+                  const bool hit = ok && near3(r0, 1.0f, 0.0f, 0.0f) && near3(b0, 0.0f, 0.0f, 1.0f) && near3(wrapc, 0.0f, 0.0f, 1.0f);
+                  if (!hit)
+                     fprintf(stderr, "PROBE pattern origin miss: edge %d first %.0f origin %.0f tip %.0f r %.2f b %.2f\n", k.edge, k.first, k.origin, tip, r0[0],
+                             b0[2]);
+                  all = all && hit;
+               }
+            }
+            expect("parity: measured origins paint reference pixels independent of tip size", all);
+            doc->RemoveLayer(ml);
+         }
+         // The tile seam: a row across several repeats equals a direct lookup of the tile, with no seam column.
+         {
+            const int sl = doc->AddPaintLayer();
+            sPatternPick = 0;
+            UsePattern(doc);
+            std::vector<uint8_t> tile;
+            int tw = 0, th = 0;
+            bool ok = Scene2DNode::BuiltinPattern(0, tile, tw, th) && tw > 0 && stampWith(sl, patBrush(0), cx, cy);
+            float first[3] = {};
+            ok = ok && doc->Pick(0.5f, 4.5f, first, 1, sl);
+            int bad = 0;
+            for (int x = 0; ok && x < 3 * tw; x++)
+            {
+               float c[3] = {};
+               if (!doc->Pick(x + 0.5f, 4.5f, c, 1, sl))
+               {
+                  ok = false;
+                  break;
+               }
+               // Within one tile row the checker flips every half tile; the first pixel fixes which row it is.
+               const bool flip = (x % tw) >= tw / 2;
+               const float want = flip ? 1.0f - first[0] : first[0];
+               bad += std::fabs(c[0] - want) > 0.1f ? 1 : 0;
+            }
+            fprintf(stderr, "PROBE pattern seam: tile %d bad %d\n", tw, bad);
+            expect("parity: pattern stamp tile seam matches an untilled reference", ok && bad == 0);
+            doc->RemoveLayer(sl);
+         }
+         // The mask target: the tile paints the layer's mask, the layer's pixels stay as they were.
+         {
+            const int kl = doc->AddPaintLayer();
+            sPatternPick = 0;
+            UsePattern(doc);
+            std::vector<uint8_t> before, after;
+            int w = 0, h = 0;
+            bool ok = greyDab(kl, cx, cy, big, 0.5f) && doc->AddPixelMask(kl) && doc->ReadPaint(kl, before, w, h);
+            const Layer* kL = doc->FindLayer(kl);
+            const std::vector<std::string> m0 = kL != nullptr ? kL->mtiles : std::vector<std::string>();
+            BrushEngine::Brush b = patBrush(0);
+            b.size = 60.0f;
+            ok = ok && doc->BeginPaint(kl, 1, b, cx, cy, 1.0f);
+            if (ok)
+               doc->EndPaint();
+            ok = ok && doc->ReadPaint(kl, after, w, h);
+            kL = doc->FindLayer(kl);
+            const bool maskMoved = kL != nullptr && kL->mtiles != m0;
+            fprintf(stderr, "PROBE pattern mask: ok %d mask changed %d pixels same %d\n", ok, maskMoved, before == after);
+            expect("parity: live pattern stamp paints the targeted mask", ok && maskMoved && before == after);
+            doc->RemoveLayer(kl);
+         }
+         // Protect Texture: picking another preset keeps the grain pattern, its mode comes from the new preset.
+         {
+            BrushEngine::Brush cur, next;
+            cur.grain = 1;
+            cur.grainTex = 77;
+            cur.grainTexW = cur.grainTexH = 32;
+            cur.grainMode = 0;
+            cur.protectTexture = true;
+            next.grain = 2;
+            next.grainMode = 2;
+            const BrushEngine::Brush kept = BrushEngine::WithProtectedTexture(next, cur);
+            BrushEngine::Brush off = cur;
+            off.protectTexture = false;
+            const BrushEngine::Brush plain = BrushEngine::WithProtectedTexture(next, off);
+            expect("parity: protect texture keeps pattern",
+                   kept.grain == 1 && kept.grainTex == 77u && kept.grainTexW == 32 && kept.grainMode == 2 && plain.grain == 2 && plain.grainTex == 0u);
+         }
+         // Sharpen Protect Detail (PhotoCraft retouch_sharpen_protect_detail_tests): a 96 | 160 step and a lone
+         // 160 pixel, one click of a hard 40 px tip at a strength, read back in 8-bit levels.
+         {
+            const int sp = doc->AddPaintLayer();
+            const int ex = (int)cx, ey = (int)cy;
+            auto lv = [&](int x, int y) {
+               float c[3] = {};
+               doc->Pick((float)x + 0.5f, (float)y + 0.5f, c, 1, sp);
+               return (int)std::lround(std::clamp(c[0], 0.0f, 1.0f) * 255.0f);
+            };
+            auto stepImage = [&]() {
+               const float lo[3] = { 96 / 255.0f, 96 / 255.0f, 96 / 255.0f }, hi[3] = { 160 / 255.0f, 160 / 255.0f, 160 / 255.0f };
+               doc->Deselect();
+               bool ok = doc->FillPixels(sp, hi, 1.0f);
+               doc->SelectRect(0.0f, 0.0f, (float)ex, (float)doc->Doc().h, 0, 0.0f, false);
+               ok = ok && doc->FillPixels(sp, lo, 1.0f);
+               doc->Deselect();
+               return ok;
+            };
+            auto sharpen = [&](int mode, float strength, float x0, float x1, int dabs) {
+               BrushEngine::Brush b;
+               b.mode = BrushEngine::kSharpen;
+               b.size = 40.0f;
+               b.hardness = 1.0f;
+               b.opacity = strength;
+               b.sharpMode = mode;
+               bool ok = doc->BeginPaint(sp, 0, b, x0, (float)ey + 0.5f, 1.0f);
+               if (ok)
+               {
+                  for (int k = 1; k < dabs; k++)
+                     doc->PaintTo(x0 + (x1 - x0) * k / (dabs - 1), (float)ey + 0.5f, 1.0f);
+                  doc->EndPaint();
+               }
+               return ok;
+            };
+            auto at = [&](int xd) { return lv(ex + xd - 400, ey); };
+            bool ok = stepImage() && sharpen(3, 1.0f, (float)ex + 0.5f, 0, 1);
+            const int want[7][2] = { { 396, 94 }, { 397, 92 }, { 398, 91 }, { 399, 90 }, { 400, 164 }, { 401, 163 }, { 402, 161 } };
+            bool full = ok;
+            for (const auto& w : want)
+               full = full && std::abs(at(w[0]) - w[1]) <= 3;
+            fprintf(stderr, "PROBE protect step 100: %d %d %d %d | %d %d %d\n", at(396), at(397), at(398), at(399), at(400), at(401), at(402));
+            ok = ok && stepImage() && sharpen(3, 0.5f, (float)ex + 0.5f, 0, 1);
+            const int h399 = at(399), h400 = at(400);
+            ok = ok && stepImage() && sharpen(3, 0.25f, (float)ex + 0.5f, 0, 1);
+            const int q399 = at(399), q400 = at(400);
+            ok = ok && stepImage() && sharpen(3, 0.01f, (float)ex + 0.5f, 0, 1);
+            bool same = ok;
+            for (int x = ex - 20; x < ex + 20 && same; x++)
+               same = lv(x, ey) == (x < ex ? 96 : 160);
+            fprintf(stderr, "PROBE protect step: half %d/%d quarter %d/%d one%% same %d\n", h399, h400, q399, q400, same);
+            expect("parity: one click on the step gives a low halo that follows strength",
+                   full && std::abs(h399 - 93) <= 2 && std::abs(h400 - 162) <= 2 && q399 < 96 && q400 > 160 && same);
+            // A lone pixel: Protect Detail lifts it a little, the plain unsharp mask a lot.
+            auto lone = [&](int mode) {
+               const float lo[3] = { 96 / 255.0f, 96 / 255.0f, 96 / 255.0f }, hi[3] = { 160 / 255.0f, 160 / 255.0f, 160 / 255.0f };
+               doc->Deselect();
+               bool k = doc->FillPixels(sp, lo, 1.0f);
+               doc->SelectRect((float)ex, (float)ey, (float)ex + 1.0f, (float)ey + 1.0f, 0, 0.0f, false);
+               k = k && doc->FillPixels(sp, hi, 1.0f);
+               doc->Deselect();
+               return k && sharpen(mode, 1.0f, (float)ex + 0.5f, 0, 1);
+            };
+            bool lok = lone(3);
+            const int centre = lv(ex, ey);
+            bool ring = lok;
+            for (int dy = -1; dy <= 1; dy++)
+               for (int dx = -1; dx <= 1; dx++)
+                  if (dx != 0 || dy != 0)
+                     ring = ring && lv(ex + dx, ey + dy) >= 93 && lv(ex + dx, ey + dy) <= 95;
+            lok = lok && lone(1);
+            const int offC = lv(ex, ey);
+            fprintf(stderr, "PROBE protect lone: centre %d ring %d off %d\n", centre, ring, offC);
+            expect("parity: one click on a lone pixel lifts it gently",
+                   lok && ring && std::abs(centre - 168) <= 4 && centre > 160 && 2 * (centre - 160) < offC - 160);
+            // Three drags across the step, each a stroke of its own: the halo widens, the sides stay monotone.
+            bool dok = stepImage();
+            int halos[3] = {};
+            bool mono = dok, noRing = dok;
+            for (int d = 0; d < 3 && dok; d++)
+            {
+               dok = sharpen(3, 1.0f, (float)ex - 30.0f, (float)ex + 30.0f, 7);
+               int halo = 0;
+               for (int x = ex - 40; x < ex + 40; x++)
+               {
+                  const int v = lv(x, ey);
+                  halo += std::abs(v - (x < ex ? 96 : 160)) >= 2 ? 1 : 0;
+                  noRing = noRing && (x < ex ? v < 255 : v > 0);
+               }
+               halos[d] = halo;
+               for (int x = ex - 5; x < ex - 1; x++)
+                  mono = mono && lv(x, ey) >= lv(x + 1, ey);
+               for (int x = ex; x < ex + 4; x++)
+                  mono = mono && lv(x, ey) >= lv(x + 1, ey);
+            }
+            fprintf(stderr, "PROBE protect drags: halos %d %d %d mono %d noring %d\n", halos[0], halos[1], halos[2], mono, noRing);
+            expect("parity: three drags widen the halo without ringing between black and white", dok && mono && noRing && halos[0] < halos[2]);
+            doc->RemoveLayer(sp);
+         }
+         // Mixer load (PhotoCraft mixer.rs and brush_cmds tests): a new colour loads the brush, the automatic Clean and
+         // Load run after the stroke, and with Load off a new foreground still loads at the next stroke.
+         {
+            const float blue[3] = { 0.0f, 0.0f, 1.0f }, green[3] = { 0.0f, 1.0f, 0.0f };
+            BrushEngine::MixerState st;
+            float nl[3] = {};
+            bool m = st.NextLoad(blue, nl) && MixerState3(nl, blue);
+            st.BeginStroke(blue);
+            m = m && st.hasRes && MixerState3(st.res, blue) && st.amount == 1.0f;
+            st.EndStroke(blue, true, false);
+            m = m && !st.NextLoad(blue, nl);
+            st.BeginStroke(blue);
+            m = m && !st.hasRes && !st.hasPick;
+            m = m && st.NextLoad(green, nl) && MixerState3(nl, green);
+            st.BeginStroke(green);
+            m = m && st.hasRes && MixerState3(st.res, green) && st.amount == 1.0f;
+            st.amount = 0.1f;
+            st.hasPick = true;
+            st.EndStroke(green, false, true);
+            m = m && st.hasRes && MixerState3(st.res, green) && st.amount == 1.0f && st.hasPick;
+            st.EndStroke(green, true, true);
+            m = m && st.hasRes && MixerState3(st.res, green) && st.amount == 1.0f && !st.hasPick;
+            expect("parity: a new color loads the brush and the automatic options run after the stroke", m);
+            // On the canvas: a red layer, a wet brush with Clean on and Load off.
+            const int mx = doc->AddPaintLayer();
+            const float red[4] = { 1.0f, 0.0f, 0.0f };
+            doc->Deselect();
+            bool ok = doc->FillPixels(mx, red, 1.0f);
+            auto row = [&](const float* col, float yy, float out[3]) {
+               BrushEngine::Brush b;
+               b.mode = BrushEngine::kNormal;
+               b.size = 6.0f;
+               b.hardness = 1.0f;
+               b.spacing = 0.25f;
+               b.wet = 0.5f;
+               b.refill = 0.5f;
+               b.autoClean = true;
+               b.autoLoad = false;
+               std::copy(col, col + 3, b.color);
+               bool k = doc->BeginPaint(mx, 0, b, cx - 95.0f, yy, 1.0f);
+               if (k)
+               {
+                  for (int i = 1; i <= 19; i++)
+                     doc->PaintTo(cx - 95.0f + 10.0f * i, yy, 1.0f);
+                  doc->EndPaint();
+               }
+               return k && doc->Pick(cx, yy, out, 1, mx);
+            };
+            float c1[3] = {}, c2[3] = {}, c3[3] = {};
+            ok = ok && row(blue, cy - 10.0f, c1) && row(green, cy, c2) && row(green, cy + 10.0f, c3);
+            fprintf(stderr, "PROBE mixer load: %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f\n", c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0],
+                    c3[1], c3[2]);
+            expect("parity: with the automatic load off a new foreground loads at the next stroke",
+                   ok && c1[2] > 0.2f && c2[1] > 0.2f && c3[1] < 0.01f && c3[2] < 0.01f && c3[0] > 0.1f);
+            doc->RemoveLayer(mx);
+         }
+         // Smudge modes (PhotoCraft smudge_mode_tests): a drag from the left colour across the boundary into the right.
+         {
+            const float RED[3] = { 200 / 255.0f, 40 / 255.0f, 40 / 255.0f }, BLUE[3] = { 40 / 255.0f, 40 / 255.0f, 200 / 255.0f };
+            const float BLACK[3] = { 0, 0, 0 }, WHITE[3] = { 1, 1, 1 };
+            const int sm = doc->AddPaintLayer();
+            auto lumOf = [](const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; };
+            auto dragged = [&](const float* l, const float* r, int mode) {
+               doc->Deselect();
+               bool ok = doc->FillPixels(sm, r, 1.0f);
+               doc->SelectRect(0.0f, 0.0f, cx, (float)doc->Doc().h, 0, 0.0f, false);
+               ok = ok && doc->FillPixels(sm, l, 1.0f);
+               doc->Deselect();
+               BrushEngine::Brush b;
+               b.mode = BrushEngine::kSmudge;
+               b.size = 30.0f;
+               b.hardness = 0.5f;
+               b.opacity = b.flow = 1.0f;
+               b.smudgeMode = mode;
+               ok = ok && doc->BeginPaint(sm, 0, b, cx - 40.0f, cy, 1.0f);
+               if (ok)
+               {
+                  for (int k = 1; k <= 8; k++)
+                     doc->PaintTo(cx - 40.0f + 10.0f * k, cy, 1.0f);
+                  doc->EndPaint();
+               }
+               return ok;
+            };
+            const float xs[3] = { cx + 2.5f, cx + 10.5f, cx + 20.5f };
+            struct Row { float c[3][3]; };
+            auto sample = [&](const float* l, const float* r, int mode, Row& out) {
+               bool ok = dragged(l, r, mode);
+               for (int i = 0; i < 3 && ok; i++)
+                  ok = doc->Pick(xs[i], cy, out.c[i], 1, sm);
+               return ok;
+            };
+            Row n {}, dk {}, lt {};
+            bool ok = sample(RED, BLUE, 0, n) && sample(RED, BLUE, 1, dk) && sample(RED, BLUE, 2, lt);
+            bool minmax = ok, differs = false;
+            for (int i = 0; i < 3; i++)
+               for (int c = 0; c < 3; c++)
+               {
+                  minmax = minmax && dk.c[i][c] <= BLUE[c] + 0.02f && lt.c[i][c] >= BLUE[c] - 0.02f;
+                  differs = differs || std::fabs(dk.c[i][c] - n.c[i][c]) > 0.05f;
+               }
+            fprintf(stderr, "PROBE smudge darken/lighten: ok %d minmax %d differs %d dk %.2f %.2f %.2f lt %.2f %.2f %.2f\n", ok, minmax, differs, dk.c[0][0],
+                    dk.c[0][1], dk.c[0][2], lt.c[0][0], lt.c[0][1], lt.c[0][2]);
+            expect("parity: darken keeps the minimum and lighten the maximum", minmax && differs);
+            // Hue, Saturation and Color keep the blue's luminosity; Luminosity keeps a blue with equal red and green.
+            bool comp = ok;
+            Row hu {}, sa {}, co {}, lu {};
+            comp = comp && sample(RED, BLUE, 3, hu) && sample(RED, BLUE, 4, sa) && sample(RED, BLUE, 5, co) && sample(RED, BLUE, 6, lu);
+            for (int i = 0; i < 3 && comp; i++)
+            {
+               comp = std::fabs(lumOf(hu.c[i]) - lumOf(BLUE)) < 0.02f && std::fabs(lumOf(sa.c[i]) - lumOf(BLUE)) < 0.02f &&
+                      std::fabs(lumOf(co.c[i]) - lumOf(BLUE)) < 0.02f;
+               comp = comp && std::fabs(lu.c[i][0] - lu.c[i][1]) < 0.02f && lu.c[i][2] > lu.c[i][0];
+            }
+            expect("parity: component modes take one component from the smudged colour", comp);
+            // At the boundary: Hue and Color turn red at the blue's lightness, Saturation stays a blue, Luminosity a lighter
+            // blue (the reference's [170,10,10], [49,49,130], [70,70,230]); the trail's end and off the stroke stay blue.
+            float endC[3] = {}, offC[3] = {};
+            const bool ends = doc->Pick(cx + 75.5f, cy, endC, 1, sm) && doc->Pick(cx + 10.5f, cy - 40.0f, offC, 1, sm);
+            const float* h0 = hu.c[0];
+            const float* c0 = co.c[0];
+            const float* s0 = sa.c[0];
+            const float* l0 = lu.c[0];
+            const bool boundary = comp && ends && h0[0] > h0[2] + 0.2f && c0[0] > c0[2] + 0.2f && s0[2] > s0[0] + 0.1f && std::fabs(s0[0] - s0[1]) < 0.02f &&
+                                  l0[2] > l0[0] && lumOf(l0) > lumOf(BLUE) + 0.03f && std::fabs(endC[2] - BLUE[2]) < 0.02f && std::fabs(offC[2] - BLUE[2]) < 0.01f &&
+                                  std::fabs(offC[0] - BLUE[0]) < 0.01f;
+            fprintf(stderr, "PROBE smudge boundary: hue %.2f %.2f %.2f sat %.2f %.2f %.2f color %.2f %.2f %.2f lum %.2f %.2f %.2f\n", h0[0], h0[1], h0[2], s0[0],
+                    s0[1], s0[2], c0[0], c0[1], c0[2], l0[0], l0[1], l0[2]);
+            expect("parity: component modes match the reference at the boundary", boundary);
+            // Black into white: Lighten, Hue, Saturation and Color leave it; Darken and Luminosity give Normal's greys.
+            Row bn {}, tmp {};
+            bool bw = sample(BLACK, WHITE, 0, bn);
+            const bool normalMoved = bw && bn.c[0][0] < 0.9f;
+            for (int mode : { 2, 3, 4, 5 })
+            {
+               bw = bw && sample(BLACK, WHITE, mode, tmp);
+               for (int i = 0; i < 3 && bw; i++)
+                  bw = tmp.c[i][0] > 0.98f && tmp.c[i][1] > 0.98f && tmp.c[i][2] > 0.98f;
+            }
+            for (int mode : { 1, 6 })
+            {
+               bw = bw && sample(BLACK, WHITE, mode, tmp);
+               for (int i = 0; i < 3 && bw; i++)
+                  bw = std::fabs(tmp.c[i][0] - tmp.c[i][1]) < 0.02f && std::fabs(tmp.c[i][1] - tmp.c[i][2]) < 0.02f && std::fabs(tmp.c[i][0] - bn.c[i][0]) < 0.03f;
+            }
+            expect("parity: black into white changes only in normal darken and luminosity", bw && normalMoved);
+            // Smudge paints the surface as it goes, so the live stroke already shows the mode it commits.
+            {
+               dragged(RED, BLUE, 0);
+               BrushEngine::Brush b;
+               b.mode = BrushEngine::kSmudge;
+               b.size = 30.0f;
+               b.smudgeMode = 1;
+               b.spacing = 0.03f;   // several dabs over the short drag (the first dab only picks up)
+               int diff = 255;
+               bool changed = false;
+               // Where the earlier drag left red fading into blue, so Darken has something to keep.
+               const bool lv = liveVsCommit(sm, b, cx + 28.0f, cy, diff, changed);
+               fprintf(stderr, "PROBE smudge live: ok %d changed %d diff %d\n", lv, changed, diff);
+               expect("parity: the live stroke previews the mode", lv && changed && diff <= 2);
+            }
+            doc->RemoveLayer(sm);
+         }
+      }
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+   }
+   // Bucket with a pattern (ledger-gaps Block B): the region fills with the tile aligned to the document, a red bar
+   // bounds it, and a selection limits it. One undo step.
+   {
+      const size_t u0 = gUndoStack.size();
+      PushUndoCheckpoint("Bucket pattern test");
+      const int pl = doc->AddPaintLayer();
+      const float redC[3] = { 1, 0, 0 };
+      doc->SelectRect(100, 0, 120, (float)doc->Doc().h, Scene2DNode::kSelNew, 0, false);
+      doc->FillPixels(pl, redC, 1.0f);
+      doc->SelectRect(0, 0, 60, (float)doc->Doc().h, Scene2DNode::kSelNew, 0, false);
+      sPatternPick = 0;   // Checker: 8 px squares
+      UsePattern(doc);
+      const bool filled = doc->BucketPattern(pl, 10, 4.5f, 1.0f, 0, true, false, 1.0f);
+      std::vector<uint8_t> px;
+      int pw = 0, ph = 0;
+      const bool rd = doc->ReadPaint(pl, px, pw, ph) && pw == doc->Doc().w && px.size() >= (size_t)pw * ph * 4;
+      auto at = [&](int x, int y) { return &px[((size_t)(ph - 1 - y) * pw + x) * 4]; };
+      expect("Bucket pattern: the region takes the tile, aligned to the document",
+             filled && rd && at(4, 4)[3] == 255 && at(12, 4)[3] == 255 && std::abs((int)at(4, 4)[0] - (int)at(12, 4)[0]) > 200);
+      expect("Bucket pattern: the selection limits the fill", rd && at(80, 4)[3] == 0);
+      expect("Bucket pattern: the red bar is left alone", rd && at(110, 4)[0] == 255 && at(110, 4)[1] == 0);
+      doc->Deselect();
+      expect("Bucket pattern: with no pattern loaded or a bad layer it is refused", !doc->BucketPattern(99999, 10, 4.5f, 1.0f, 0, true, false, 1.0f));
+      while (gUndoStack.size() > u0)
+         Undo();
+      doc = FindDoc();
+      if (doc == nullptr)
+         return fails;
+      doc->Layers();
+   }
+   // Saved brush presets (ledger-gaps Block B): save appends at the end, the text round-trips, and previous / next
+   // walk the built-in presets then the saved ones, wrapping.
+   {
+      {
+         std::set<std::string> names;
+         bool grouped = !BrushEngine::Presets().empty();
+         for (const BrushEngine::Preset& p : BrushEngine::Presets())
+            grouped = grouped && p.group != nullptr && p.group[0] != 0 && names.insert(p.name).second;
+         expect("Presets: built-ins are grouped and unique", grouped);
+      }
+      const std::vector<UserPreset> keep = sUserPresets;
+      const int keepPick = sUserPick, keepPickE = sUserPickErase, keepPreset = sBrushPreset, toolWas = sTool;
+      const BrushEngine::Brush keepBrush = sBrush;
+      sUserLoaded = true;
+      sUserPresets.clear();
+      sBrush.size = 37.0f;
+      const int first = SaveUserPreset(sBrush, false);
+      sBrush.size = 55.0f;
+      const int second = SaveUserPreset(sBrush, false);
+      expect("Presets: save appends at the end", first == 0 && second == 1 && sUserPresets[1].name == "Brush 2");
+      sUserPresets[0].brush.hardness = 0.25f;
+      ParseUserPresets(UserPresetText());
+      expect("Presets: saved presets round-trip", sUserPresets.size() == 2 && sUserPresets[0].brush.size == 37.0f &&
+                                                  sUserPresets[0].brush.hardness == 0.25f && sUserPresets[1].name == "Brush 2");
+      sTool = kBrush;
+      sUserPick = 1;
+      sBrushPreset = -1;
+      StepPreset(1);
+      expect("Presets: next brush wraps from the last saved to the first built-in", sUserPick == -1 && sBrushPreset >= 0);
+      StepPreset(-1);
+      expect("Presets: previous brush wraps back to the last saved", sUserPick == 1 && sBrush.size == 55.0f);
+      {
+         // Capture boxes (PhotoCraft presets_save_captures_size_tool_settings_and_color_as_asked).
+         sUserPresets.clear();
+         const float fgWas[3] = { sFg[0], sFg[1], sFg[2] };
+         sBrush.size = 40.0f;
+         sBrush.opacity = 0.5f;
+         sBrush.flow = 0.25f;
+         sBrush.mode = BrushEngine::kMultiply;
+         sBrush.pressureSize = false;
+         sFg[0] = 1.0f, sFg[1] = 0.0f, sFg[2] = 0.0f;
+         sSaveCapSize = sSaveCapTool = true, sSaveCapColour = false;
+         const int legacy = SaveUserPreset(sBrush, false);
+         sSaveCapSize = sSaveCapTool = false;
+         const int bare = SaveUserPreset(sBrush, false);
+         sSaveCapSize = sSaveCapTool = true, sSaveCapColour = true;
+         const int red = SaveUserPreset(sBrush, false);
+         sSaveCapColour = false;
+         ParseUserPresets(UserPresetText());   // the boxes survive a reload
+         auto other = [&]() {
+            sBrush.size = 9.0f;
+            sBrush.opacity = 1.0f;
+            sBrush.flow = 1.0f;
+            sBrush.mode = BrushEngine::kNormal;
+            sBrush.pressureSize = true;
+            sFg[0] = 0.0f, sFg[1] = 0.0f, sFg[2] = 1.0f;
+         };
+         other();
+         PickUserPreset(legacy, sBrush);
+         const bool all = sBrush.size == 40.0f && sBrush.opacity == 0.5f && sBrush.flow == 0.25f && sBrush.mode == BrushEngine::kMultiply &&
+                          !sBrush.pressureSize && sFg[2] == 1.0f;
+         other();
+         PickUserPreset(bare, sBrush);
+         const bool own = sBrush.size == 9.0f && sBrush.opacity == 1.0f && sBrush.flow == 1.0f && sBrush.mode == BrushEngine::kNormal &&
+                          sBrush.pressureSize;
+         other();
+         PickUserPreset(red, sBrush);
+         const bool colour = sFg[0] == 1.0f && sFg[2] == 0.0f && sBrush.size == 40.0f;
+         std::copy(fgWas, fgWas + 3, sFg);
+         fprintf(stderr, "PROBE preset captures: all %d own %d colour %d\n", (int)all, (int)own, (int)colour);
+         expect("parity: presets save captures size tool settings and color as asked", all && own && colour);
+         // Every built-in round-trips through the saved text, and every painting one paints.
+         bool trip = true, paints = true;
+         std::string bad;
+         for (const auto& p : BrushEngine::Presets())
+         {
+            sUserPresets.clear();
+            sUserPresets.push_back({ p.name, p.brush, p.brush.mode == BrushEngine::kErase });
+            const std::string text = UserPresetText();
+            ParseUserPresets(text);
+            BrushEngine::Brush a = p.brush, b = sUserPresets.empty() ? BrushEngine::Brush() : sUserPresets[0].brush;
+            std::vector<float> va, vb;
+            std::vector<std::string> names;
+            BrushFields(a, [&](const char* n, float* v, int c) { va.insert(va.end(), v, v + c); names.insert(names.end(), (size_t)c, n); });
+            BrushFields(b, [&](const char*, float* v, int c) { vb.insert(vb.end(), v, v + c); });
+            bool same = sUserPresets.size() == 1 && sUserPresets[0].name == p.name && va.size() == vb.size();
+            std::string field;
+            for (size_t k = 0; same && k < va.size(); k++)
+            {
+               same = std::fabs(va[k] - vb[k]) <= 1e-4f * std::max(1.0f, std::fabs(va[k]));
+               if (!same)
+                  field = names[k] + " " + std::to_string(va[k]) + " -> " + std::to_string(vb[k]);
+            }
+            if (!same && bad.empty())
+               bad = std::string(p.name) + (field.empty() ? "" : " (" + field + ")");
+            trip = trip && same;
+            if (p.brush.mode == BrushEngine::kNormal && doc != nullptr)
+            {
+               const int pl = doc->AddPaintLayer();
+               BrushEngine::Brush pb = p.brush;
+               pb.color[0] = pb.color[1] = pb.color[2] = 0.2f;
+               const float py = doc->Doc().h * 0.5f, px0 = doc->Doc().w * 0.25f;
+               bool any = false;
+               if (doc->BeginPaint(pl, 0, pb, px0, py, 0.8f))
+               {
+                  for (int k = 1; k < 20; k++)
+                     doc->PaintTo(px0 + k * 8.0f, py, 0.8f);
+                  doc->EndPaint();
+                  float c[3] = {};
+                  for (int k = 0; k < 20 && !any; k++)
+                     any = doc->Pick(px0 + k * 8.0f, py, c, 9, pl);
+               }
+               if (!any && bad.empty())
+                  bad = std::string(p.name) + " (paints nothing)";
+               paints = paints && any;
+               doc->RemoveLayer(pl);
+            }
+         }
+         fprintf(stderr, "PROBE presets round trip: trip %d paints %d first bad '%s'\n", (int)trip, (int)paints, bad.c_str());
+         expect("parity: presets render and round trip", trip && paints);
+      }
+      sUserPresets = keep;
+      sUserPick = keepPick;
+      sUserPickErase = keepPickE;
+      sBrushPreset = keepPreset;
+      sBrush = keepBrush;
+      sTool = toolWas;
    }
    // H7 one source, many outputs: the still export and the Output node (which also feeds the loop render and a live
    // show) read the document's own frame; the written PNG holds exactly the live pixels.
@@ -16909,7 +31413,7 @@ namespace
                                                "Pen", "Node", "Shape", "Text", "Gradient", "Clone", "Heal", "Blur", "Sharpen", "Dodge", "Burn",
                                                "Sponge", "Median", "UndoBrush", "ColourReplace", "PaintMixer", "BgErase", "FloodErase",
                                                "SelBrush", "ObjectSel", "RedEye", "Blemish", "Patch", "Inpaint", "MeshWarp", "Perspective",
-                                               "StylePick", "Measure" };
+                                               "StylePick", "Measure", "ContentMove" };
    uint64_t sAuditDoc = 0;
    int sAuditIds[kAuditKinds - 1] = {};
    int sAuditState = -1;
@@ -16986,6 +31490,7 @@ std::string View2DAuditState(int i)
    if (doc == nullptr || i < 0 || i >= View2DAuditStateCount())
       return std::string();
    sAuditState = i;
+   sAuditFrozen = true;
    sSideOpen = true;
    sOp = Op();
    sRename = 0;
@@ -17261,7 +31766,7 @@ std::string View2DAuditRanges()
       };
       if (bad("opacity", l.opacity, 0, 1) || bad("fill", l.fill, 0, 1) || bad("x", l.x, -1e6f, 1e6f) || bad("y", l.y, -1e6f, 1e6f) ||
           bad("scale x", l.sx, -1e4f, 1e4f) || bad("scale y", l.sy, -1e4f, 1e4f) || bad("angle", l.angle, -1e6f, 1e6f) ||
-          bad("mask density", l.maskDensity, 0, 1))
+          bad("mask density", l.maskDensity, 0, 1) || bad("vector mask density", l.vmaskDensity, 0, 1))
          return buf;
       for (int f = 0; f < Scene2DNode::kFxCount; f++)
          if (bad("fx opacity", l.fx[f].c[3], 0, 1) || bad("fx size", l.fx[f].size, 0, 1e4f) || bad("fx spread", l.fx[f].spread, 0, 1))
@@ -17284,7 +31789,7 @@ std::string View2DAuditRanges()
 }
 
 // Puts the panel back as the current state had it (a poke may have changed the tool, tab or selection).
-void View2DAuditEnd() { sAuditState = -1; }
+void View2DAuditEnd() { sAuditState = -1; sAuditFrozen = false; }
 
 void View2DAuditRestore()
 {
@@ -17344,7 +31849,7 @@ bool View2DJourneySetup(const std::string& line, std::string* err)
       sTab = 0;
       gView2DDock = 0;
       gPianoRollOpen = false;   // a journey that opened it must not take the next journey's keys
-      sEditMask = false;        // a journey that added a mask left mask editing on; the next one paints the layer
+      sEditMask = sEditFxMask = false;        // a journey that added a mask left mask editing on; the next one paints the layer
       sTextEdit = 0;
       return true;
    }
@@ -17581,10 +32086,10 @@ std::string View2DJourneyQuery(const std::string& q)
       if (sMeshId == 0)
          return "none";
       float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
-      for (int k = 0; k < 16; k++)
+      for (int k = 0; k < sMeshG.Count(); k++)
       {
-         lo[0] = std::min(lo[0], sMeshPts[k * 2]), lo[1] = std::min(lo[1], sMeshPts[k * 2 + 1]);
-         hi[0] = std::max(hi[0], sMeshPts[k * 2]), hi[1] = std::max(hi[1], sMeshPts[k * 2 + 1]);
+         lo[0] = std::min(lo[0], sMeshG.pts[k * 2]), lo[1] = std::min(lo[1], sMeshG.pts[k * 2 + 1]);
+         hi[0] = std::max(hi[0], sMeshG.pts[k * 2]), hi[1] = std::max(hi[1], sMeshG.pts[k * 2 + 1]);
       }
       char b[96];
       std::snprintf(b, sizeof b, "%s %s %s %s", UiFmt::F0(lo[0]).c, UiFmt::F0(lo[1]).c, UiFmt::F0(hi[0]).c, UiFmt::F0(hi[1]).c);
@@ -18132,7 +32637,7 @@ int View2DAffinityAb(const char* dir)
       doc->Commit();
       SelectOnly(l.id);
       doc->CookIfNeeded(++frame);
-      sEditMask = false;
+      sEditMask = sEditFxMask = false;
       doc->quickMask = false;
       const bool ran = op.run(doc, Active(doc) != nullptr ? Active(doc)->id : 0);
       doc->Deselect();

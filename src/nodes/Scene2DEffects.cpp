@@ -11,11 +11,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
 #include "BlendModes.h"
 #include "platform/AppPaths.h"
+#include "app/graph/NodeParams.h"
 
 const char* const Scene2DNode::kEffBlendNames[5] = { "Normal", "Multiply", "Screen", "Overlay", "Luminosity" };
 
@@ -442,7 +444,22 @@ void Scene2DNode::DrawEffects(const Layer& l, int depth, int frameId, float opac
       m->CookIfNeeded(frameId);
       if (const unsigned mt = m->GetOutputTexture())
          if (cur != orig && EffMix(ping, orig, cur, mt, 1.0f, 0, false))
+         {
             cur = mEff[ping].tex;
+            ping ^= 1;
+         }
+   }
+   // The painted filter mask: black brings the layer back as it was, white keeps the effects (live while painted).
+   if (l.HasFilterMask() && cur != orig)
+   {
+      auto it = mFxMasks.find(l.id);
+      if (it != mFxMasks.end() && it->second.fbo.tex != 0)
+      {
+         const bool live = mStroke.Active() && mPaintId == l.id && mPaintTarget == 3;
+         const unsigned mt = live ? mStroke.DisplayTexture(it->second.fbo) : it->second.fbo.tex;
+         if (EffMix(ping, orig, cur, mt, 1.0f, 0, false))
+            cur = mEff[ping].tex;
+      }
    }
    PassArgs a;
    a.bif = l.HasBlendIf() ? &l : nullptr;
@@ -461,11 +478,129 @@ void Scene2DNode::DrawEffects(const Layer& l, int depth, int frameId, float opac
 
 // ---- colour lookup, shadows / highlights -----------------------------------------------------------------
 
+// Lustre / Autodesk .3dl: an optional "Mesh <inBits> <outBits>" line gives the edge (2^inBits + 1) and the output
+// range (2^outBits - 1); otherwise the first number row is the input shaper (its count is the edge) and the range is
+// the smallest 2^k - 1 that holds every code. Rows run red slowest, blue fastest, so they are reordered to red fastest.
+static bool Read3dl(std::istream& f, int& size, std::vector<float>& rgb)
+{
+   size = 0;
+   rgb.clear();
+   int meshOut = 0;
+   bool shaper = false;
+   std::vector<int> codes;
+   std::string line;
+   while (std::getline(f, line))
+   {
+      const size_t a = line.find_first_not_of(" \t\r");
+      if (a == std::string::npos || line[a] == '#')
+         continue;
+      std::istringstream s(line.substr(a));
+      if (line.compare(a, 4, "Mesh") == 0)
+      {
+         std::string k;
+         int inBits = 0;
+         s >> k >> inBits >> meshOut;
+         if (inBits > 0 && inBits < 8)
+            size = (1 << inBits) + 1;
+         continue;
+      }
+      const size_t tokEnd = line.find_first_of(" \t\r", a);
+      const std::string tok = line.substr(a, tokEnd == std::string::npos ? std::string::npos : tokEnd - a);
+      if (tok.find_first_not_of("0123456789") != std::string::npos)
+         continue;   // 3DMESH (starts with a digit), LUT8, gamma lines: only rows of plain codes are data
+      std::vector<int> v;
+      int x = 0;
+      while (s >> x)
+         v.push_back(x);
+      if (!shaper)
+      {
+         shaper = true;   // the input shaper row (never a node, even when it holds three codes): its count is the
+         if (size == 0)   // edge unless a Mesh line already gave it
+            size = (int)v.size();
+         continue;
+      }
+      if (v.size() == 3)
+         codes.insert(codes.end(), v.begin(), v.end());
+   }
+   if (size < 2 || size > 128 || codes.size() != (size_t)size * size * size * 3)
+      return false;
+   float range = 0;
+   if (meshOut > 0 && meshOut <= 16)
+      range = (float)((1 << meshOut) - 1);
+   else
+   {
+      int hi = 0;
+      for (int c : codes)
+         hi = std::max(hi, c);
+      for (int bits : { 8, 10, 12, 14, 16 })
+         if (hi <= (1 << bits) - 1)
+         {
+            range = (float)((1 << bits) - 1);
+            break;
+         }
+      if (range == 0)
+         return false;
+   }
+   rgb.assign(codes.size(), 0.0f);
+   for (int r = 0; r < size; ++r)
+      for (int g = 0; g < size; ++g)
+         for (int b = 0; b < size; ++b)
+         {
+            const size_t from = (((size_t)r * size + g) * size + b) * 3, to = (((size_t)b * size + g) * size + r) * 3;
+            for (int c = 0; c < 3; ++c)
+               rgb[to + c] = (float)codes[from + c] / range;
+         }
+   return true;
+}
+
+static bool LowerEndsWith(const std::string& s, const char* ext)
+{
+   const size_t n = std::strlen(ext);
+   if (s.size() < n)
+      return false;
+   for (size_t i = 0; i < n; ++i)
+      if (std::tolower((unsigned char)s[s.size() - n + i]) != ext[i])
+         return false;
+   return true;
+}
+
+std::vector<std::pair<std::string, std::string>> Scene2DNode::FolderLuts(const std::string& dir)
+{
+   std::vector<std::pair<std::string, std::string>> out;
+   if (dir.empty())
+      return out;
+   std::error_code ec;
+   std::filesystem::directory_iterator it(AppPaths::FsPath(dir), ec), end;
+   for (; !ec && it != end; it.increment(ec))
+   {
+      const std::string name = it->path().filename().u8string();
+      if (name.empty() || name[0] == '.' || !(LowerEndsWith(name, ".cube") || LowerEndsWith(name, ".3dl")))
+         continue;
+      std::error_code e2;
+      if (!std::filesystem::is_regular_file(it->path(), e2))   // follows links; folders named x.cube are not LUTs
+         continue;
+      const auto bytes = std::filesystem::file_size(it->path(), e2);
+      if (e2 || bytes > params::view2d::kFolderLutMaxBytes)
+         continue;
+      out.emplace_back(name, it->path().u8string());
+   }
+   std::sort(out.begin(), out.end(), [](const auto& a, const auto& b)
+   {
+      std::string x = a.first, y = b.first;
+      for (char& c : x) c = (char)std::tolower((unsigned char)c);
+      for (char& c : y) c = (char)std::tolower((unsigned char)c);
+      return x < y;
+   });
+   return out;
+}
+
 bool Scene2DNode::ReadCube(const std::string& path, int& size, std::vector<float>& rgb)
 {
    std::ifstream f(AppPaths::FsPath(path));
    if (!f)
       return false;
+   if (LowerEndsWith(path, ".3dl"))
+      return Read3dl(f, size, rgb);
    size = 0;
    rgb.clear();
    std::string line;
@@ -840,12 +975,52 @@ namespace
          out.insert(out.end(), { c[(size_t)(n - 1) * 2], c[(size_t)(n - 1) * 2 + 1] });
       c = std::move(out);
    }
-   // Puts a point at (x, y): the one already near x moves, else a new one goes in (16 at most).
+   // A black (or white) point picked past the room the curve keeps (x beyond `limit`): the end point cannot move
+   // there without collapsing the points, so every point at or above the one just under x (at or below the one just
+   // over it, for white) goes to the end's output instead; the point positions stay (PhotoCraft's endpoint fallback,
+   // adjust_params, Apache 2.0). Inside the room it is SetCurveEnd.
+   void PickCurveEnd(std::vector<float>& c, bool white, float x, float limit)
+   {
+      if (c.size() < 4)
+         c = { 0.0f, 0.0f, 1.0f, 1.0f };
+      const float y = white ? 1.0f : 0.0f;
+      if (white ? x >= limit : x <= limit)
+      {
+         SetCurveEnd(c, white, white ? std::min(x, 1.0f) : std::max(x, 0.0f), y);
+         return;
+      }
+      const int n = (int)c.size() / 2;
+      int below = 0, above = n - 1;
+      for (int i = 0; i < n; i++)
+      {
+         if (c[(size_t)i * 2] <= x)
+            below = i;
+         if (c[(size_t)(n - 1 - i) * 2] >= x)
+            above = n - 1 - i;
+      }
+      for (int i = 0; i < n; i++)
+         if (white ? i <= above : i >= below)
+            c[(size_t)i * 2 + 1] = y;
+      std::fprintf(stderr, "PROBE curve end fallback: %s at %.4f, %d points kept\n", white ? "white" : "black", x, n);
+   }
+   // Puts a point at (x, y): the one already near x moves, else a new one goes in (16 at most). Two points closer than
+   // the room a new one needs either side of x become a plateau at y instead, so none moves into the other
+   // (PhotoCraft's grey-point fallback).
    void SetCurveMid(std::vector<float>& c, float x, float y)
    {
       const int n = (int)c.size() / 2;
       if (n < 2)
          return;
+      for (int i = 0; i + 1 < n; i++)
+      {
+         const float a = c[(size_t)i * 2], b = c[(size_t)(i + 1) * 2];
+         if (a <= x && x <= b && b - a < 2.0f * kPointGap && i > 0 && i + 1 < n - 1)
+         {
+            c[(size_t)i * 2 + 1] = c[(size_t)(i + 1) * 2 + 1] = y;
+            std::fprintf(stderr, "PROBE curve grey fallback: plateau %.4f..%.4f at %.4f\n", a, b, y);
+            return;
+         }
+      }
       for (int i = 1; i < n - 1; i++)
          if (std::fabs(c[(size_t)i * 2] - x) < kPointGap * 1.5f)
          {
@@ -917,25 +1092,31 @@ void Scene2DNode::WhiteBalanceFromPick(const float disp[3], float amt, float& te
    tint = bti;
 }
 
-void Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], float levelsCh[3][4], std::vector<float>& adjP,
-                                std::vector<float>& curve, std::vector<float> curveCh[3], const float disp[3], int point)
+bool Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], float levelsCh[3][4], std::vector<float>& adjP,
+                                std::vector<float>& curve, std::vector<float> curveCh[3], const float disp[3], int point, bool isInput)
 {
-   // The picked pixel already has the adjustment on it: each channel's forward map is run backwards to the colour
-   // that went in, and the point is set from that (Photoshop's eyedroppers act on the colour before the adjustment).
+   if ((adjType != kAdjLevels && adjType != kAdjCurves) || point < 1 || point > 3 || !std::isfinite(disp[0]) ||
+       !std::isfinite(disp[1]) || !std::isfinite(disp[2]))
+   {
+      std::fprintf(stderr, "PROBE point from pick refused: type %d point %d\n", adjType, point);
+      return false;
+   }
+   // The picked pixel already has the adjustment on it (unless isInput: it was read under the adjustment): each
+   // channel's forward map is run backwards to the colour that went in, and the point is set from that (Photoshop's eyedroppers act on the colour before the adjustment).
    const std::vector<float> def = AdjParamDefault(adjType);
    for (size_t i = adjP.size(); i < def.size(); i++)
       adjP.push_back(def[i]);
    if (adjType == kAdjLevels)
    {
       if (adjP.size() < 3)
-         return;
+         return false;
       float e[3], o[3];
       for (int ch = 0; ch < 3; ch++)
       {
          const float* C = levelsCh[ch];
          const float g = adjP[(size_t)ch];
          auto f = [&](float v) { return LevelsStage(C, g, LevelsStage(levels, adjAmt, v)); };
-         const float pre = InvertMonotone(f, disp[ch]);
+         const float pre = isInput ? std::clamp(disp[ch], 0.0f, 1.0f) : InvertMonotone(f, disp[ch]);
          e[ch] = LevelsStage(levels, adjAmt, pre);   // what reaches the channel's own levels
          o[ch] = f(pre);
       }
@@ -960,10 +1141,8 @@ void Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], floa
             adjP[(size_t)ch] = 0.5f * (lo + hi);
          }
       }
-      return;
+      return true;
    }
-   if (adjType != kAdjCurves)
-      return;
    const bool lumaOnly = !adjP.empty() && adjP[0] > 0.5f;
    const float amt = std::clamp(adjAmt, 0.0f, 1.0f);
    float master[256];
@@ -971,12 +1150,18 @@ void Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], floa
    const float lo = 0.05f, hi = 0.95f;   // a black / white / grey point's x stays this far inside the curve
    if (lumaOnly)
    {
-      const float pre = InvertMonotone([&](float v) { return v + (LutAt(master, v) - v) * amt; }, Luma709(disp));
+      const float pre = isInput ? std::clamp(Luma709(disp), 0.0f, 1.0f)
+                             : InvertMonotone([&](float v) { return v + (LutAt(master, v) - v) * amt; }, Luma709(disp));
+      if (point == 2)
+      {
+         std::fprintf(stderr, "PROBE point from pick refused: a grey point on a luma-only curve\n");
+         return false;   // a neutral grey means nothing on luma alone
+      }
       if (point == 1)
-         SetCurveEnd(curve, false, std::clamp(pre, 0.0f, hi), 0.0f);
-      else if (point == 3)
-         SetCurveEnd(curve, true, std::clamp(pre, lo, 1.0f), 1.0f);
-      return;   // a neutral grey means nothing on luma alone
+         PickCurveEnd(curve, false, pre, hi);
+      else
+         PickCurveEnd(curve, true, pre, lo);
+      return true;
    }
    float e[3], o[3];
    for (int ch = 0; ch < 3; ch++)
@@ -984,7 +1169,7 @@ void Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], floa
       float chLut[256];
       CurveLut(curveCh[ch], chLut, 256);
       auto f = [&](float v) { return v + (LutAt(chLut, LutAt(master, v)) - v) * amt; };
-      const float pre = InvertMonotone(f, disp[ch]);
+      const float pre = isInput ? std::clamp(disp[ch], 0.0f, 1.0f) : InvertMonotone(f, disp[ch]);
       e[ch] = LutAt(master, pre);   // what reaches the channel's own curve
       o[ch] = f(pre);
    }
@@ -992,10 +1177,11 @@ void Scene2DNode::PointFromPick(int adjType, float adjAmt, float levels[4], floa
    for (int ch = 0; ch < 3; ch++)
    {
       if (point == 1)
-         SetCurveEnd(curveCh[ch], false, std::clamp(e[ch], 0.0f, hi), 0.0f);
+         PickCurveEnd(curveCh[ch], false, e[ch], hi);
       else if (point == 3)
-         SetCurveEnd(curveCh[ch], true, std::clamp(e[ch], lo, 1.0f), 1.0f);
+         PickCurveEnd(curveCh[ch], true, e[ch], lo);
       else
          SetCurveMid(curveCh[ch], std::clamp(e[ch], lo, hi), target);
    }
+   return true;
 }

@@ -1,5 +1,7 @@
 #include "Scene2DNode.h"
+#include "app/graph/NodeParams.h"
 #include <map>
+#include <set>
 
 #include "gl3.h"
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include "Modulation.h"
 #include "NodeViewport.h"
 #include "TileStore.h"
+#include "core/ml/AiSelect.h"
 
 std::function<INode*(uint64_t)> Scene2DNode::ResolveUid;
 std::function<bool(uint64_t, float&, float&)> Scene2DNode::NodeViewOf;
@@ -26,7 +29,8 @@ const char* Scene2DNode::AdjName(int type)
                                                  "Levels", "Curves", "Colour Balance", "Vibrance", "Selective Colour",
                                                  "Channel Mixer", "Black & White", "Photo Filter", "Shadows / Highlights",
                                                  "Colour Lookup", "White Balance", "Split Toning", "Recolour", "Normals",
-                                                 "Tone Compression", "Tone Stretch", "Noise & Grain", "Procedural Texture" };
+                                                 "Tone Compression", "Tone Stretch", "Noise & Grain", "Procedural Texture",
+                                                 "Lens Blur" };
    return kNames[std::clamp(type, 0, kAdjCount - 1)];
 }
 
@@ -35,7 +39,7 @@ const char* Scene2DNode::AdjGroup(int type)
    switch (type)
    {
    case kAdjPixelate: case kAdjHalftone: case kAdjDither: case kAdjThreshold: case kAdjPosterize:
-   case kAdjNoise: case kAdjTexture: return "Stylize";
+   case kAdjNoise: case kAdjTexture: case kAdjLensBlur: return "Stylize";
    case kAdjGradientMap: case kAdjHue: case kAdjSaturation: case kAdjColorBalance: case kAdjVibrance: case kAdjSelective:
    case kAdjMixer: case kAdjBlackWhite: case kAdjPhotoFilter: case kAdjLookup: case kAdjInvert: case kAdjWhiteBalance:
    case kAdjSplitToning: case kAdjRecolour: return "Colour";
@@ -52,7 +56,7 @@ int Scene2DNode::AdjParamCount(int type)
    case kAdjThreshold: return 1;
    case kAdjPosterize: return 1;
    case kAdjBrightness: return 1;
-   case kAdjHue: return 3;
+   case kAdjHue: return 3 + 6 * kHueRangeStride;
    case kAdjExposure: return 2;
    case kAdjLevels: return 3;
    case kAdjCurves: return 1;
@@ -70,8 +74,69 @@ int Scene2DNode::AdjParamCount(int type)
    case kAdjToneStretch: return 3;
    case kAdjNoise: return 6;
    case kAdjTexture: return 8;
+   case kAdjLensBlur: return 3;
    default: return 0;
    }
+}
+
+// Hue/Saturation ranges (PhotoCraft doc/adjust.rs HueRange, MIT/Apache-2.0): how much a hue (deg) belongs to a range,
+// measured from the range's start so the wrap-around reds work.
+float Scene2DNode::HueRangeWeight(const float* b, float deg)
+{
+   if (!(std::isfinite(b[0]) && std::isfinite(deg)))
+      return 0.0f;
+   auto rel = [&](float x) { return std::isfinite(x) ? x - b[0] - 360.0f * std::floor((x - b[0]) / 360.0f) : 0.0f; };
+   const float lo = rel(b[1]), hi = std::max(rel(b[2]), lo), end = std::max(rel(b[3]), hi), h = rel(deg);
+   if (h <= lo)
+      return lo <= 0.0f ? 1.0f : h / lo;
+   if (h <= hi)
+      return 1.0f;
+   if (h <= end)
+      return end <= hi ? 1.0f : (end - h) / (end - hi);
+   return 0.0f;
+}
+
+// Four range sliders made increasing, within one turn, centre in -30..330 (the default reds are -45 -15 15 45).
+void Scene2DNode::CanonicalHueBounds(float* b)
+{
+   if (!(std::isfinite(b[0]) && std::isfinite(b[1]) && std::isfinite(b[2]) && std::isfinite(b[3])))
+   {
+      b[0] = -45.0f; b[1] = -15.0f; b[2] = 15.0f; b[3] = 45.0f;
+      return;
+   }
+   auto wrap = [](float x) { return x - 360.0f * std::floor(x / 360.0f); };
+   float o[4] = { b[0], 0, 0, 0 };
+   for (int k = 1; k < 4; k++)
+      o[k] = std::min(o[k - 1] + wrap(b[k] - o[k - 1]), o[0] + 359.0f);
+   const float centre = (o[1] + o[2]) * 0.5f, shift = wrap(centre + 30.0f) - 30.0f - centre;
+   for (int k = 0; k < 4; k++)
+      b[k] = o[k] + shift;
+}
+
+// The six ranges as three 256-tap hue tables (hue shift deg, saturation, lightness), sampled at hue k / 255 turns;
+// ranges add up where they overlap. False when every range is neutral.
+bool Scene2DNode::HueRangeTables(const std::vector<float>& p, float* out)
+{
+   bool any = false;
+   std::fill(out, out + 768, 0.0f);
+   for (int r = 0; r < 6; r++)
+   {
+      const size_t at = (size_t)(kHueRangeBase + r * kHueRangeStride);
+      if (at + kHueRangeStride > p.size())
+         break;
+      const float hue = p[at], sat = p[at + 1], light = p[at + 2];
+      if (hue == 0.0f && sat == 0.0f && light == 0.0f)
+         continue;
+      any = true;
+      for (int k = 0; k < 256; k++)
+      {
+         const float w = HueRangeWeight(&p[at + 3], k / 255.0f * 360.0f);
+         out[k] += w * hue;
+         out[256 + k] += w * sat;
+         out[512 + k] += w * light;
+      }
+   }
+   return any;
 }
 
 std::vector<float> Scene2DNode::AdjParamDefault(int type)
@@ -84,7 +149,18 @@ std::vector<float> Scene2DNode::AdjParamDefault(int type)
    else if (type == kAdjBrightness)
       p = { 0.0f };                // 0 = modern non-clipping curve, 1 = legacy linear
    else if (type == kAdjHue)
-      p = { 0.0f, 0.0f, 0.0f };    // saturation delta, lightness delta, hue range (0 master, 1..6 R/Y/G/C/B/M)
+   {
+      // saturation delta, lightness delta, legacy hue range (0 master; 1..6 R/Y/G/C/B/M kept for old documents), then
+      // Photoshop's six ranges, each hue (deg), saturation, lightness (-1..1) and four bounds (deg), fully on for 30
+      // degrees about the centre, fading over 30 each side.
+      p.assign((size_t)AdjParamCount(type), 0.0f);
+      for (int r = 0; r < 6; r++)
+      {
+         const float c = 60.0f * r;
+         float* b = &p[(size_t)(kHueRangeBase + r * kHueRangeStride + 3)];
+         b[0] = c - 45.0f; b[1] = c - 15.0f; b[2] = c + 15.0f; b[3] = c + 45.0f;
+      }
+   }
    else if (type == kAdjExposure)
       p = { 0.0f, 1.0f };          // offset, gamma
    else if (type == kAdjLevels)
@@ -115,6 +191,8 @@ std::vector<float> Scene2DNode::AdjParamDefault(int type)
       p = { 2.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.25f };   // mode (Film Grain), size, mono, blend (Soft), seed, clump
    else if (type == kAdjTexture)
       p = { 2.0f, 8.0f, 4.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f };   // pattern (fBm Clouds), scale, octaves, detail, warp, seed, blend (Overlay), invert
+   else if (type == kAdjLensBlur)
+      p = { 0.85f, 0.1f, 0.0f };   // focus depth (0 far .. 1 near), in-focus band, iris (0 disc, 1 hexagon)
    return p;
 }
 
@@ -122,7 +200,7 @@ float Scene2DNode::AdjDefault(int type)
 {
    static const float kDef[kAdjCount] = { 16.0f, 10.0f, 3.0f, 0.5f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f,
                                           1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 0.25f, 30.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-                                          0.25f, 0.5f };
+                                          0.25f, 0.5f, 12.0f };
    return kDef[std::clamp(type, 0, kAdjCount - 1)];
 }
 
@@ -130,10 +208,10 @@ void Scene2DNode::AdjRange(int type, float& lo, float& hi)
 {
    static const float kLo[kAdjCount] = { 1.0f, 2.0f, 2.0f, 0.0f, 0.0f, 2.0f, -1.0f, -1.0f, -180.0f, 0.0f, -4.0f, 0.0f, 0.1f, 0.0f,
                                          0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                                         0.0f, 0.0f };
+                                         0.0f, 0.0f, 0.0f };
    static const float kHi[kAdjCount] = { 256.0f, 128.0f, 16.0f, 1.0f, 1.0f, 32.0f, 1.0f, 1.0f, 180.0f, 2.0f, 4.0f, 1.0f, 4.0f, 1.0f,
                                          1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 200.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-                                         1.0f, 1.0f };
+                                         1.0f, 1.0f, 100.0f };
    const int t = std::clamp(type, 0, kAdjCount - 1);
    lo = kLo[t];
    hi = kHi[t];
@@ -605,6 +683,8 @@ namespace
             "uniform vec4 uColA;\n"
             "uniform vec4 uColB;\n"
             "uniform float uFillAngle;\n"
+            "uniform float uFillScale;\n"
+            "uniform vec2 uFillOff;\n"
             "uniform float uFillNoise;\n"
             "uniform float uGamma;\n"
             + std::string(Scene2DNode::kStopGlsl) +
@@ -613,6 +693,7 @@ namespace
             "uniform sampler2D uVMask;\n"
             "uniform int uHasVMask;\n"
             "uniform int uVMaskInv;\n"
+            "uniform float uVMaskDensity;\n"
             "uniform sampler2D uGeoDepth;\n"
             "uniform int uHasGeoDepth;\n"
             "uniform vec2 uGeoNF;\n"
@@ -626,25 +707,48 @@ namespace
            "float grain(vec2 px) { uvec2 q = uvec2(max(px, vec2(0.0)));\n"
            "   uint n = q.x * 374761393u + q.y * 668265263u; n = (n ^ (n >> 13u)) * 1274126177u;\n"
            "   return float((n ^ (n >> 16u)) & 65535u) / 65535.0; }\n"
+           "vec2 gDu = vec2(0.0), gDv = vec2(0.0);\n"
+           "// Downscale prefilter: an area average over the output pixel's footprint in the texture (du, dv = the uv step\n"
+           "// per document pixel), so a layer shrunk far comes out its average, not point-sampled moire (PhotoCraft).\n"
+           "vec4 areaTex(sampler2D t, vec2 uv, vec2 du, vec2 dv, vec2 ts) {\n"
+           "   float nx = clamp(ceil(length(du * ts) - 0.25), 1.0, 8.0), ny = clamp(ceil(length(dv * ts) - 0.25), 1.0, 8.0);\n"
+           "   if (nx * ny < 2.0) return texture(t, uv);\n"
+           "   vec4 s = vec4(0.0);\n"
+           "   for (int j = 0; j < 8; j++) { if (float(j) >= ny) break;\n"
+           "      for (int i = 0; i < 8; i++) { if (float(i) >= nx) break;\n"
+           "         vec2 o = (vec2(float(i), float(j)) + 0.5) / vec2(nx, ny) - 0.5;\n"
+           "         s += texture(t, uv + du * o.x + dv * o.y); } }\n"
+           "   return s / (nx * ny);\n"
+           "}\n"
+           "vec2 uvAt(vec2 pp) {\n"
+           "   vec3 q = vec3(dot(uInvA, vec3(pp, 1.0)), dot(uInvB, vec3(pp, 1.0)), dot(uInvC, vec3(pp, 1.0)));\n"
+           "   vec2 b = q.xy / max(q.z, 1e-12) / uBox;\n"
+           "   return vec2(b.x, 1.0 - b.y);\n"
+           "}\n"
            "vec4 fillAt(vec2 uvb) {\n"
            "   if (uKind == 1) return uColA;\n"
-           "   if (uKind == 2) {\n"
-           "      float a = radians(uFillAngle);\n"
-           "      vec2 d = vec2(cos(a), sin(a));\n"
-           "      float t = clamp(dot(uvb - 0.5, d) / (abs(d.x) + abs(d.y)) * 2.0 * 0.5 + 0.5, 0.0, 1.0);\n"
-           "      return gradAt(t, uColA, uColB);\n"
+           "   float sc = max(uFillScale, 1e-3);\n"
+           "   vec2 off = vec2(uFillOff.x, -uFillOff.y);\n"   // the offset is y down, the box uv y up
+           "   if (uKind == 2 || uKind == 5) {\n"
+           "      // Linear / Reflected (PhotoCraft effects gradient_t): along the angle over the box's chord through the\n"
+           "      // centre, min(w / |cos|, h / |sin|), sampled at the pixel's top-left corner; end points snapped on the CPU.\n"
+           "      float a = radians(uFillAngle), c = cos(a), s = sin(a);\n"
+           "      vec2 pd = vec2(uvb.x - 0.5 - uFillOff.x, 0.5 - uvb.y - uFillOff.y) * uBox;\n"
+           "      float along = pd.x * c - pd.y * s - 0.5 * (c - s);\n"
+           "      float chord = max(min(uBox.x / max(abs(c), 1e-6), uBox.y / max(abs(s), 1e-6)), 1.0) * sc;\n"
+           "      float t = uKind == 2 ? along / chord + 0.5 : abs(along / (chord * 0.5));\n"
+           "      return gradAt(clamp(t, 0.0, 1.0), uColA, uColB);\n"
            "   }\n"
-           "   if (uKind == 3) return gradAt(length(uvb - 0.5) * 2.0, uColA, uColB);\n"
+           "   if (uKind == 3) return gradAt(length(uvb - 0.5 - off) / sc * 2.0, uColA, uColB);\n"
            "   if (uKind == 7) {\n"   // conical: once round the centre, from the angle, clockwise on screen
-           "      vec2 p = (uvb - 0.5) * uBox;\n"
+           "      vec2 p = (uvb - 0.5 - off) * uBox;\n"
            "      float t = (atan(p.y, p.x) - radians(uFillAngle)) / 6.2831853;\n"
            "      return gradAt(t - floor(t), uColA, uColB);\n"
            "   }\n"
            "   if (uKind == 8) return texture(uTex, uvb);\n"   // bitmap, stretched over the document (rows top first)
-           "   float a = radians(uFillAngle);\n"   // reflected: from the centre line out; diamond: to a turned square
-           "   vec2 d = vec2(cos(a), sin(a)), e = vec2(-d.y, d.x), p = uvb - 0.5;\n"
-           "   float t = uKind == 5 ? abs(dot(p, d)) / (abs(d.x) + abs(d.y)) * 2.0 : (abs(dot(p, d)) + abs(dot(p, e))) * 2.0;\n"
-           "   return gradAt(t, uColA, uColB);\n"
+           "   float a = radians(uFillAngle);\n"   // diamond: to a turned square
+           "   vec2 d = vec2(cos(a), sin(a)), e = vec2(-d.y, d.x), p = (uvb - 0.5 - off) / sc;\n"
+           "   return gradAt((abs(dot(p, d)) + abs(dot(p, e))) * 2.0, uColA, uColB);\n"
            "}\n"
            "vec4 layerAt(vec2 uvb, vec2 uv) {\n"
            "   if (uvb.x < uCrop.x || uvb.x > uCrop.z || uvb.y < uCrop.y || uvb.y > uCrop.w) return vec4(0.0);\n"
@@ -657,7 +761,7 @@ namespace
            "      ivec2 px = ivec2(clamp(floor(uv * uTexSize), vec2(0.0), uTexSize - 1.0));\n"
            "      return texelFetch(uTex, px, 0);\n"
            "   }\n"
-           "   return texture(uTex, uv);\n"
+           "   return areaTex(uTex, uv, gDu, gDv, uTexSize);\n"
            "}\n"
            "void main() {\n"
            "   vec4 acc = uDirect == 1 ? vec4(0.0, 0.0, 0.0, 1.0) : texture(uAcc, vUv);\n"
@@ -669,6 +773,8 @@ namespace
            "   vec2 b = q.xy / max(q.z, 1e-12);\n"
            "   vec2 uvb = b / uBox;\n"
            "   vec2 uv = vec2(uvb.x, 1.0 - uvb.y);\n"
+           "   gDu = uvAt(p + vec2(1.0, 0.0)) - uv;\n"
+           "   gDv = uvAt(p + vec2(0.0, 1.0)) - uv;\n"
            "   vec4 layer;\n"
            "   vec2 gUv = (vUv - uGeoUv.xy) / max(uGeoUv.zw - uGeoUv.xy, vec2(1e-6));\n"
            "   if (uKind == 4) {\n"
@@ -684,7 +790,7 @@ namespace
            "      layer.a *= mix(1.0, clamp(v, 0.0, 1.0), uMaskDensity);\n"
            "   }\n"
            "   if (uHasPMask == 1) layer.a *= texture(uPMask, uv).r;\n"
-           "   if (uHasVMask == 1) { float va = texture(uVMask, uv).a; if (uVMaskInv == 1) va = 1.0 - va; layer.a *= clamp(va, 0.0, 1.0); }\n"
+           "   if (uHasVMask == 1) { float va = texture(uVMask, uv).a; if (uVMaskInv == 1) va = 1.0 - va; va = 1.0 - uVMaskDensity * (1.0 - va); layer.a *= clamp(va, 0.0, 1.0); }\n"
            "   float amt = uOpacity * layer.a;\n"
            "   if (uBif == 1) amt *= bifW(uBifT, gLum(layer.rgb)) * bifW(uBifU, gLum(acc.rgb));\n"
            // Normal over an opaque picture: the hardware blends it (src alpha, one minus src alpha; alpha kept at 1).
@@ -739,6 +845,7 @@ namespace
          "uniform int uType;\n"
          "uniform float uAmt;\n"
          "uniform int uMap;\n"
+         "uniform int uGmDither;\n"
          "uniform vec4 uColA;\n"
          "uniform vec4 uColB;\n"
          "uniform int uLinear;\n"
@@ -751,7 +858,9 @@ namespace
          "float uP[40];\n"
          "uniform sampler3D uCube;\n"
          "uniform float uCubeN;\n"
-         "uniform sampler2D uBlurL;\n")
+         "uniform sampler2D uBlurL;\n"
+         "uniform sampler2D uDepth;\n"
+         "uniform int uHasDepth;\n")
          + std::string(Scene2DNode::kStopGlsl)
          + GLUtil::kSrgbGlsl +
          "float Lut(float v) { float f = clamp(v, 0.0, 1.0) * 255.0; int i = min(int(f), 254); return mix(uLut4[i >> 2][i & 3], uLut4[(i + 1) >> 2][(i + 1) & 3], f - float(i)); }\n"
@@ -988,6 +1097,22 @@ namespace
          // HSL Hue / Saturation / Lightness with optional per-hue-family targeting (0 Master, 1..6 R/Y/G/C/B/M)
          "      float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));\n"
          "      int rng = int(clamp(uP[2] + 0.5, 0.0, 6.0));\n"
+         // Photoshop's order (PhotoCraft adjust/color.rs hue_saturation_in + range_lightness, MIT/Apache-2.0):
+         // Lightness first, then the hue turned and the HSL saturation scaled (+50 % doubles it), then each range's
+         // Lightness towards the brightest or darkest channel. Ranges follow the original hue, in full however dull.
+         "      float h0 = Hue(c), dh = 0.0, ds = 0.0, dl = 0.0;\n"
+         "      if (uP[3] > 0.5) { dh = LutC(0, h0); ds = LutC(1, h0); dl = LutC(2, h0); }\n"
+         "      if (rng == 0 && uHead == 0) {\n"
+         "         float l = clamp(uP[1], -1.0, 1.0), s = clamp(uP[0] + ds, -1.0, 1.0);\n"
+         "         vec3 lc = l > 0.0 ? c + (1.0 - c) * l : c * (1.0 + l);\n"
+         "         float lmx = max(lc.r, max(lc.g, lc.b)), lmn = min(lc.r, min(lc.g, lc.b)), L = (lmx + lmn) * 0.5, d = lmx - lmn;\n"
+         "         float S = d <= 0.0 ? 0.0 : (L > 0.5 ? d / max(2.0 - lmx - lmn, 1e-6) : d / max(lmx + lmn, 1e-6));\n"
+         "         S = clamp(s > 0.0 ? S / max(1.0 - s, 1.0 / 512.0) : S * (1.0 + s), 0.0, 1.0);\n"
+         "         float C = (1.0 - abs(2.0 * L - 1.0)) * S;\n"
+         "         vec3 o = (L - C * 0.5) + C * HueRgb(Hue(lc) * 360.0 + uAmt + dh);\n"
+         "         float tg = dl > 0.0 ? max(o.r, max(o.g, o.b)) : min(o.r, min(o.g, o.b));\n"
+         "         c = clamp(o + (tg - o) * min(abs(dl), 1.0), 0.0, 1.0);\n"
+         "      } else {\n"
          "      float hw = rng == 0 ? 1.0 : HueW(Hue(c), rng - 1) * smoothstep(0.02, 0.15, mx - mn);\n"
          "      vec3 hOut = mn + (mx - mn) * HueRgb(Hue(c) * 360.0 + uAmt);\n"
          "      hOut = mix(vec3(Luma(hOut)), hOut, clamp(1.0 + uP[0], 0.0, 2.0));\n"
@@ -996,17 +1121,20 @@ namespace
          // 32-bit (PhotoCraft adjust/color.rs hue_saturation_in + hdr_saturation_factor, MIT/Apache-2.0): Lightness
          // first, then the hue turned and the chroma scaled about the HSL lightness by Photoshop's measured factor,
          // unclipped, so colours at or above 1 keep their hue.
-         "         float l = clamp(uP[1], -1.0, 1.0), s = clamp(uP[0], -1.0, 1.0);\n"
+         "         float l = clamp(uP[1], -1.0, 1.0), s = clamp(uP[0] + (rng == 0 ? ds : 0.0), -1.0, 1.0);\n"
          "         vec3 v = uLinear == 1 ? max(src.rgb, 0.0) : c;\n"   // a 32-bit document's own (linear) values
          "         vec3 lc = l > 0.0 ? v + (1.0 - v) * l : v * (1.0 + l);\n"
          "         float lmx = max(lc.r, max(lc.g, lc.b)), lmn = min(lc.r, min(lc.g, lc.b)), ll = (lmx + lmn) * 0.5;\n"
          "         float f = s <= 0.0 ? 1.0 - floor(-s * 256.0 + 1e-4) / 256.0\n"
          "                            : min(floor(65280.0 / max(255.0 - floor(s * 254.0 + 1e-4), 1.0)), 32767.0) / 256.0;\n"
          "         float d = (lmx - lmn) * f;\n"
-         "         hOut = ll - d * 0.5 + d * HueRgb(Hue(lc) * 360.0 + uAmt);\n"
+         "         hOut = ll - d * 0.5 + d * HueRgb(Hue(lc) * 360.0 + uAmt + (rng == 0 ? dh : 0.0));\n"
+         "         if (rng == 0 && dl != 0.0) { float tg = dl > 0.0 ? max(hOut.r, max(hOut.g, hOut.b)) : min(hOut.r, min(hOut.g, hOut.b));\n"
+         "            hOut += (tg - hOut) * min(abs(dl), 1.0); }\n"
          "         c = mix(c, uLinear == 1 ? SrgbEncode(max(hOut, 0.0)) : hOut, hw);\n"
          "      } else\n"
          "         c = mix(c, clamp(hOut, 0.0, 1.0), hw);\n"
+         "      }\n"
          "   } else if (uType == 9) {\n"
          "      c = mix(vec3(Luma(c)), c, uAmt);\n"
          "   } else if (uType == 10) {\n"   // exposure + offset + gamma correction in linear light
@@ -1061,20 +1189,24 @@ namespace
          "      c = mix(c, o, uAmt);\n"
          "   } else if (uType == 15) {\n"   // vibrance: Photoshop's, measured (PhotoCraft vibrance_lin, MIT/Apache-2.0)
          "      c = SrgbEncode(VibranceLin(SrgbDecode(clamp(c, 0.0, 1.0)), clamp(uAmt, -1.0, 1.0)));\n"
-         "   } else if (uType == 16) {\n"   // selective colour: CMYK nudges per hue family, whites, neutrals, blacks
-         "      float h = Hue(c), s = Sat(c), l = Luma(c);\n"
-         "      float w[9];\n"
-         "      for (int k = 0; k < 6; k++) w[k] = HueW(h, k) * s;\n"
-         "      w[6] = smoothstep(0.5, 1.0, l) * (1.0 - s);\n"
-         "      w[8] = (1.0 - smoothstep(0.0, 0.5, l)) * (1.0 - s);\n"
-         "      w[7] = max(0.0, (1.0 - s) - w[6] - w[8]);\n"
-         "      vec3 cmy = 1.0 - c;\n"
-         "      vec3 d = vec3(0.0); float dk = 0.0;\n"
-         "      for (int k = 0; k < 9; k++) { d += w[k] * vec3(uP[k * 4], uP[k * 4 + 1], uP[k * 4 + 2]); dk += w[k] * uP[k * 4 + 3]; }\n"
-         "      vec3 delta = (d + vec3(dk)) * 0.5 * uAmt;\n"
-         "      if (uP[36] > 0.5) delta *= mix(cmy, 1.0 - cmy, step(vec3(0.0), delta));\n"
-         "      cmy = clamp(cmy + delta, 0.0, 1.0);\n"
-         "      c = 1.0 - cmy;\n"
+         "   } else if (uType == 16) {\n"   // selective colour: Photoshop's, measured (PhotoCraft selective_color, MIT/Apache-2.0)
+         "      float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), md = c.r + c.g + c.b - mx - mn;\n"
+         "      float w[9];\n"   // reds, yellows, greens, cyans, blues, magentas by chroma in the sector; whites, neutrals, blacks
+         "      w[0] = c.r >= mx ? mx - md : 0.0; w[1] = c.b <= mn ? md - mn : 0.0;\n"
+         "      w[2] = c.g >= mx ? mx - md : 0.0; w[3] = c.r <= mn ? md - mn : 0.0;\n"
+         "      w[4] = c.b >= mx ? mx - md : 0.0; w[5] = c.g <= mn ? md - mn : 0.0;\n"
+         "      w[6] = max((mn - 0.5) * 2.0, 0.0);\n"
+         "      w[7] = clamp(1.0 - abs(mx - 0.5) - abs(mn - 0.5), 0.0, 1.0);\n"
+         "      w[8] = max((0.5 - mx) * 2.0, 0.0);\n"
+         "      vec3 ink = 1.0 - clamp(c, 0.0, 1.0), delta = vec3(0.0);\n"
+         "      for (int k = 0; k < 9; k++) {\n"
+         "         if (w[k] <= 0.0) continue;\n"
+         "         vec3 d = vec3(uP[k * 4], uP[k * 4 + 1], uP[k * 4 + 2]) + vec3(uP[k * 4 + 3]);\n"
+         // relative: scaled by the ink already there (pure white can't be tinted); absolute: by the room the ink has
+         "         d *= uP[36] > 0.5 ? ink : mix(min(vec3(1.0), 2.0 * ink), min(vec3(1.0), 2.0 * (1.0 - ink)), step(vec3(0.0), d));\n"
+         "         delta += d * w[k];\n"
+         "      }\n"
+         "      c = clamp(c - delta * uAmt, 0.0, 1.0);\n"
          "   } else if (uType == 17) {\n"   // channel mixer (+ per-channel constant offset)
          "      vec3 m = vec3(dot(c, vec3(uP[0], uP[1], uP[2])) + uP[10],\n"
          "                    dot(c, vec3(uP[3], uP[4], uP[5])) + uP[11],\n"
@@ -1088,7 +1220,16 @@ namespace
          "      float g = mn + (md - mn) * uP[se] + (mx - md) * uP[pr];\n"
          "      g = (uHead == 1 ? max(g, 0.0) : clamp(g, 0.0, 1.0));\n"
          "      vec3 bw = vec3(g);\n"
-         "      if (uP[6] > 0.5) bw = mix(bw, SoftPs(bw, uColA.rgb), 0.75);\n"
+         // Photoshop tints like the Color blend mode: the tint's hue and saturation at the grey's W3C luminosity, then
+         // ClipColor (PhotoCraft compose/adjust.rs BlackWhite, Apache 2.0); a headroom document keeps values over 1 only for a grey already over 1.
+         "      if (uP[6] > 0.5) {\n"
+         "         const vec3 W3 = vec3(0.3, 0.59, 0.11);\n"
+         "         vec3 t = uColA.rgb + (g - dot(uColA.rgb, W3));\n"
+         "         float L = dot(t, W3), n = min(t.r, min(t.g, t.b)), x = max(t.r, max(t.g, t.b));\n"
+         "         if (n < 0.0) t = L + (t - L) * L / max(L - n, 1e-6);\n"
+         "         if (x > 1.0 && (uHead != 1 || L <= 1.0)) t = L + (t - L) * (1.0 - L) / max(x - L, 1e-6);\n"
+         "         bw = (uHead == 1 ? max(t, 0.0) : clamp(t, 0.0, 1.0));\n"
+         "      }\n"
          "      c = mix(c, bw, uAmt);\n"
          "   } else if (uType == 19) {\n"   // photo filter: through a coloured glass, lightness kept if asked
          // Photoshop's (PhotoCraft photo_filter_matrix): the pixel's D50 XYZ times the filter's, relative to white,
@@ -1239,8 +1380,30 @@ namespace
          "      else if (bmode == 3) outc = 1.0 - (1.0 - c) * (1.0 - tc);\n"
          "      else if (bmode == 4) outc = SoftPs(c, tc);\n"
          "      c = mix(c, outc, clamp(uAmt, 0.0, 1.0));\n"
+         "   } else if (uType == 30) {\n"   // lens blur: a depth-driven iris blur, gathered (scatter-as-gather) in linear light
+         "      float focus = uP[0], band = uP[1];\n"
+         "      bool hex = uP[2] > 0.5;\n"
+         "      float dc = uHasDepth == 1 ? texture(uDepth, vUv).r : 0.0;\n"
+         "      float cc = uHasDepth == 1 ? uAmt * clamp((abs(dc - focus) - band) * 2.0, 0.0, 1.0) : uAmt;\n"
+         "      vec3 lc = uLinear == 1 ? max(src.rgb, 0.0) : SrgbDecode(clamp(src.rgb, 0.0, 1.0));\n"
+         "      float w0 = 1.0 / max(cc * cc, 1.0);\n"
+         "      vec3 acc = lc * w0; float wsum = w0;\n"
+         "      if (uAmt >= 0.5) for (int k = 0; k < 96; k++) {\n"
+         "         float th = float(k) * 2.39996323, rr = sqrt((float(k) + 0.5) / 96.0) * uAmt;\n"
+         "         if (hex) { float a = mod(th, 1.0471976) - 0.5235988; rr *= 0.8660254 / cos(a); }\n"
+         "         vec2 o = vec2(cos(th), sin(th)) * rr, q = (px + o) / uDoc;\n"
+         "         if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) continue;\n"
+         "         float ds = uHasDepth == 1 ? texture(uDepth, q).r : 0.0;\n"
+         "         float cs = uHasDepth == 1 ? uAmt * clamp((abs(ds - focus) - band) * 2.0, 0.0, 1.0) : uAmt;\n"
+         "         if (ds < dc) cs = min(cs, cc);\n"   // what lies behind never spills over what is in front
+         "         float w = smoothstep(rr - 1.0, rr + 1.0, cs) / max(cs * cs, 1.0);\n"
+         "         vec4 sv = texture(uSrc, q);\n"
+         "         acc += (uLinear == 1 ? max(sv.rgb, 0.0) : SrgbDecode(clamp(sv.rgb, 0.0, 1.0))) * w; wsum += w;\n"
+         "      }\n"
+         "      c = SrgbEncode(max(acc / wsum, 0.0));\n"
          "   }\n"
          "   if (uType == 4 || (uMap == 1 && uType != 29)) c = gradAt(clamp(LumaPs(c), 0.0, 1.0), uColA, uColB).rgb;\n"
+         "   if (uType == 4 && uGmDither == 1) c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;\n"
          "   c = uHead == 1 && uLinear == 1 ? max(c, 0.0) : clamp(c, 0.0, 1.0);\n"
          "   fragColor = vec4(uLinear == 1 ? SrgbDecode(c) : c, src.a);\n"
          "}\n";
@@ -1297,14 +1460,21 @@ Scene2DNode::~Scene2DNode()
       GLUtil::DestroyFbo(kv.second.fbo);
    for (auto& kv : mMasks)
       GLUtil::DestroyFbo(kv.second.fbo);
+   for (auto& kv : mFxMasks)
+      GLUtil::DestroyFbo(kv.second.fbo);
    for (auto* m : { &mVec, &mVMasks })
       for (auto& kv : *m)
          if (kv.second.tex != 0)
             glDeleteTextures(1, &kv.second.tex);
    GLUtil::DestroyFbo(mSelTex);
    GLUtil::DestroyFbo(mSelOverlay);
+   GLUtil::DestroyFbo(mMaskView);
    GLUtil::DestroyFbo(mSelScratch);
    GLUtil::DestroyFbo(mCloneSrc);
+   GLUtil::DestroyFbo(mWarpSel);
+   for (auto& kv : mWarpMaskFrom)
+      GLUtil::DestroyFbo(kv.second.fbo);
+   mWarpMaskFrom.clear();
    for (auto& kv : mUndoSurf)
       GLUtil::DestroyFbo(kv.second.fbo);
    mUndoSurf.clear();
@@ -1317,6 +1487,9 @@ Scene2DNode::~Scene2DNode()
       GLUtil::DestroyFbo(*f);
    if (mLutTex != 0)
       glDeleteTextures(1, &mLutTex);
+   for (auto& kv : mLensDepth)
+      if (kv.second.tex != 0)
+         glDeleteTextures(1, &kv.second.tex);
    for (unsigned p : { mFillProgram, mAntsProgram, mResampleProgram, mAdjProgram, mReliefProgram, mEffMixProgram, mLumaBlurProgram })
       if (p != 0)
          glDeleteProgram(p);
@@ -1350,6 +1523,7 @@ int Scene2DNode::LiveTextures() const
    for (const auto& kv : mRelief) n += kv.second.tex != 0;
    for (const auto& kv : mSurfaces) n += kv.second.fbo.tex != 0;
    for (const auto& kv : mMasks) n += kv.second.fbo.tex != 0;
+   for (const auto& kv : mFxMasks) n += kv.second.fbo.tex != 0;
    for (const auto* m : { &mVec, &mVMasks })
       for (const auto& kv : *m) n += kv.second.tex != 0;
    for (const auto& kv : mDepth)
@@ -1406,6 +1580,12 @@ Scene2DNode::Layer& Scene2DNode::AddLayer(Kind kind, uint64_t uid, int above)
       l.tiles.assign(n, "-");
    }
    int at = (int)mLayers.size();
+   // A new group one level past the nesting cap goes beside the enclosing group instead.
+   while (kind == Kind::Group && FindConst(above) != nullptr && FindConst(above)->parent != 0 && Depth(above) + 1 > kMaxGroupDepth)
+   {
+      above = FindConst(above)->parent;
+      std::fprintf(stderr, "PROBE new group: too deep, placed beside group %d\n", above);
+   }
    if (const Layer* ref = FindConst(above))
    {
       l.parent = ref->parent;
@@ -1530,6 +1710,25 @@ void Scene2DNode::RemoveLayer(int id, bool settleClips)
    Commit();
 }
 
+bool Scene2DNode::ReverseLayers(const std::vector<int>& ids)
+{
+   Layers();
+   const Layer* first = ids.empty() ? nullptr : FindConst(ids[0]);
+   if (first == nullptr)
+      return false;
+   const int parent = first->parent;
+   std::vector<size_t> at;
+   for (size_t i = 0; i < mLayers.size(); i++)
+      if (mLayers[i].parent == parent && std::find(ids.begin(), ids.end(), mLayers[i].id) != ids.end())
+         at.push_back(i);
+   if (at.size() < 2)
+      return false;
+   for (size_t i = 0, j = at.size() - 1; i < j; i++, j--)
+      std::swap(mLayers[at[i]], mLayers[at[j]]);
+   Commit();
+   return true;
+}
+
 std::vector<int> Scene2DNode::ChildrenOf(int parent)
 {
    std::vector<int> out;
@@ -1563,11 +1762,59 @@ int Scene2DNode::Depth(int id)
    return d;
 }
 
+int Scene2DNode::GroupHeight(int id)
+{
+   const Layer* l = FindConst(id);
+   if (l == nullptr || l->kind != Kind::Group)
+      return 0;
+   const int base = Depth(id);
+   int deepest = 0;
+   for (const Layer& c : Layers())
+      if (c.id != id && IsInside(c.id, id) && c.kind == Kind::Group)
+         deepest = std::max(deepest, Depth(c.id) - base);
+   return 1 + deepest;
+}
+
+int Scene2DNode::MaxGroupDepth()
+{
+   int d = 0;
+   for (const Layer& l : Layers())
+      if (l.kind == Kind::Group)
+         d = std::max(d, Depth(l.id) + 1);
+   return d;
+}
+
+bool Scene2DNode::CanGroup(const std::vector<int>& ids)
+{
+   Layers();
+   int top = 0, topIndex = -1;
+   for (int i = 0; i < (int)mLayers.size(); i++)
+      if (std::find(ids.begin(), ids.end(), mLayers[i].id) != ids.end())
+      {
+         topIndex = i;
+         top = mLayers[i].id;
+      }
+   if (topIndex < 0)
+      return false;
+   // The new group sits where the topmost picked layer is; every picked layer goes one level inside it.
+   const int groupLevel = Depth(top) + 1;
+   int levels = groupLevel;
+   for (int id : ids)
+      if (FindConst(id) != nullptr)
+         levels = std::max(levels, groupLevel + GroupHeight(id));
+   return levels <= kMaxGroupDepth;
+}
+
 void Scene2DNode::MoveLayer(int id, int target, bool below, bool into, bool settleClips)
 {
    Layers();
    if (id == target || FindConst(id) == nullptr || FindConst(target) == nullptr || IsInside(target, id))
       return;
+   if ((into ? Depth(target) + 1 : Depth(target)) + GroupHeight(id) > kMaxGroupDepth)
+   {
+      std::fprintf(stderr, "PROBE move layer %d: refused, groups would nest deeper than %d\n", id, kMaxGroupDepth);
+      return;
+   }
    const ClipsBefore before = settleClips ? ReadClips({ id }) : ClipsBefore();
    // Pull out the moving layer and everything under it, in order.
    std::vector<Layer> moving, rest;
@@ -1600,11 +1847,38 @@ void Scene2DNode::MoveLayer(int id, int target, bool below, bool into, bool sett
    Commit();
 }
 
+int Scene2DNode::GroupLayersWith(const std::vector<int>& ids, const GroupOptions& o)
+{
+   const int g = GroupLayers(ids);
+   Layer* gl = g != 0 ? FindLayer(g) : nullptr;
+   if (gl == nullptr)
+      return 0;
+   if (!o.name.empty())
+      gl->name = o.name;
+   gl->label = std::clamp(o.label, 0, 7);
+   gl->blend = o.blend;
+   gl->opacity = std::isfinite(o.opacity) ? std::clamp(o.opacity, 0.0f, 1.0f) : 1.0f;
+   gl->open = false;
+   if (o.labelLayers && gl->label != 0)
+      for (int id : ids)
+         if (Layer* l = FindLayer(id))
+            l->label = gl->label;
+   std::fprintf(stderr, "PROBE group from layers %d: name '%s' label %d blend %d opacity %.2f\n", g, gl->name.c_str(), gl->label,
+                gl->blend, gl->opacity);
+   Commit();
+   return g;
+}
+
 int Scene2DNode::GroupLayers(const std::vector<int>& ids)
 {
    Layers();
    if (ids.empty())
       return 0;
+   if (!CanGroup(ids))
+   {
+      std::fprintf(stderr, "PROBE group layers: refused, groups would nest deeper than %d\n", kMaxGroupDepth);
+      return 0;
+   }
    // The group takes the place of the topmost picked layer.
    int top = ids[0], topIndex = -1;
    for (int i = 0; i < (int)mLayers.size(); i++)
@@ -1678,11 +1952,113 @@ int Scene2DNode::Duplicate(int id)
       for (auto& r : remap)
          if (c.parent == r.first)
             c.parent = r.second;
-   if (!copies.empty() && !copies[0].name.empty())
+   if (!copies.empty() && !copies[0].name.empty() && sCopySuffix)
       copies[0].name = CopyName(copies[0].name);
    mLayers.insert(mLayers.begin() + last + 1, copies.begin(), copies.end());
    Commit();
    return copies.empty() ? 0 : copies[0].id;
+}
+
+uint64_t Scene2DNode::UnusedLinkGroup()
+{
+   std::vector<uint64_t> used;
+   for (const Layer& l : Layers())
+      if (l.link != 0)
+         used.push_back(l.link);
+   std::sort(used.begin(), used.end());
+   used.erase(std::unique(used.begin(), used.end()), used.end());
+   if (used.empty())
+      return 1;
+   if (used.back() < UINT64_MAX)
+      return used.back() + 1;
+   // A loaded file can store any id up to the top, so max + 1 must not wrap into 0 (no link) or an existing group.
+   uint64_t free = 1;
+   for (uint64_t g : used)
+   {
+      if (g > free)
+         break;
+      if (g == free)
+         free++;
+   }
+   return free;
+}
+
+bool Scene2DNode::LinkLayers(const std::vector<int>& ids, int want, bool* changed)
+{
+   if (changed != nullptr)
+      *changed = false;
+   std::vector<Layer*> sel;
+   for (int id : ids)
+      if (Layer* l = FindLayer(id))
+         sel.push_back(l);
+   if (sel.empty())
+      return false;
+   const uint64_t first = sel[0]->link;
+   bool same = first != 0, none = true;
+   for (const Layer* l : sel)
+   {
+      same = same && l->link == first;
+      none = none && l->link == 0;
+   }
+   int members = 0;
+   for (const Layer& l : mLayers)
+      members += same && l.link == first ? 1 : 0;
+   if ((want == 1 && same && members >= 2) || (want == 0 && none))
+      return want == 1;
+   const bool unlink = (want < 0 ? same : want == 0) || sel.size() < 2;
+   const uint64_t next = unlink ? 0 : UnusedLinkGroup();
+   for (Layer* l : sel)
+      l->link = next;
+   std::map<uint64_t, int> count;
+   for (const Layer& l : mLayers)
+      if (l.link != 0)
+         count[l.link]++;
+   for (Layer& l : mLayers)
+      if (l.link != 0 && count[l.link] < 2)
+         l.link = 0;
+   if (changed != nullptr)
+      *changed = true;
+   Commit();
+   return !unlink;
+}
+
+std::vector<int> Scene2DNode::LinkedWith(const std::vector<int>& ids)
+{
+   std::set<uint64_t> groups;
+   for (int id : ids)
+      if (const Layer* l = FindConst(id); l != nullptr && l->link != 0)
+         groups.insert(l->link);
+   std::vector<int> out;
+   if (!groups.empty())
+      for (const Layer& l : Layers())
+         if (groups.count(l.link) != 0)
+            out.push_back(l.id);
+   return out;
+}
+
+void Scene2DNode::RelinkCopies(const std::vector<std::pair<int, int>>& copies)
+{
+   std::map<uint64_t, int> count;
+   for (const auto& [from, to] : copies)
+      if (const Layer* o = FindConst(from); o != nullptr && o->link != 0)
+         count[o->link]++;
+   std::map<uint64_t, uint64_t> fresh;
+   for (const auto& [from, to] : copies)
+   {
+      const Layer* o = FindConst(from);
+      Layer* c = FindLayer(to);
+      if (o == nullptr || c == nullptr)
+         continue;
+      if (o->link == 0 || count[o->link] < 2)
+      {
+         c->link = 0;
+         continue;
+      }
+      if (fresh.count(o->link) == 0)
+         fresh[o->link] = UnusedLinkGroup();
+      c->link = fresh[o->link];
+   }
+   Commit();
 }
 
 std::vector<Scene2DNode::Layer> Scene2DNode::CopyLayers(const std::vector<int>& ids)
@@ -1717,6 +2093,31 @@ std::vector<int> Scene2DNode::PasteLayers(const std::vector<Layer>& clip, int ab
    int parentOfPaste = 0;
    if (const Layer* a = FindConst(above))
       parentOfPaste = (a->kind == Kind::Group && a->open) ? a->id : a->parent;   // into an open group, on top
+   // The pasted groups' own nesting (levels under the paste point); too deep and they go out beside the enclosing group.
+   int pasteLevels = 0;
+   for (const Layer& c : clip)
+      if (c.kind == Kind::Group)
+      {
+         int d = 1;
+         for (int p = c.parent, hops = 0; p != 0 && hops < 64; hops++)
+         {
+            const Layer* up = nullptr;
+            for (const Layer& o : clip)
+               if (o.id == p)
+                  up = &o;
+            if (up == nullptr)
+               break;
+            d++;
+            p = up->parent;
+         }
+         pasteLevels = std::max(pasteLevels, d);
+      }
+   while (parentOfPaste != 0 && Depth(parentOfPaste) + 1 + pasteLevels > kMaxGroupDepth)
+   {
+      above = parentOfPaste;
+      parentOfPaste = FindConst(parentOfPaste)->parent;
+      std::fprintf(stderr, "PROBE paste: groups too deep, placed beside group %d\n", above);
+   }
    for (Layer& c : copies)
    {
       bool inside = false;
@@ -1742,6 +2143,191 @@ std::vector<int> Scene2DNode::PasteLayers(const std::vector<Layer>& clip, int ab
    mLayers.insert(mLayers.begin() + at, copies.begin(), copies.end());
    Commit();
    return tops;
+}
+
+void Scene2DNode::AdoptLayers(std::vector<Layer>& clip, const TextStyles& from)
+{
+   Layers();
+   // Link groups: every source group gets one fresh group here (a lone copy too: it is still linked in its own file).
+   std::map<uint64_t, uint64_t> links;
+   uint64_t used = 0;
+   for (const Layer& l : mLayers)
+      used = std::max(used, l.link);
+   for (Layer& c : clip)
+      if (c.link != 0)
+      {
+         if (links.count(c.link) == 0)
+            links[c.link] = ++used;
+         c.link = links[c.link];
+      }
+   // Type styles by name: the destination's same-named style, or a copy of the source's under a fresh id.
+   TextStyles& ds = mDoc.textStyles;
+   const TextStyles& ss = from;
+   std::map<uint32_t, uint32_t> chr, para;
+   auto mapChar = [&](uint32_t id) -> uint32_t {
+      if (id == 0)
+         return 0;
+      if (auto it = chr.find(id); it != chr.end())
+         return it->second;
+      const CharStyleDef* s = ss.Char(id);
+      uint32_t to = 0;
+      if (s != nullptr)
+      {
+         auto same = std::find_if(ds.character.begin(), ds.character.end(), [&](const CharStyleDef& d) { return d.name == s->name; });
+         if (same != ds.character.end())
+            to = same->id;
+         else if (ds.NextCharId(to))
+         {
+            CharStyleDef n = *s;
+            n.id = to;
+            ds.character.push_back(n);
+         }
+      }
+      return chr[id] = to;
+   };
+   auto mapPara = [&](uint32_t id) -> uint32_t {
+      if (id == 0)
+         return 0;
+      if (auto it = para.find(id); it != para.end())
+         return it->second;
+      const ParaStyleDef* s = ss.Para(id);
+      uint32_t to = 0;
+      if (s != nullptr)
+      {
+         auto same = std::find_if(ds.paragraph.begin(), ds.paragraph.end(), [&](const ParaStyleDef& d) { return d.name == s->name; });
+         if (same != ds.paragraph.end())
+            to = same->id;
+         else if (ds.NextParaId(to))
+         {
+            ParaStyleDef n = *s;
+            n.id = to;
+            ds.paragraph.push_back(n);
+         }
+      }
+      return para[id] = to;
+   };
+   for (Layer& c : clip)
+      if (c.kind == Kind::Text)
+      {
+         SyncTextRuns(c);
+         c.paraStyle = mapPara(c.paraStyle);
+         for (TextRun& r : c.runs)
+            r.st.charStyle = mapChar(r.st.charStyle);
+         c.runSummary.charStyle = mapChar(c.runSummary.charStyle);
+      }
+}
+
+std::vector<int> Scene2DNode::CopyLayersFrom(Scene2DNode& src, const std::vector<int>& ids, int above, std::string* err)
+{
+   Layers();
+   std::vector<Layer> clip = src.CopyLayers(ids);
+   if (clip.empty())
+      return {};
+   // Depth: the paste point's own depth plus the copied groups' nesting must stay within the cap (refused, not moved).
+   int parentOfPaste = 0;
+   if (const Layer* a = FindConst(above))
+      parentOfPaste = (a->kind == Kind::Group && a->open) ? a->id : a->parent;
+   for (const Layer& c : clip)
+   {
+      if (c.kind != Kind::Group)
+         continue;
+      int d = 1;
+      for (int p = c.parent, hops = 0; p != 0 && hops < 64; hops++)
+      {
+         auto up = std::find_if(clip.begin(), clip.end(), [&](const Layer& o) { return o.id == p; });
+         if (up == clip.end())
+            break;
+         d++;
+         p = up->parent;
+      }
+      if ((parentOfPaste != 0 ? Depth(parentOfPaste) + 1 : 0) + d > kMaxGroupDepth)
+      {
+         if (err != nullptr)
+            *err = "the copied groups would nest the layers deeper than " + std::to_string(kMaxGroupDepth) + " groups";
+         return {};
+      }
+   }
+   AdoptLayers(clip, src.mDoc.textStyles);
+   // A pasted group's place: PasteLayers would move it beside an enclosing group, but the check above already holds.
+   return PasteLayers(clip, above, 0.0f, 0.0f);
+}
+
+std::vector<int> Scene2DNode::TakeLayersAsNewDocument(Scene2DNode& src, const std::vector<int>& ids, const std::string& name,
+                                                      const std::string& docName)
+{
+   Layers();
+   const Document& s = src.mDoc;
+   CanvasSize(s.w, s.h, 0);
+   mDoc.dpi = s.dpi;
+   mDoc.linear = s.linear;
+   mDoc.headroom = s.headroom;
+   mDoc.background = 3;   // the copies alone: nothing under them
+   mDoc.textStyles.basic = s.textStyles.basic;
+   mDoc.name = docName;
+   std::vector<int> drop;
+   for (const Layer& l : mLayers)
+      if (l.parent == 0)
+         drop.push_back(l.id);
+   for (int id : drop)
+      RemoveLayer(id);
+   std::vector<int> tops = CopyLayersFrom(src, ids, 0);
+   if (tops.size() == 1 && !name.empty())
+      if (Layer* l = FindLayer(tops[0]))
+         l->name = name;
+   Commit();
+   return tops;
+}
+
+int Scene2DNode::RefineIntoNewDocument(Scene2DNode& src, int layerId, bool withMask)
+{
+   const std::vector<int> tops = TakeLayersAsNewDocument(src, { layerId }, "", "");
+   if (tops.size() != 1 || src.mSel.size() != (size_t)mDoc.w * mDoc.h)
+      return 0;
+   const int id = tops[0];
+   mSel = src.mSel;
+   mSelAny = src.mSelAny;
+   mSelDirty = true;
+   const bool ok = MaskFromSelection(id);
+   if (ok && !withMask)
+      ApplyPixelMask(id);   // a paint layer takes the edge into its alpha; another kind keeps it as its mask
+   mSel.assign(mSel.size(), 0);
+   mSelAny = false;
+   mSelDirty = true;
+   Commit();
+   return ok ? id : 0;
+}
+
+void Scene2DNode::GradientLayout(bool linear, bool reflected, float& angle, float& scale, float& ox, float& oy, int w, int h)
+{
+   // Ported from PhotoCraft crates/compose/src/fill_layout.rs gradient_layout (MIT/Apache-2.0).
+   if (!(linear || reflected) || !std::isfinite(angle) || !std::isfinite(scale) || !std::isfinite(ox) || !std::isfinite(oy))
+      return;
+   const double W = std::max(w, 1), H = std::max(h, 1);
+   const double cx = W / 2.0 + (double)ox * W, cy = H / 2.0 + (double)oy * H;
+   auto chordOf = [&](double a) {
+      return std::max(std::min(W / std::max(std::fabs(std::cos(a)), 1e-6), H / std::max(std::fabs(std::sin(a)), 1e-6)), 1.0);
+   };
+   const double a = (double)angle * M_PI / 180.0, half = chordOf(a) * std::max((double)scale, 1e-3) / 2.0;
+   const double dx = std::cos(a) * half, dy = -std::sin(a) * half;
+   auto snap = [](double v) { return std::floor(v + 1e-4); };   // truncate, with slack for exact cases
+   const double ex = snap(cx + dx), ey = snap(cy + dy);
+   double sx = cx, sy = cy, mx = cx, my = cy;
+   if (!reflected)
+   {
+      sx = snap(cx - dx);
+      sy = snap(cy - dy);
+      mx = (sx + ex) / 2.0;
+      my = (sy + ey) / 2.0;
+   }
+   const double vx = ex - sx, vy = ey - sy, len = std::hypot(vx, vy);
+   if (len < 0.5)
+      return;
+   const double a2 = std::atan2(-vy, vx);
+   const double span = reflected ? 2.0 * len : len;
+   angle = (float)(a2 * 180.0 / M_PI);
+   scale = (float)(span / chordOf(a2));
+   ox += (float)((mx - cx) / W);
+   oy += (float)((my - cy) / H);
 }
 
 INode* Scene2DNode::Source(const Layer& l) const
@@ -1996,7 +2582,152 @@ void Scene2DNode::ImageSize(int w, int h)
    StoreSelection();   // commits
 }
 
-void Scene2DNode::CropTo(float x0, float y0, float x1, float y1)
+void Scene2DNode::ImageSizeDpi(int w, int h, float dpi, bool keepPrintSize, bool nearest, bool preserveDetails)
+{
+   Layers();
+   if (nearest)
+      for (Layer& l : mLayers)
+         if (l.kind == Kind::Paint)
+            l.nearest = true;
+   const float was = mDoc.dpi > 0 ? mDoc.dpi : 72.0f, now = dpi > 0 ? dpi : was;
+   if (w <= 0 && h <= 0 && keepPrintSize)
+   {
+      w = (int)std::lround(mDoc.w * now / was);
+      h = (int)std::lround(mDoc.h * now / was);
+   }
+   else if (w > 0 && h <= 0)
+      h = (int)std::lround((double)w * mDoc.h / mDoc.w);
+   else if (h > 0 && w <= 0)
+      w = (int)std::lround((double)h * mDoc.w / mDoc.h);
+   mDoc.dpi = now;
+   if (w > 0 && h > 0 && (w != mDoc.w || h != mDoc.h))
+   {
+      const int ow = mDoc.w, oh = mDoc.h;
+      ImageSize(w, h);   // commits; it scales every layer's box
+      const float kx = (float)mDoc.w / (float)ow, ky = (float)mDoc.h / (float)oh;
+      if (preserveDetails && kx >= 1.0f && ky >= 1.0f)
+      {
+         // Preserve Details enlarges a plain paint layer's pixels (Lanczos, then the light sharpening) and takes the
+         // scale ImageSize just gave its box back, so it draws at the size it had.
+         bool any = false;
+         std::vector<int> ids;
+         for (const Layer& l : mLayers)
+            ids.push_back(l.id);
+         for (int id : ids)
+         {
+            const Layer* l = FindConst(id);
+            const int pw = l->pw, ph = l->ph;
+            const int nw = (int)std::lround(pw * kx), nh = (int)std::lround(ph * ky);
+            if (!PreserveDetailsLayer(id, nw, nh))
+               continue;
+            Layer* m = FindLayer(id);
+            m->sx *= (float)pw / (float)nw;
+            m->sy *= (float)ph / (float)nh;
+            any = true;
+         }
+         if (any)
+            Commit();
+      }
+   }
+   else
+      Commit();
+}
+
+void Scene2DNode::CropToTarget(float x0, float y0, float x1, float y1, float deg, int tw, int th, float dpi)
+{
+   if (deg != 0.0f)
+      CropRotated((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, std::fabs(x1 - x0), std::fabs(y1 - y0), deg);
+   else
+      CropTo(x0, y0, x1, y1);
+   if (dpi > 0)
+      mDoc.dpi = dpi;
+   if (tw <= 0 && th <= 0)
+   {
+      Commit();
+      return;
+   }
+   if (tw > 0 && th <= 0)
+      th = (int)std::lround((double)tw * mDoc.h / mDoc.w);
+   else if (th > 0 && tw <= 0)
+      tw = (int)std::lround((double)th * mDoc.w / mDoc.h);
+   tw = std::clamp(tw, 1, GLUtil::kMaxTargetSide);
+   th = std::clamp(th, 1, GLUtil::kMaxTargetSide);
+   // The crop tool's one step (Photoshop's Delete Cropped Pixels, on by default there): a plain paint layer's canvas
+   // part is resampled on its own, Bicubic with its edges held, so a fill reaching the frame fills the result to its
+   // corners. Layers that are turned, scaled, warped or masked keep the transform route below.
+   struct Baked { int id; float x, y; };
+   std::vector<Baked> baked;
+   const int DW = mDoc.w, DH = mDoc.h, kT = TileStore::kTile;
+   Layers();
+   SyncSurfaces();
+   for (Layer& l : mLayers)
+   {
+      if (l.kind != Kind::Paint || l.pw <= 0 || l.ph <= 0 || l.sx != 1.0f || l.sy != 1.0f || l.angle != 0.0f || l.shear != 0.0f ||
+          l.flipX || l.flipY || l.warpOn || l.is3d || l.HasPixelMask() || l.fmw > 0)
+         continue;
+      float bw = 1, bh = 1;
+      LayerBox(l, bw, bh);
+      const float fx = l.x - l.ax * bw, fy = l.y - l.ay * bh;
+      const int ox = (int)std::lround(fx), oy = (int)std::lround(fy);
+      if (bw != (float)l.pw || bh != (float)l.ph || std::fabs(fx - ox) > 1e-3f || std::fabs(fy - oy) > 1e-3f)
+         continue;
+      std::vector<uint8_t> src;
+      int sw = 0, sh = 0;
+      if (!ReadPaint(l.id, src, sw, sh) || sw != l.pw || sh != l.ph)
+         continue;
+      // The canvas part, rows top first; what lies off the surface is clear.
+      std::vector<uint8_t> region((size_t)DW * DH * 4, 0);
+      for (int y = 0; y < DH; y++)
+      {
+         const int sy = y - oy;
+         if (sy < 0 || sy >= sh)
+            continue;
+         const int srow = sh - 1 - sy;   // surface rows bottom first
+         for (int x = 0; x < DW; x++)
+         {
+            const int sx = x - ox;
+            if (sx >= 0 && sx < sw)
+               std::memcpy(&region[((size_t)y * DW + x) * 4], &src[((size_t)srow * sw + sx) * 4], 4);
+         }
+      }
+      const std::vector<uint8_t> up = ResampleRgba(region, DW, DH, tw, th, l.nearest ? 0 : 2);
+      const int cols = (tw + kT - 1) / kT, rows = (th + kT - 1) / kT;
+      std::vector<std::string> keys((size_t)cols * rows, "-");
+      std::vector<uint8_t> tile;
+      for (size_t i = 0; i < keys.size(); i++)
+      {
+         const int tx0 = (int)(i % cols) * kT, ty0 = (int)(i / cols) * kT;
+         const int tww = std::min(kT, tw - tx0), thh = std::min(kT, th - ty0);
+         tile.assign((size_t)tww * thh * 4, 0);
+         bool any = false;
+         for (int y = 0; y < thh; y++)
+         {
+            const int row = th - 1 - (ty0 + y);   // tile rows bottom first, from the top-first result
+            std::memcpy(&tile[(size_t)y * tww * 4], &up[((size_t)row * tw + tx0) * 4], (size_t)tww * 4);
+            for (int x = 0; x < tww && !any; x++)
+               any = tile[((size_t)y * tww + x) * 4 + 3] != 0;
+         }
+         if (any)
+            keys[i] = TileStore::Put(tile.data(), tww, thh);
+      }
+      l.pw = tw;
+      l.ph = th;
+      l.tiles = std::move(keys);
+      baked.push_back({ l.id, l.ax * (float)tw, l.ay * (float)th });
+   }
+   if (tw != mDoc.w || th != mDoc.h)
+      ImageSize(tw, th);   // commits; it scales every layer, so the baked ones are put back after
+   for (const Baked& b : baked)
+      if (Layer* l = FindLayer(b.id))
+      {
+         l->x = b.x;
+         l->y = b.y;
+         l->sx = l->sy = 1.0f;
+      }
+   Commit();
+}
+
+void Scene2DNode::CropTo(float x0, float y0, float x1, float y1, bool deletePixels)
 {
    Layers();
    if (x1 < x0) std::swap(x0, x1);
@@ -2014,19 +2745,466 @@ void Scene2DNode::CropTo(float x0, float y0, float x1, float y1)
    ReframeSelection(0, 0, 0, 0);   // cropping drops the selection (Photoshop, PhotoCraft)
    mDoc.w = w;
    mDoc.h = h;
+   if (deletePixels)
+      ClearPaintOffCanvas();
    StoreSelection();   // commits
+}
+
+void Scene2DNode::CropRotated(float cx, float cy, float w, float h, float deg, bool deletePixels)
+{
+   Layers();
+   const float turn = -deg;
+   if (std::fabs(std::remainder(turn, 360.0f)) > 1e-4f)
+   {
+      const float r = turn * 3.14159265358979f / 180.0f, cs = std::cos(r), sn = std::sin(r);
+      for (Layer& l : mLayers)
+      {
+         // Fills, groups and adjustments are the document itself: nothing to turn.
+         if (l.kind == Kind::Fill || l.kind == Kind::Group || l.kind == Kind::Adjust)
+            continue;
+         BakeFit(*this, l);
+         // The layer's box centre turns about (cx, cy), and the layer turns with it.
+         float bw = 1, bh = 1, m0[6];
+         LayerBox(l, bw, bh);
+         LayerMatrix(l, m0);
+         const float px = m0[0] * bw * 0.5f + m0[1] * bh * 0.5f + m0[2], py = m0[3] * bw * 0.5f + m0[4] * bh * 0.5f + m0[5];
+         const float qx = cx + (px - cx) * cs - (py - cy) * sn, qy = cy + (px - cx) * sn + (py - cy) * cs;
+         l.angle = std::remainder(l.angle + turn, 360.0f);
+         float m1[6];
+         LayerMatrix(l, m1);
+         l.x += qx - (m1[0] * bw * 0.5f + m1[1] * bh * 0.5f + m1[2]);
+         l.y += qy - (m1[3] * bw * 0.5f + m1[4] * bh * 0.5f + m1[5]);
+         if (l.warpOn)
+            for (int k = 0; k < 4; k++)
+            {
+               // Pulled corners are document offsets: they turn with the layer.
+               const float wx = l.warp[k * 2], wy = l.warp[k * 2 + 1];
+               l.warp[k * 2] = wx * cs - wy * sn;
+               l.warp[k * 2 + 1] = wx * sn + wy * cs;
+            }
+      }
+      // Guides do not turn with the picture: they go, as a turned crop leaves none in place.
+      mDoc.guidesX.clear();
+      mDoc.guidesY.clear();
+   }
+   CropTo(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, deletePixels);
+}
+
+void Scene2DNode::RotateCanvas(float degCw)
+{
+   Layers();
+   const float d = std::remainder(degCw, 360.0f);
+   if (std::fabs(d) < 1e-4f)
+      return;
+   const float r = d * 3.14159265358979f / 180.0f;
+   const float W = (float)mDoc.w, H = (float)mDoc.h;
+   const float nw = std::fabs(W * std::cos(r)) + std::fabs(H * std::sin(r));
+   const float nh = std::fabs(W * std::sin(r)) + std::fabs(H * std::cos(r));
+   // Right angles carry the guides: (x, y) about the centre turned clockwise on screen (y down).
+   const std::vector<float> gx = mDoc.guidesX, gy = mDoc.guidesY;
+   const int quarter = (int)std::lround(d / 90.0f);
+   const bool right = std::fabs(d - quarter * 90.0f) < 1e-3f;
+   CropRotated(W * 0.5f, H * 0.5f, std::round(nw), std::round(nh), -d);
+   if (!right)
+      return;
+   std::vector<float> ox, oy;
+   switch ((quarter % 4 + 4) % 4)
+   {
+      case 1:   // 90 clockwise: x' = H - y, y' = x
+         for (float g : gx) oy.push_back(g);
+         for (float g : gy) ox.push_back(H - g);
+         break;
+      case 2:   // 180
+         for (float g : gx) ox.push_back(W - g);
+         for (float g : gy) oy.push_back(H - g);
+         break;
+      case 3:   // 90 counter clockwise: x' = y, y' = W - x
+         for (float g : gx) oy.push_back(W - g);
+         for (float g : gy) ox.push_back(g);
+         break;
+      default: ox = gx; oy = gy; break;
+   }
+   mDoc.guidesX = ox;
+   mDoc.guidesY = oy;
+   Commit();
+}
+
+void Scene2DNode::FlipCanvas(bool vertical)
+{
+   Layers();
+   const float W = (float)mDoc.w, H = (float)mDoc.h;
+   for (Layer& l : mLayers)
+   {
+      if (l.kind == Kind::Fill || l.kind == Kind::Group || l.kind == Kind::Adjust)
+         continue;
+      BakeFit(*this, l);
+      float bw = 1, bh = 1, m[6];
+      LayerBox(l, bw, bh);
+      LayerMatrix(l, m);
+      const float cx = m[0] * bw * 0.5f + m[1] * bh * 0.5f + m[2], cy = m[3] * bw * 0.5f + m[4] * bh * 0.5f + m[5];
+      if (vertical)
+         l.flipY = !l.flipY;
+      else
+         l.flipX = !l.flipX;
+      l.angle = l.angle == 0.0f ? 0.0f : -l.angle;
+      if (l.warpOn)
+         for (int k = 0; k < 4; k++)
+            l.warp[k * 2 + (vertical ? 1 : 0)] = -l.warp[k * 2 + (vertical ? 1 : 0)];
+      float m1[6];
+      LayerMatrix(l, m1);
+      const float nx = m1[0] * bw * 0.5f + m1[1] * bh * 0.5f + m1[2], ny = m1[3] * bw * 0.5f + m1[4] * bh * 0.5f + m1[5];
+      l.x += (vertical ? cx : W - cx) - nx;
+      l.y += (vertical ? H - cy : cy) - ny;
+   }
+   for (float& g : vertical ? mDoc.guidesY : mDoc.guidesX)
+      g = (vertical ? H : W) - g;
+   ReframeSelection(0, 0, 0, 0);   // the outline no longer matches the picture: it goes, as after a crop
+   StoreSelection();               // commits
+}
+
+bool Scene2DNode::RevealAll()
+{
+   Layers();
+   float lo[2] = { 0.0f, 0.0f }, hi[2] = { (float)mDoc.w, (float)mDoc.h };
+   for (const Layer& l : mLayers)
+   {
+      if (l.kind == Kind::Fill || l.kind == Kind::Group || l.kind == Kind::Adjust || !Shown(l))
+         continue;
+      float a[2], b[2];
+      if (!Bounds(l.id, a, b))
+         continue;
+      lo[0] = std::min(lo[0], std::floor(a[0]));
+      lo[1] = std::min(lo[1], std::floor(a[1]));
+      hi[0] = std::max(hi[0], std::ceil(b[0]));
+      hi[1] = std::max(hi[1], std::ceil(b[1]));
+   }
+   if (lo[0] >= 0.0f && lo[1] >= 0.0f && hi[0] <= (float)mDoc.w && hi[1] <= (float)mDoc.h)
+      return false;
+   CropTo(lo[0], lo[1], hi[0], hi[1], false);
+   return true;
+}
+
+namespace
+{
+   // Row-major 3x3 homographies in double: the quad maths needs more than float near a steep horizon.
+   using H3 = std::array<double, 9>;
+
+   // The unit square onto quad q (TL TR BR BL), Heckbert's closed form. False when degenerate.
+   bool UnitToQuad(const double q[8], H3& m)
+   {
+      const double x0 = q[0], y0 = q[1], x1 = q[2], y1 = q[3], x2 = q[4], y2 = q[5], x3 = q[6], y3 = q[7];
+      const double sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+      double g = 0, k = 0;
+      if (std::fabs(sx) > 1e-12 || std::fabs(sy) > 1e-12)
+      {
+         const double dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+         const double den = dx1 * dy2 - dx2 * dy1;
+         if (std::fabs(den) < 1e-12)
+            return false;
+         g = (sx * dy2 - dx2 * sy) / den;
+         k = (dx1 * sy - sx * dy1) / den;
+      }
+      m = { x1 - x0 + g * x1, x3 - x0 + k * x3, x0, y1 - y0 + g * y1, y3 - y0 + k * y3, y0, g, k, 1.0 };
+      return true;
+   }
+
+   bool Invert3(const H3& m, H3& o)
+   {
+      const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+      const double A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+      const double det = a * A + b * B + c * C;
+      if (!std::isfinite(det) || std::fabs(det) < 1e-18)
+         return false;
+      o = { A / det, -(b * i - c * h) / det, (b * f - c * e) / det, B / det, (a * i - c * g) / det, -(a * f - c * d) / det,
+            C / det, -(a * h - b * g) / det, (a * e - b * d) / det };
+      return true;
+   }
+
+   // Every turn the same way, and not a straight angle (PhotoCraft convex_quad, either winding).
+   bool ConvexQuad(const double q[8])
+   {
+      int sign = 0;
+      double area2 = 0;
+      for (int i = 0; i < 4; i++)
+      {
+         const double* a = q + i * 2;
+         const double* b = q + (i + 1) % 4 * 2;
+         const double* c = q + (i + 2) % 4 * 2;
+         const double e1x = b[0] - a[0], e1y = b[1] - a[1], e2x = c[0] - b[0], e2y = c[1] - b[1];
+         const double cross = e1x * e2y - e1y * e2x;
+         if (!std::isfinite(cross) || std::fabs(cross) <= 1e-3 * std::hypot(e1x, e1y) * std::hypot(e2x, e2y))
+            return false;
+         const int s = cross > 0 ? 1 : -1;
+         if (sign != 0 && s != sign)
+            return false;
+         sign = s;
+         area2 += a[0] * b[1] - b[0] * a[1];
+      }
+      return std::fabs(area2) >= 2.0;
+   }
+
+   // The width and aspect ratio of the rectangle q shows, the principal point at (cx, cy) (Zhang and He,
+   // "Whiteboard scanning and image enhancement", 2007, as PhotoCraft's perspective_estimate). False when two
+   // sides are too near parallel to fix the focal length.
+   bool PerspectiveEstimate(const double q[8], double cx, double cy, double& width, double& aspect)
+   {
+      H3 m;
+      if (!UnitToQuad(q, m))
+         return false;
+      const double a = m[0], b = m[1], d = m[3], e = m[4], g = m[6], h = m[7];
+      constexpr double kMinForeshortening = 0.005;
+      if (std::min(std::fabs(g), std::fabs(h)) < kMinForeshortening)
+         return false;
+      const double ux = a - g * cx, uy = d - g * cy, vx = b - h * cx, vy = e - h * cy;
+      const double focal2 = -(ux * vx + uy * vy) / (g * h);
+      if (!std::isfinite(focal2) || focal2 <= 0)
+         return false;
+      const double focal = std::sqrt(focal2);
+      aspect = std::hypot(std::hypot(ux, uy), g * focal) / std::hypot(std::hypot(vx, vy), h * focal);
+      // The widest horizontal scale at a corner, so the nearest part keeps its detail.
+      const double st[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+      width = 0;
+      for (int i = 0; i < 4; i++)
+      {
+         const double x = q[i * 2], y = q[i * 2 + 1];
+         width = std::max(width, std::hypot(a - x * g, d - y * g) / (1.0 + g * st[i][0] + h * st[i][1]));
+      }
+      return std::isfinite(width) && std::isfinite(aspect) && aspect > 0;
+   }
+
+   // The estimate, or false when a pixel of click error on any corner swings its proportions over 10 %.
+   bool PerspectiveSize(const double q[8], double cx, double cy, double& w, double& h)
+   {
+      double width = 0, aspect = 1;
+      if (!PerspectiveEstimate(q, cx, cy, width, aspect))
+         return false;
+      constexpr double kMaxAspectSwing = 0.1;
+      for (int c = 0; c < 8; c++)
+         for (double step : { -1.0, 1.0 })
+         {
+            double n[8];
+            std::copy(q, q + 8, n);
+            n[c] += step;
+            double w2 = 0, a2 = 1;
+            if (!PerspectiveEstimate(n, cx, cy, w2, a2) || std::fabs(a2 / aspect - 1.0) > kMaxAspectSwing)
+               return false;
+         }
+      w = width;
+      h = width / aspect;
+      return true;
+   }
+}
+
+bool Scene2DNode::PerspectiveCropSize(const float qf[8], float cx, float cy, int w, int h, int& outW, int& outH)
+{
+   double q[8];
+   std::copy(qf, qf + 8, q);
+   if (!ConvexQuad(q))
+      return false;
+   const auto len = [&](int i, int j) { return std::hypot(q[j * 2] - q[i * 2], q[j * 2 + 1] - q[i * 2 + 1]); };
+   double fw = 0, fh = 0;
+   if (w > 0 && h > 0)
+   {
+      fw = w;
+      fh = h;
+   }
+   else if (w > 0 || h > 0)
+   {
+      // One side given: the other keeps the mean top/bottom by mean left/right proportions.
+      const double meanW = (len(0, 1) + len(3, 2)) * 0.5, meanH = (len(0, 3) + len(1, 2)) * 0.5;
+      if (meanW <= 0 || meanH <= 0)
+         return false;
+      fw = w > 0 ? w : h * meanW / meanH;
+      fh = h > 0 ? h : w * meanH / meanW;
+   }
+   else
+   {
+      // Free: the rectangle shown in perspective when that is recoverable and plausible, else the longest edges.
+      const double edgeW = std::max(len(0, 1), len(3, 2)), edgeH = std::max(len(0, 3), len(1, 2));
+      constexpr double kMaxEstimateRatio = 4.0;
+      const auto plausible = [&](double v, double edge) { return std::isfinite(v) && v >= edge / kMaxEstimateRatio && v <= edge * kMaxEstimateRatio; };
+      double pw = 0, ph = 0;
+      if (PerspectiveSize(q, cx, cy, pw, ph) && plausible(pw, edgeW) && plausible(ph, edgeH))
+      {
+         fw = pw;
+         fh = ph;
+      }
+      else
+      {
+         fw = edgeW;
+         fh = edgeH;
+      }
+   }
+   outW = std::clamp((int)std::lround(fw), 1, GLUtil::kMaxTargetSide);
+   outH = std::clamp((int)std::lround(fh), 1, GLUtil::kMaxTargetSide);
+   return true;
+}
+
+bool Scene2DNode::PerspectiveCrop(const float qf[8], int w, int h)
+{
+   Layers();
+   int W = 0, Hh = 0;
+   if (!PerspectiveCropSize(qf, mDoc.w * 0.5f, mDoc.h * 0.5f, w, h, W, Hh))
+      return false;
+   // Document to output: the inverse of the output rectangle onto the quad.
+   double q[8];
+   std::copy(qf, qf + 8, q);
+   H3 sq, toDoc, toOut;
+   if (!UnitToQuad(q, sq))
+      return false;
+   toDoc = sq;
+   for (int r = 0; r < 3; r++)
+   {
+      toDoc[r * 3] /= W;
+      toDoc[r * 3 + 1] /= Hh;
+   }
+   if (!Invert3(toDoc, toOut))
+      return false;
+   // Points inside the quad come out with a positive w.
+   const double qcx = (q[0] + q[2] + q[4] + q[6]) * 0.25, qcy = (q[1] + q[3] + q[5] + q[7]) * 0.25;
+   if (toOut[6] * qcx + toOut[7] * qcy + toOut[8] < 0)
+      for (double& v : toOut)
+         v = -v;
+   const auto map = [&](double x, double y, float& ox, float& oy) {
+      const double z = toOut[6] * x + toOut[7] * y + toOut[8];
+      if (!(z > 1e-9))
+         return false;
+      ox = (float)((toOut[0] * x + toOut[1] * y + toOut[2]) / z);
+      oy = (float)((toOut[3] * x + toOut[4] * y + toOut[5]) / z);
+      return std::isfinite(ox) && std::isfinite(oy);
+   };
+   // Every layer's new corner warp first, so a layer past the horizon (or a 3D card, whose map moves with the
+   // document size) leaves the document untouched.
+   struct Plan { int index; float warp[8]; };
+   struct Bake { int id; std::vector<uint8_t> px; };
+   std::vector<Plan> plans;
+   std::vector<Bake> bakes;
+   for (int i = 0; i < (int)mLayers.size(); i++)
+   {
+      Layer& l = mLayers[i];
+      if (l.kind == Kind::Fill || l.kind == Kind::Group || l.kind == Kind::Adjust)
+         continue;   // the document itself: they fill the new size as they are
+      if (l.is3d)
+         return false;
+      BakeFit(*this, l);
+      float bw = 1, bh = 1, hNow[9], m[6];
+      LayerBox(l, bw, bh);
+      if (!LayerHomography(l, hNow))
+         return false;
+      LayerMatrix(l, m);
+      Plan p{ i, {} };
+      bool past = false;
+      const float box[8] = { 0, 0, bw, 0, bw, bh, 0, bh };
+      for (int k = 0; k < 4 && !past; k++)
+      {
+         const float bx = box[k * 2], by = box[k * 2 + 1];
+         const float z = hNow[6] * bx + hNow[7] * by + hNow[8];
+         if (!(z > 1e-6f))
+            return false;
+         const double dx = (hNow[0] * bx + hNow[1] * by + hNow[2]) / z, dy = (hNow[3] * bx + hNow[4] * by + hNow[5]) / z;
+         float ox = 0, oy = 0;
+         if (!map(dx, dy, ox, oy))
+         {
+            past = true;   // this corner lies beyond the quad's horizon: no corner warp can carry the layer
+            break;
+         }
+         // The plain (unwarped) corner, and the pull that puts it where the map sends it.
+         p.warp[k * 2] = ox - (m[0] * bx + m[1] * by + m[2]);
+         p.warp[k * 2 + 1] = oy - (m[3] * bx + m[4] * by + m[5]);
+      }
+      if (!past)
+      {
+         plans.push_back(p);
+         continue;
+      }
+      // PhotoCraft #7557: a layer reaching past the horizon is resampled through the quad (bilinear, premultiplied)
+      // into a paint layer of the new size, as Photoshop resamples, instead of refusing the crop.
+      const int bakeId = l.id;   // RenderLayerAlone puts the layer list back: l may not survive it
+      std::vector<uint8_t> pic;
+      if (!RenderLayerAlone(bakeId, 0, pic) || pic.size() != (size_t)mDoc.w * mDoc.h * 4)
+         return false;
+      Bake b{ bakeId, std::vector<uint8_t>((size_t)W * Hh * 4, 0) };
+      const int DW = mDoc.w, DH = mDoc.h;
+      for (int oy = 0; oy < Hh; oy++)
+         for (int ox = 0; ox < W; ox++)
+         {
+            const double u = ox + 0.5, v = oy + 0.5, z = toDoc[6] * u + toDoc[7] * v + toDoc[8];
+            if (!(std::fabs(z) > 1e-12))
+               continue;
+            const double sx = (toDoc[0] * u + toDoc[1] * v + toDoc[2]) / z - 0.5, sy = (toDoc[3] * u + toDoc[4] * v + toDoc[5]) / z - 0.5;
+            if (!(sx > -1.0 && sy > -1.0 && sx < DW && sy < DH))
+               continue;
+            const int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+            const double fx = sx - x0, fy = sy - y0;
+            double acc[4] = { 0, 0, 0, 0 };
+            for (int t = 0; t < 4; t++)
+            {
+               const int xx = x0 + (t & 1), yy = y0 + (t >> 1);
+               if (xx < 0 || yy < 0 || xx >= DW || yy >= DH)
+                  continue;
+               const double wgt = ((t & 1) ? fx : 1.0 - fx) * ((t >> 1) ? fy : 1.0 - fy);
+               const uint8_t* s = &pic[((size_t)yy * DW + xx) * 4];
+               const double a = s[3] / 255.0;
+               for (int c = 0; c < 3; c++)
+                  acc[c] += wgt * s[c] * a;
+               acc[3] += wgt * a;
+            }
+            if (acc[3] <= 0.0)
+               continue;
+            uint8_t* d = &b.px[((size_t)oy * W + ox) * 4];
+            for (int c = 0; c < 3; c++)
+               d[c] = (uint8_t)std::clamp((int)std::lround(acc[c] / acc[3]), 0, 255);
+            d[3] = (uint8_t)std::clamp((int)std::lround(acc[3] * 255.0), 0, 255);
+         }
+      bakes.push_back(std::move(b));
+   }
+   for (const Plan& p : plans)
+   {
+      Layer& l = mLayers[p.index];
+      l.warpOn = true;
+      std::copy(p.warp, p.warp + 8, l.warp);
+   }
+   for (Bake& b : bakes)
+   {
+      const Layer* old = FindConst(b.id);
+      if (old == nullptr)
+         continue;
+      const std::string name = old->name;
+      const float opacity = old->opacity;
+      const int blend = old->blend;
+      const bool visible = old->visible, clip = old->clip;
+      const int nid = AddFileLayer(old->parent, name, 0, 0, W, Hh, b.px, b.id);
+      if (Layer* nl = FindLayer(nid))
+      {
+         nl->opacity = opacity;
+         nl->blend = blend;
+         nl->visible = visible;
+         nl->clip = clip;
+      }
+      RemoveLayer(b.id);
+      std::fprintf(stderr, "PROBE perspective crop resampled layer %d past the horizon into %d\n", b.id, nid);
+   }
+   mDoc.guidesX.clear();
+   mDoc.guidesY.clear();
+   CropTo(0, 0, (float)W, (float)Hh);
+   return true;
 }
 
 // ---- saved text ---------------------------------------------------------
 
 void Scene2DNode::Commit()
 {
+   if (mText != mParsedText)
+      Parse();   // never write unparsed state over newer text (a node Undo just rebuilt holds an empty list)
    Serialize();
 }
 
 // One line per fact, like the 3D View, so a patch diff reads and an agent can write it by hand.
 void Scene2DNode::Serialize()
 {
+   for (Layer& l : mLayers)
+      if (l.kind == Kind::Text)
+         SyncTextRuns(l);   // fold summary-field and text edits into the runs before they are written
    std::ostringstream o;
    const Document& d = mDoc;
    o << "next " << mNextId << "\n";
@@ -2036,6 +3214,12 @@ void Scene2DNode::Serialize()
      << d.bgColor[2] << " " << +d.ratioLock << " " << +d.rulers << " " << +d.grid << " " << +d.snap << " "
      << +d.guidesOn << " " << d.gridSize << " " << d.gridSubdiv << " " << d.fps << " " << d.seconds << " "
      << +d.linear << " " << +d.headroom << "\n";
+   if (d.dpi != 72.0f)
+      o << "dpi " << d.dpi << "\n";
+   if (!d.name.empty())
+      o << "docname " << EscapeToken(d.name) << "\n";
+   if (d.guidesLocked)
+      o << "guideslock 1\n";
    if (!d.guidesX.empty())
    {
       o << "guidesx";
@@ -2059,6 +3243,14 @@ void Scene2DNode::Serialize()
       o << "brushlive 1\n";
    for (const ModSlot& m : d.slots)
       o << "mslot " << m.layer << " " << m.field << " " << m.slot << "\n";
+   // Named type styles: "cstyle id name attrs", "pstyle id name para chr", "pbasic para chr" (attrs as k=v;k=v).
+   if (!d.textStyles.basic.para.empty() || !d.textStyles.basic.chr.empty())
+      o << "pbasic " << EscapeToken(AttrsText(d.textStyles.basic.para)) << " " << EscapeToken(AttrsText(d.textStyles.basic.chr)) << "\n";
+   for (const CharStyleDef& c : d.textStyles.character)
+      o << "cstyle " << c.id << " " << EscapeToken(c.name) << " " << EscapeToken(AttrsText(c.attrs)) << "\n";
+   for (const ParaStyleDef& p : d.textStyles.paragraph)
+      o << "pstyle " << p.id << " " << EscapeToken(p.name) << " " << EscapeToken(AttrsText(p.para)) << " "
+        << EscapeToken(AttrsText(p.chr)) << "\n";
    if (quickMask)
       o << "qmask 1\n";
    auto selLine = [&](const char* key, const SelStore& st)
@@ -2072,17 +3264,38 @@ void Scene2DNode::Serialize()
    };
    if (mSelStore.w == d.w && mSelStore.h == d.h && !mSelStore.keys.empty())
       selLine("sel", mSelStore);
+   if (!mSelApronStore.keys.empty())
+   {
+      const ApronStore& as = mSelApronStore;
+      o << "selapron " << as.x0 << " " << as.y0 << " " << as.w << " " << as.h;
+      for (const std::string& k : as.keys) o << " " << k;
+      o << "\n";
+   }
    for (const SelStore& st : mSelSaved)
       selLine("selsave", st);
+   // Paths: one line per item, "dpath name op closed n x y inX inY outX outY ..."
+   for (const DocPath& p : mPaths)
+      for (const Shape& sh : p.subs)
+      {
+         o << "dpath " << EscapeToken(p.name) << " " << sh.op << " " << +sh.closed << " " << sh.pts.size() / 6;
+         for (float v : sh.pts) o << " " << v;
+         o << "\n";
+      }
+   if (!mClipPath.empty())
+      o << "clippath " << EscapeToken(mClipPath) << "\n";
    for (const Layer& l : mLayers)
    {
       o << "layer " << l.id << " " << (int)l.kind << " " << l.parent << " " << l.uid << " " << +l.visible << " "
         << l.blend << " " << l.opacity << " " << l.fill << " " << l.lock << " " << l.label << " " << +l.clip << " "
         << +l.open << "\n";
+      if (l.link != 0)
+         o << "link " << l.id << " " << l.link << "\n";
       o << "xf " << l.id << " " << l.x << " " << l.y << " " << l.sx << " " << l.sy << " " << l.angle << " " << l.ax
         << " " << l.ay << " " << +l.flipX << " " << +l.flipY << " " << l.fit << " " << +l.nearest << "\n";
       if (l.shear != 0.0f || l.blendGamma != 2.2f || l.aaMode != 0 || l.noExport)
          o << "lx " << l.id << " " << l.shear << " " << l.blendGamma << " " << l.aaMode << " " << +l.noExport << "\n";
+      if (l.typeAA != 0)
+         o << "taa " << l.id << " " << l.typeAA << "\n";
       if (!l.name.empty())
          o << "name " << l.id << " " << l.name << "\n";
       if (l.cropOn || l.crop[0] != 0 || l.crop[1] != 0 || l.crop[2] != 0 || l.crop[3] != 0)
@@ -2094,6 +3307,8 @@ void Scene2DNode::Serialize()
       if (l.kind == Kind::Adjust)
          o << "adj " << l.id << " " << l.adjType << " " << l.adjAmt << " " << l.adjTo << " " << l.adjDrive << " " << +l.adjMap
            << "\n";
+      if (l.kind == Kind::Adjust && l.adjDither)
+         o << "gmdither " << l.id << " 1\n";
       if (l.kind == Kind::Adjust && l.adjType == kAdjLevels)
          o << "levels " << l.id << " " << l.levels[0] << " " << l.levels[1] << " " << l.levels[2] << " " << l.levels[3] << "\n";
       if (l.kind == Kind::Adjust && l.adjType == kAdjCurves)
@@ -2114,6 +3329,8 @@ void Scene2DNode::Serialize()
             WriteStops(o, l.stops);
             o << "\n";
          }
+         if (l.kind == Kind::Fill && (l.fillScale != 1.0f || l.fillOff[0] != 0.0f || l.fillOff[1] != 0.0f))
+            o << "fillg " << l.id << " " << l.fillScale << " " << l.fillOff[0] << " " << l.fillOff[1] << "\n";
          if (l.kind == Kind::Fill && (l.fillNoise > 0.0f || !l.fillImage.empty()))
             o << "fillx " << l.id << " " << l.fillNoise << " " << EscapeToken(l.fillImage) << "\n";
       }
@@ -2146,18 +3363,22 @@ void Scene2DNode::Serialize()
          for (int i = 0; i < 4; i++) o << " " << sh.cornerR[i] << " " << sh.cornerType[i];
          o << " " << sh.miter << " " << sh.dashPhase << " " << +sh.balanced << " " << sh.arrowS << " " << sh.arrowE << " "
            << sh.arrowSize << " " << sh.taperS << " " << sh.taperE << " " << sh.pressMin << " " << +sh.behind << " "
-           << +sh.scaleStroke;
+           << +sh.scaleStroke << " " << sh.arrowConcave;
+         o << " " << sh.strokeType << " " << sh.strokeAngle;
+         WriteStops(o, sh.strokeStops);
          o << "\n";
       };
       if (l.kind == Kind::Vector)
       {
          o << "vsize " << l.id << " " << l.pw << " " << l.ph << "\n";
+         if (l.SoftShape())
+            o << "vsoft " << l.id << " " << l.shapeFeather << " " << l.shapeDensity << "\n";
          for (const Shape& sh : l.shapes)
             shapeLine("shape", sh);
       }
       if (l.hasVMask)
       {
-         o << "vmask " << l.id << " " << +l.vmaskOn << " " << +l.vmaskInvert << " " << l.vmaskFeather << "\n";
+         o << "vmask " << l.id << " " << +l.vmaskOn << " " << +l.vmaskInvert << " " << l.vmaskFeather << " " << l.vmaskDensity << "\n";
          for (const Shape& sh : l.vmask)
             shapeLine("vshape", sh);
       }
@@ -2187,6 +3408,36 @@ void Scene2DNode::Serialize()
          if (l.indentL != 0 || l.indentR != 0 || l.indentFirst != 0 || l.spaceBefore != 0 || l.spaceAfter != 0)
             o << "tpara " << l.id << " " << l.indentL << " " << l.indentR << " " << l.indentFirst << " " << l.spaceBefore << " "
               << l.spaceAfter << "\n";
+         if (l.typeMode != 0 || l.vertical || l.pathOffset != 0 || l.pathFlip)
+            o << "ttype " << l.id << " " << l.typeMode << " " << l.pathOffset << " " << +l.pathFlip << " " << +l.vertical << "\n";
+         // The end point only when set, so files without it stay as they were (and load as "the path's end").
+         if (l.pathEnd >= 0.0f)
+            o << "tpend " << l.id << " " << l.pathEnd << "\n";
+         for (const Shape& sh : l.typePath)
+         {
+            o << "tpath " << l.id << " " << sh.op << " " << +sh.closed << " " << sh.pts.size() / 6;
+            for (float v : sh.pts) o << " " << v;
+            o << "\n";
+         }
+         if (l.warpStyle != 0)
+            o << "twarp " << l.id << " " << l.warpStyle << " " << l.warpBend << " " << l.warpH << " " << l.warpV << " "
+              << +l.warpVert << "\n";
+         // Styled runs, only when the text is not one plain run: "trun layer len charStyle font size tracking r g b a b i u".
+         // Tail (optional, newer files): features (- = none) kernMode kern caps.
+         if (l.runs.size() > 1 || (l.runs.size() == 1 && !l.runs[0].st.Plain()))
+            for (const TextRun& r : l.runs)
+            {
+               o << "trun " << l.id << " " << r.len << " " << r.st.charStyle << " " << EscapeToken(r.st.font) << " " << r.st.size
+                 << " " << r.st.tracking;
+               for (float v : r.st.c) o << " " << v;
+               o << " " << +r.st.bold << " " << +r.st.italic << " " << +r.st.underline;
+               if (!r.st.features.empty() || r.st.kernMode != 0 || r.st.kern != 0.0f || r.st.caps)
+                  o << " " << (r.st.features.empty() ? std::string("-") : EscapeToken(r.st.features)) << " " << r.st.kernMode << " "
+                    << r.st.kern << " " << +r.st.caps;
+               o << "\n";
+            }
+         if (l.paraStyle != 0)
+            o << "tpstyle " << l.id << " " << l.paraStyle << "\n";
       }
       if (l.is3d || l.z != 0 || l.az != 0 || l.rx != 0 || l.ry != 0 || l.orient[0] != 0 || l.orient[1] != 0 ||
           l.orient[2] != 0 || l.collapse)
@@ -2230,6 +3481,12 @@ void Scene2DNode::Serialize()
          for (const std::string& k : l.mtiles) o << " " << k;
          o << "\n";
       }
+      if (l.HasFilterMask())
+      {
+         o << "fmask " << l.id << " " << l.fmw << " " << l.fmh;
+         for (const std::string& k : l.fmtiles) o << " " << k;
+         o << "\n";
+      }
    }
    mText = o.str();
    mParsedText = mText;
@@ -2243,7 +3500,10 @@ void Scene2DNode::Parse()
    panelOnly = false;
    mNextId = 1;
    mSelStore = SelStore();
+   mSelApronStore = ApronStore();
    mSelSaved.clear();
+   mPaths.clear();
+   mClipPath.clear();
    quickMask = false;
    std::map<int, int> alias;   // a repeated layer id: the later layer's new id, for the lines that follow it
    std::istringstream in(mText);
@@ -2286,6 +3546,19 @@ void Scene2DNode::Parse()
       }
       else if (key == "qmask")
          quickMask = true;
+      else if (key == "selapron")
+      {
+         ApronStore as;
+         std::string k;
+         s >> as.x0 >> as.y0 >> as.w >> as.h;
+         while (s >> k)
+            as.keys.push_back(k == "+" || TileStore::IsKey(k.data(), k.size()) ? k : "-");
+         const int lim = 3 * GLUtil::kMaxTargetSide;
+         if (as.w <= 0 || as.h <= 0 || as.w > lim || as.h > lim || std::abs(as.x0) > lim || std::abs(as.y0) > lim)
+            continue;
+         as.keys.resize((size_t)((as.w + TileStore::kTile - 1) / TileStore::kTile) * (size_t)((as.h + TileStore::kTile - 1) / TileStore::kTile), "-");
+         mSelApronStore = as;
+      }
       else if (key == "sel" || key == "selsave")
       {
          SelStore st;
@@ -2303,11 +3576,103 @@ void Scene2DNode::Parse()
          else if (!st.name.empty())
             mSelSaved.push_back(st);
       }
+      else if (key == "dpath")
+      {
+         std::string name;
+         Shape sh;
+         int op = 0, closed = 0;
+         size_t n = 0;
+         if (!(s >> name >> op >> closed >> n) || n == 0 || n > (size_t)kTraceShapesMax * 64)
+            continue;
+         sh.type = Shape::kPath;
+         sh.op = std::clamp(op, 0, (int)Shape::kXor);
+         sh.closed = closed != 0;
+         sh.pts.resize(n * 6);
+         bool ok = true;
+         for (float& v : sh.pts)
+            if (!(s >> v) || !std::isfinite(v) || std::fabs(v) > kPathCoordMax)
+               ok = false;
+         if (!ok)
+            continue;
+         name = UnescapeToken(name);
+         auto it = std::find_if(mPaths.begin(), mPaths.end(), [&](const DocPath& p) { return p.name == name; });
+         if (it == mPaths.end())
+            it = mPaths.insert(mPaths.end(), DocPath{ name, {} });
+         it->subs.push_back(std::move(sh));
+      }
+      else if (key == "clippath")
+      {
+         std::string name;
+         if (s >> name)
+            mClipPath = UnescapeToken(name);
+      }
+      else if (key == "guideslock")
+      {
+         int v = 0;
+         s >> v;
+         mDoc.guidesLocked = v != 0;
+      }
+      else if (key == "docname")
+      {
+         std::string v;
+         if (s >> v)
+            mDoc.name = UnescapeToken(v);
+      }
+      else if (key == "dpi")
+      {
+         float v = 72.0f;
+         if (s >> v && v > 0 && std::isfinite(v))
+            mDoc.dpi = v;
+      }
       else if (key == "guidesx" || key == "guidesy")
       {
          float g = 0;
          while (s >> g)
             (key == "guidesx" ? mDoc.guidesX : mDoc.guidesY).push_back(g);
+      }
+      else if (key == "cstyle" || key == "pstyle" || key == "pbasic")
+      {
+         TextStyles& ts = mDoc.textStyles;
+         uint32_t id = 0;
+         std::string name, pa, ca;
+         if (key == "pbasic")
+         {
+            StyleAttrs a, b;
+            ParaStyle pp;
+            RunStyle cp;
+            if (s >> pa >> ca && ParseAttrsText(UnescapeToken(pa), a) && ParseAttrsText(UnescapeToken(ca), b) &&
+                ApplyParaAttrs(pp, a) && ApplyCharAttrs(cp, b))
+            {
+               ts.basic.para = a;
+               ts.basic.chr = b;
+            }
+         }
+         else if (key == "cstyle")
+         {
+            CharStyleDef c;
+            if (s >> id >> name >> ca && id != 0 && ts.Char(id) == nullptr && ParseAttrsText(UnescapeToken(ca), c.attrs))
+            {
+               RunStyle cp;
+               c.id = id;
+               c.name = UnescapeToken(name);
+               if (!c.name.empty() && ApplyCharAttrs(cp, c.attrs))
+                  ts.character.push_back(c);
+            }
+         }
+         else
+         {
+            ParaStyleDef p;
+            if (s >> id >> name >> pa >> ca && id != 0 && ts.Para(id) == nullptr && ParseAttrsText(UnescapeToken(pa), p.para) &&
+                ParseAttrsText(UnescapeToken(ca), p.chr))
+            {
+               ParaStyle pp;
+               RunStyle cp;
+               p.id = id;
+               p.name = UnescapeToken(name);
+               if (!p.name.empty() && ApplyParaAttrs(pp, p.para) && ApplyCharAttrs(cp, p.chr))
+                  ts.paragraph.push_back(p);
+            }
+         }
       }
       else if (key == "mslot")
       {
@@ -2380,6 +3745,8 @@ void Scene2DNode::Parse()
             l->flipY = fy != 0;
             l->nearest = nearest != 0;
          }
+         else if (key == "link")
+            s >> l->link;
          else if (key == "lx")
          {
             int ne = 0;
@@ -2388,6 +3755,21 @@ void Scene2DNode::Parse()
             l->blendGamma = std::isfinite(l->blendGamma) ? std::clamp(l->blendGamma, 0.1f, 10.0f) : 2.2f;
             l->aaMode = std::clamp(l->aaMode, 0, 2);
             l->noExport = ne != 0;
+         }
+         else if (key == "taa")
+         {
+            s >> l->typeAA;
+            l->typeAA = std::clamp(l->typeAA, 0, (int)kTypeAACount - 1);
+         }
+         else if (key == "fillg")
+         {
+            float sc = 1.0f, ox = 0.0f, oy = 0.0f;
+            if (s >> sc >> ox >> oy && std::isfinite(sc) && std::isfinite(ox) && std::isfinite(oy))
+            {
+               l->fillScale = std::clamp(sc, params::view2d::fill_scale_lo, params::view2d::fill_scale_hi);
+               l->fillOff[0] = std::clamp(ox, params::view2d::fill_offset_lo, params::view2d::fill_offset_hi);
+               l->fillOff[1] = std::clamp(oy, params::view2d::fill_offset_lo, params::view2d::fill_offset_hi);
+            }
          }
          else if (key == "fillx")
          {
@@ -2468,6 +3850,12 @@ void Scene2DNode::Parse()
             l->adjDrive = std::clamp(l->adjDrive, 0, kDrives);
             l->adjMap = map != 0;
          }
+         else if (key == "gmdither")
+         {
+            int on = 0;
+            s >> on;
+            l->adjDither = on != 0;
+         }
          else if (key == "relief")
          {
             s >> l->reliefMat >> l->reliefLight >> l->reliefElev >> l->reliefDepth;
@@ -2520,15 +3908,25 @@ void Scene2DNode::Parse()
             l->pw = std::clamp(l->pw, 1, GLUtil::kMaxTargetSide);
             l->ph = std::clamp(l->ph, 1, GLUtil::kMaxTargetSide);
          }
+         else if (key == "vsoft")
+         {
+            float feather = 0.0f, density = 1.0f;
+            s >> feather >> density;
+            // Hostile values render as the nearest valid ones (PhotoCraft hostile_values_render).
+            l->shapeFeather = std::isfinite(feather) ? std::clamp(feather, 0.0f, 128.0f) : 0.0f;
+            l->shapeDensity = std::isfinite(density) ? std::clamp(density, 0.0f, 1.0f) : 1.0f;
+         }
          else if (key == "vmask")
          {
             int on = 1, inv = 0;
-            float feather = 0.0f;
+            float feather = 0.0f, density = 1.0f;
             s >> on;
             if (s >> inv)
                l->vmaskInvert = inv != 0;
-            if (s >> feather)
-               l->vmaskFeather = std::clamp(feather, 0.0f, 128.0f);
+            if (s >> feather)   // a hostile value renders as the nearest valid one (PhotoCraft hostile_values_render)
+               l->vmaskFeather = std::isfinite(feather) ? std::clamp(feather, 0.0f, 128.0f) : 0.0f;
+            if (s >> density)
+               l->vmaskDensity = std::isfinite(density) ? std::clamp(density, 0.0f, 1.0f) : 1.0f;
             l->hasVMask = true;
             l->vmaskOn = on != 0;
          }
@@ -2582,8 +3980,19 @@ void Scene2DNode::Parse()
                   sh.scaleStroke = sc != 0;
                   sh.arrowS = std::clamp(sh.arrowS, 0, 5);
                   sh.arrowE = std::clamp(sh.arrowE, 0, 5);
+                  float cc = 0.0f;
+                  if (s >> cc && std::isfinite(cc))   // whole percents; an old 0..100 value is clamped, not refused
+                     sh.arrowConcave = std::clamp(std::round(cc), -Shape::kArrowConcaveMax, Shape::kArrowConcaveMax);
                   sh.noise = std::clamp(sh.noise, 0.0f, 1.0f);
                   sh.miter = std::clamp(sh.miter, 1.0f, 100.0f);
+                  int stype = 0;
+                  float sangle = 90.0f;
+                  if (s >> stype >> sangle && std::isfinite(sangle))
+                  {
+                     sh.strokeType = std::clamp(stype, 0, 4);
+                     sh.strokeAngle = sangle;
+                     ReadStops(s, sh.strokeStops);
+                  }
                }
             }
             (key == "shape" ? l->shapes : l->vmask).push_back(sh);
@@ -2644,9 +4053,90 @@ void Scene2DNode::Parse()
          }
          else if (key == "tpara")
             s >> l->indentL >> l->indentR >> l->indentFirst >> l->spaceBefore >> l->spaceAfter;
-         else if (key == "paint" || key == "pmask")
+         else if (key == "trun")
          {
-            const bool mask = key == "pmask";
+            TextRun r;
+            std::string font;
+            int b = 0, i = 0, u = 0;
+            if (s >> r.len >> r.st.charStyle >> font >> r.st.size >> r.st.tracking >> r.st.c[0] >> r.st.c[1] >> r.st.c[2] >>
+                    r.st.c[3] >> b >> i >> u &&
+                std::isfinite(r.st.size) && std::isfinite(r.st.tracking) && r.len <= l->text.size() + 4)
+            {
+               r.st.font = UnescapeToken(font);
+               r.st.size = std::clamp(r.st.size, 1.0f, 2000.0f);
+               for (float& v : r.st.c)
+                  v = unit(v);
+               r.st.bold = b != 0;
+               r.st.italic = i != 0;
+               r.st.underline = u != 0;
+               std::string feats;
+               int km = 0, cp = 0;
+               float kv = 0.0f;
+               if (s >> feats >> km >> kv >> cp)
+               {
+                  r.st.features = feats == "-" ? std::string() : UnescapeToken(feats);
+                  r.st.kernMode = std::clamp(km, 0, 2);
+                  r.st.kern = std::isfinite(kv) ? std::clamp(kv, -1000.0f, 10000.0f) : 0.0f;
+                  r.st.caps = cp != 0;
+               }
+               l->runs.push_back(r);
+            }
+         }
+         else if (key == "tpstyle")
+            s >> l->paraStyle;
+         else if (key == "ttype")
+         {
+            int mode = 0, flip = 0, vert = 0;
+            float off = 0.0f;
+            if (s >> mode >> off >> flip >> vert)
+            {
+               l->typeMode = std::clamp(mode, 0, 2);
+               l->pathOffset = std::isfinite(off) ? off : 0.0f;
+               l->pathFlip = flip != 0;
+               l->vertical = vert != 0;
+            }
+         }
+         else if (key == "tpend")
+         {
+            float e = -1.0f;
+            if (s >> e)
+               l->pathEnd = std::isfinite(e) && e >= 0.0f ? std::min(e, 1.0f) : -1.0f;
+         }
+         else if (key == "tpath")
+         {
+            Shape sh;
+            int op = 0, closed = 0;
+            size_t n = 0;
+            if (s >> op >> closed >> n && n > 0 && n <= (size_t)kTypePathAnchorsMax)
+            {
+               sh.type = Shape::kPath;
+               sh.op = std::clamp(op, 0, (int)Shape::kXor);
+               sh.closed = closed != 0;
+               sh.pts.resize(n * 6);
+               bool ok = true;
+               for (float& v : sh.pts)
+                  if (!(s >> v) || !std::isfinite(v) || std::fabs(v) > kPathCoordMax)
+                     ok = false;
+               if (ok)
+                  l->typePath.push_back(std::move(sh));
+            }
+         }
+         else if (key == "twarp")
+         {
+            int style = 0, vert = 0;
+            float b = 50.0f, h = 0.0f, v = 0.0f;
+            if (s >> style >> b >> h >> v >> vert && std::isfinite(b) && std::isfinite(h) && std::isfinite(v))
+            {
+               l->warpStyle = std::clamp(style, 0, kWarpStyleCount - 1);
+               l->warpBend = std::clamp(b, -100.0f, 100.0f);
+               l->warpH = std::clamp(h, -100.0f, 100.0f);
+               l->warpV = std::clamp(v, -100.0f, 100.0f);
+               l->warpVert = vert != 0;
+            }
+         }
+         else if (key == "paint" || key == "pmask" || key == "fmask")
+         {
+            const bool mask = key == "pmask", fx = key == "fmask";
             int on = 1, w = 0, h = 0;
             if (mask)
                s >> on;
@@ -2659,7 +4149,13 @@ void Scene2DNode::Parse()
             while (keys.size() < n && s >> k)
                keys.push_back(TileStore::IsKey(k.data(), k.size()) ? k : "-");
             keys.resize(n, "-");
-            if (mask)
+            if (fx)
+            {
+               l->fmw = w;
+               l->fmh = h;
+               l->fmtiles = keys;
+            }
+            else if (mask)
             {
                l->pmaskOn = on != 0;
                l->mw = w;
@@ -2675,6 +4171,23 @@ void Scene2DNode::Parse()
          }
       }
    }
+   // Runs: a style id that names no style falls back (None / Basic Paragraph); the runs then cover the text and lead
+   // the summary fields. No runs: one run from the fields, made on the next sync.
+   for (Layer& l : mLayers)
+   {
+      if (l.kind != Kind::Text)
+      {
+         l.runs.clear();
+         continue;
+      }
+      if (l.paraStyle != 0 && mDoc.textStyles.Para(l.paraStyle) == nullptr)
+         l.paraStyle = 0;
+      for (TextRun& r : l.runs)
+         if (r.st.charStyle != 0 && mDoc.textStyles.Char(r.st.charStyle) == nullptr)
+            r.st.charStyle = 0;
+      if (!l.runs.empty())
+         NormalizeRuns(l);
+   }
    RestoreSelection();
    // A parent that is not a group (hand-written text) puts the layer back at the top level.
    for (Layer& l : mLayers)
@@ -2682,6 +4195,23 @@ void Scene2DNode::Parse()
       const Layer* p = l.parent != 0 ? find(l.parent) : nullptr;
       if (l.parent != 0 && (p == nullptr || p->kind != Kind::Group || p == &l))
          l.parent = 0;
+   }
+   // A hand-written file nested past the group cap: each layer too deep moves up to the deepest group it may sit in.
+   for (Layer& l : mLayers)
+   {
+      int chain[kMaxGroupDepth + 2], n = 0;
+      for (int q = l.parent; q != 0 && n < kMaxGroupDepth + 1; )
+      {
+         chain[n++] = q;
+         const Layer* g = find(q);
+         q = g != nullptr ? g->parent : 0;
+      }
+      const int cap = l.kind == Kind::Group ? kMaxGroupDepth - 1 : kMaxGroupDepth;
+      if (n > cap)
+      {
+         l.parent = cap > 0 ? chain[n - cap] : 0;
+         std::fprintf(stderr, "PROBE load: layer %d nested past %d groups, moved up to %d\n", l.id, kMaxGroupDepth, l.parent);
+      }
    }
 }
 
@@ -2769,6 +4299,7 @@ void Scene2DNode::Pass(int depth, const PassArgs& a)
       glUniform1i(GLUtil::UniformLoc(prog, "uVMask"), 4);
       glUniform1i(GLUtil::UniformLoc(prog, "uHasVMask"), a.vmask != 0 ? 1 : 0);
       glUniform1i(GLUtil::UniformLoc(prog, "uVMaskInv"), a.vmaskInvert ? 1 : 0);
+      glUniform1f(GLUtil::UniformLoc(prog, "uVMaskDensity"), a.vmaskDensity);
       glActiveTexture(GL_TEXTURE0);
       glUniform2f(GLUtil::UniformLoc(prog, "uDoc"), (float)mDoc.w, (float)mDoc.h);
       glUniform3f(GLUtil::UniformLoc(prog, "uInvA"), a.inv[0], a.inv[1], a.inv[2]);
@@ -2818,7 +4349,12 @@ void Scene2DNode::Pass(int depth, const PassArgs& a)
       {
          glUniform4fv(GLUtil::UniformLoc(prog, "uColA"), 1, a.fill->colorA);
          glUniform4fv(GLUtil::UniformLoc(prog, "uColB"), 1, a.fill->colorB);
-         glUniform1f(GLUtil::UniformLoc(prog, "uFillAngle"), a.fill->fillAngle);
+         // Linear (kind 2) and Reflected (5) snap their end points to whole pixels of the box (Photoshop).
+         float ang = a.fill->fillAngle, sc = a.fill->fillScale, ox = a.fill->fillOff[0], oy = a.fill->fillOff[1];
+         GradientLayout(a.kind == 2, a.kind == 5, ang, sc, ox, oy, (int)std::lround(a.box[0]), (int)std::lround(a.box[1]));
+         glUniform1f(GLUtil::UniformLoc(prog, "uFillAngle"), ang);
+         glUniform1f(GLUtil::UniformLoc(prog, "uFillScale"), sc);
+         glUniform2f(GLUtil::UniformLoc(prog, "uFillOff"), ox, oy);
       }
       StopUniforms(prog, a.fill != nullptr ? a.fill->stops : std::vector<GradStop>());
    };
@@ -2901,6 +4437,23 @@ namespace
             s += "uniform sampler2D uT" + std::to_string(k) + ";\n";
          s += GLUtil::kSrgbGlsl;
          s += BlendModes::kBlendGLSL;
+         s += "// Downscale prefilter: an area average over the output pixel's footprint in the texture (du, dv = the uv step\n"
+              "// per document pixel), so a layer shrunk far comes out its average, not point-sampled moire (PhotoCraft).\n"
+              "vec4 areaTex(sampler2D t, vec2 uv, vec2 du, vec2 dv, vec2 ts) {\n"
+              "   float nx = clamp(ceil(length(du * ts) - 0.25), 1.0, 8.0), ny = clamp(ceil(length(dv * ts) - 0.25), 1.0, 8.0);\n"
+              "   if (nx * ny < 2.0) return texture(t, uv);\n"
+              "   vec4 s = vec4(0.0);\n"
+              "   for (int j = 0; j < 8; j++) { if (float(j) >= ny) break;\n"
+              "      for (int i = 0; i < 8; i++) { if (float(i) >= nx) break;\n"
+              "         vec2 o = (vec2(float(i), float(j)) + 0.5) / vec2(nx, ny) - 0.5;\n"
+              "         s += texture(t, uv + du * o.x + dv * o.y); } }\n"
+              "   return s / (nx * ny);\n"
+              "}\n";
+         s += "vec2 uvAtK(vec2 pp, int k) {\n"
+              "   vec3 q = vec3(dot(uInvA[k], vec3(pp, 1.0)), dot(uInvB[k], vec3(pp, 1.0)), dot(uInvC[k], vec3(pp, 1.0)));\n"
+              "   vec2 b = q.xy / max(q.z, 1e-12) / uBox[k];\n"
+              "   return vec2(b.x, 1.0 - b.y);\n"
+              "}\n";
          s += "vec4 over(vec4 acc, sampler2D t, int k) {\n"
               "   vec4 r = uRect[k];\n"
               "   if (gl_FragCoord.x < r.x || gl_FragCoord.y < r.y || gl_FragCoord.x > r.z || gl_FragCoord.y > r.w) return acc;\n"
@@ -2913,7 +4466,7 @@ namespace
               "   vec4 layer;\n"
               "   if (uvb.x < c.x || uvb.x > c.z || uvb.y < c.y || uvb.y > c.w) layer = vec4(0.0);\n"
               "   else if (uNearest[k] == 1) layer = texelFetch(t, ivec2(clamp(floor(uv * uTexSize[k]), vec2(0.0), uTexSize[k] - 1.0)), 0);\n"
-              "   else layer = texture(t, uv);\n"
+              "   else layer = areaTex(t, uv, uvAtK(p + vec2(1.0, 0.0), k) - uv, uvAtK(p + vec2(0.0, 1.0), k) - uv, uTexSize[k]);\n"
               "   if (uLinear == 1 && uSrgb[k] == 1) layer.rgb = SrgbDecode(layer.rgb);\n"
               "   float amt = uOpacity[k] * layer.a;\n"
               "   vec3 cs = mix(layer.rgb, blendModeImage(uMode[k], acc.rgb, layer.rgb, 1, uHead), acc.a);\n"
@@ -3192,6 +4745,20 @@ void Scene2DNode::DrawLayer(const Layer& l, int depth, int frameId, float opacit
       }
       a.box[0] = (float)mDoc.w;
       a.box[1] = (float)mDoc.h;
+      // A fill layer's masks sit on the canvas (its box), like Photoshop's solid / gradient fill with a shape mask.
+      if (l.HasPixelMask() && l.pmaskOn)
+      {
+         auto it = mMasks.find(l.id);
+         if (it != mMasks.end())
+            a.pmask = (mStroke.Active() && mPaintId == l.id && mPaintTarget == 1) ? mStroke.DisplayTexture(it->second.fbo) : it->second.fbo.tex;
+      }
+      if (l.hasVMask && l.vmaskOn && !l.vmask.empty())
+         if (Raster* r = SyncRaster(mVMasks, l, true))
+         {
+            a.vmask = r->tex;
+            a.vmaskInvert = l.vmaskInvert;
+            a.vmaskDensity = l.vmaskDensity;
+         }
       Pass(depth, a);
       return;
    }
@@ -3254,6 +4821,7 @@ void Scene2DNode::DrawLayer(const Layer& l, int depth, int frameId, float opacit
          {
             a.vmask = r->tex;
             a.vmaskInvert = l.vmaskInvert;
+            a.vmaskDensity = l.vmaskDensity;
          }
       Pass(depth, a);
       return;
@@ -3296,7 +4864,7 @@ void Scene2DNode::DrawLayer(const Layer& l, int depth, int frameId, float opacit
    a.nearest = l.nearest || l.aaMode == 2;
    // A paint layer shows only its painted tiles: crop to them (one texel wider, so filtering reads the same), which
    // lets the pass touch only that part of the frame.
-   if (l.kind == Kind::Paint && !(mStroke.Active() && mPaintId == l.id) && l.pw > 0 && l.ph > 0)
+   if (l.kind == Kind::Paint && !((mStroke.Active() || mArt.on) && mPaintId == l.id) && l.pw > 0 && l.ph > 0)
    {
       const int kT = TileStore::kTile, cols = (l.pw + kT - 1) / kT;
       int tx0 = l.pw, ty0 = l.ph, tx1 = 0, ty1 = 0;
@@ -3322,8 +4890,8 @@ void Scene2DNode::DrawLayer(const Layer& l, int depth, int frameId, float opacit
          return;
    }
    // A vector layer shows only where its items are: crop to their bounds (miter tips and filtering padded),
-   // same reason as paint above.
-   if (l.kind == Kind::Vector && !l.shapes.empty() && l.pw > 0 && l.ph > 0)
+   // same reason as paint above. A soft shape's fill reaches past its paths (Density shows it over the whole layer).
+   if (l.kind == Kind::Vector && !l.shapes.empty() && l.pw > 0 && l.ph > 0 && !l.SoftShape())
    {
       float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
       for (const Shape& s : l.shapes)
@@ -3360,6 +4928,7 @@ void Scene2DNode::DrawLayer(const Layer& l, int depth, int frameId, float opacit
       {
          a.vmask = r->tex;
          a.vmaskInvert = l.vmaskInvert;
+         a.vmaskDensity = l.vmaskDensity;
       }
    if (!LayerRect(h, a))
       return;
@@ -3454,6 +5023,10 @@ bool Scene2DNode::RunAdjust(const Layer& l, unsigned src)
       return false;
    const unsigned cube = l.adjType == kAdjLookup && BindLookup(l.adjFile) ? mLutTex : 0;
    const unsigned blurL = l.adjType == kAdjShadowsHighlights ? BlurLuma(src, AdjAmount(l)) : 0;
+   bool lensWait = false;
+   const unsigned depthTex = l.adjType == kAdjLensBlur ? LensDepthTex(l, src, lensWait) : 0;
+   if (lensWait)
+      return false;   // the picture below is being analysed: it shows unblurred until the depth lands
    if (!GLUtil::EnsureFbo(mAdjFbo, mDoc.w, mDoc.h, GLUtil::ImageWorkingFormat(), "Scene2DAdj"))
       return false;
    const unsigned prog = mAdjProgram;
@@ -3466,6 +5039,7 @@ bool Scene2DNode::RunAdjust(const Layer& l, unsigned src)
       glUniform1i(GLUtil::UniformLoc(prog, "uType"), l.adjType);
       glUniform1f(GLUtil::UniformLoc(prog, "uAmt"), AdjAmount(l));
       glUniform1i(GLUtil::UniformLoc(prog, "uMap"), l.adjMap ? 1 : 0);
+      glUniform1i(GLUtil::UniformLoc(prog, "uGmDither"), l.adjDither ? 1 : 0);
       glUniform4fv(GLUtil::UniformLoc(prog, "uColA"), 1, l.colorA);
       glUniform4fv(GLUtil::UniformLoc(prog, "uColB"), 1, l.colorB);
       glUniform1i(GLUtil::UniformLoc(prog, "uLinear"), mDoc.linear ? 1 : 0);
@@ -3475,14 +5049,20 @@ bool Scene2DNode::RunAdjust(const Layer& l, unsigned src)
       CurveLut(l.curve, lut, 256);
       glUniform4fv(GLUtil::UniformLoc(prog, "uLut4"), 64, lut);
       float lutC[768];
-      for (int ch = 0; ch < 3; ch++)
-         CurveLut(l.curveCh[ch], lutC + ch * 256, 256);
+      bool hueRanges = false;   // Hue/Saturation has no channel curves: its range tables ride in the same uniform
+      if (l.adjType == kAdjHue)
+         hueRanges = HueRangeTables(l.adjP, lutC);
+      else
+         for (int ch = 0; ch < 3; ch++)
+            CurveLut(l.curveCh[ch], lutC + ch * 256, 256);
       glUniform4fv(GLUtil::UniformLoc(prog, "uLutC4"), 192, lutC);
       glUniform4fv(GLUtil::UniformLoc(prog, "uLvCh"), 3, &l.levelsCh[0][0]);
       float p[40] = {};
       const std::vector<float> def = AdjParamDefault(l.adjType);
       for (size_t i = 0; i < def.size() && i < 40; i++)
          p[i] = i < l.adjP.size() ? l.adjP[i] : def[i];
+      if (l.adjType == kAdjHue)
+         p[3] = hueRanges ? 1.0f : 0.0f;   // the shader reads the range tables only when one is set
       if (l.adjType == kAdjWhiteBalance)
          WhiteBalanceMatrix(p[0], p[1], p + 2);
       glUniform4fv(GLUtil::UniformLoc(prog, "uP4"), 10, p);
@@ -3494,12 +5074,159 @@ bool Scene2DNode::RunAdjust(const Layer& l, unsigned src)
       glActiveTexture(GL_TEXTURE2);
       glBindTexture(GL_TEXTURE_2D, blurL);
       glUniform1i(GLUtil::UniformLoc(prog, "uBlurL"), 2);
+      glActiveTexture(GL_TEXTURE3);
+      glBindTexture(GL_TEXTURE_2D, depthTex);
+      glUniform1i(GLUtil::UniformLoc(prog, "uDepth"), 3);
+      glUniform1i(GLUtil::UniformLoc(prog, "uHasDepth"), depthTex != 0 ? 1 : 0);
       glActiveTexture(GL_TEXTURE0);
    });
    glActiveTexture(GL_TEXTURE1);
    glBindTexture(GL_TEXTURE_3D, 0);
    glActiveTexture(GL_TEXTURE0);
    return true;
+}
+
+bool Scene2DNode::sLensDepthAuto = true;
+
+namespace
+{
+   unsigned UploadDepth(unsigned tex, const std::vector<float>& topDown, int w, int h)
+   {
+      std::vector<float> rows((size_t)w * h);   // textures run bottom row first
+      for (int y = 0; y < h; y++)
+         std::memcpy(&rows[(size_t)y * w], &topDown[(size_t)(h - 1 - y) * w], (size_t)w * sizeof(float));
+      if (tex == 0)
+         glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, w, h, 0, GL_RED, GL_FLOAT, rows.data());
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      return tex;
+   }
+}
+
+unsigned Scene2DNode::LensDepthTex(const Layer& l, unsigned src, bool& wait)
+{
+   wait = false;
+   const int W = mDoc.w, H = mDoc.h;
+   if (l.id <= 0)
+      return 0;   // an effect copy: the even blur
+   auto it = mLensDepth.find(l.id);
+   if (it != mLensDepth.end() && it->second.tex != 0 && it->second.w == W && it->second.h == H)
+      return it->second.tex;
+   if (!sLensDepthAuto || !AiSelect::DepthAvailable())
+      return 0;
+   LensDepth& d = mLensDepth[l.id];
+   if (d.failed)
+      return 0;
+   if (!d.pending)
+   {
+      std::vector<uint8_t> px((size_t)W * H * 4);
+      glBindTexture(GL_TEXTURE_2D, src);
+      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+      glBindTexture(GL_TEXTURE_2D, 0);
+      auto pic = std::make_shared<AiSelect::Picture>();   // the model takes the picture top row first
+      pic->w = W;
+      pic->h = H;
+      pic->rgba.resize(px.size());
+      for (int y = 0; y < H; y++)
+         std::memcpy(&pic->rgba[(size_t)y * W * 4], &px[(size_t)(H - 1 - y) * W * 4], (size_t)W * 4);
+      d.key = AiSelect::KeyOf(*pic) | 1;
+      d.pending = true;
+      if (!AiSelect::DepthReady(d.key))
+         AiSelect::RequestDepth(pic, d.key);
+   }
+   if (!AiSelect::DepthReady(d.key))
+   {
+      if (AiSelect::Busy())
+      {
+         wait = true;
+         return 0;
+      }
+      d.pending = false;   // the model failed: the even blur, until Re-analyse
+      d.failed = true;
+      return 0;
+   }
+   std::vector<float> map;
+   int dw = 0, dh = 0;
+   d.pending = false;
+   if (!AiSelect::Depth(d.key, map, dw, dh) || dw != W || dh != H)
+   {
+      d.failed = true;
+      return 0;
+   }
+   d.tex = UploadDepth(d.tex, map, W, H);
+   d.w = W;
+   d.h = H;
+   return d.tex;
+}
+
+bool Scene2DNode::LensDepthPoll()
+{
+   bool landed = false;
+   for (auto& kv : mLensDepth)
+   {
+      LensDepth& d = kv.second;
+      if (!d.pending)
+         continue;
+      if (!AiSelect::DepthReady(d.key))
+      {
+         if (!AiSelect::Busy())
+         {
+            d.pending = false;
+            d.failed = true;
+            landed = true;   // redraw with the even blur
+         }
+         continue;
+      }
+      std::vector<float> map;
+      int dw = 0, dh = 0;
+      d.pending = false;
+      landed = true;
+      if (!AiSelect::Depth(d.key, map, dw, dh) || dw != mDoc.w || dh != mDoc.h)
+      {
+         d.failed = true;
+         continue;
+      }
+      d.tex = UploadDepth(d.tex, map, dw, dh);
+      d.w = dw;
+      d.h = dh;
+   }
+   return landed;
+}
+
+void Scene2DNode::LensDepthReset(int layerId)
+{
+   auto it = mLensDepth.find(layerId);
+   if (it == mLensDepth.end())
+      return;
+   if (it->second.tex != 0)
+      glDeleteTextures(1, &it->second.tex);
+   mLensDepth.erase(it);
+}
+
+int Scene2DNode::LensDepthState(int layerId) const
+{
+   auto it = mLensDepth.find(layerId);
+   if (it != mLensDepth.end() && it->second.tex != 0)
+      return 1;
+   if (!AiSelect::DepthAvailable() || (it != mLensDepth.end() && it->second.failed))
+      return -1;
+   return 0;
+}
+
+void Scene2DNode::SetLensDepth(int layerId, const std::vector<float>& topDown)
+{
+   if (topDown.size() != (size_t)mDoc.w * mDoc.h)
+      return;
+   LensDepth& d = mLensDepth[layerId];
+   d.tex = UploadDepth(d.tex, topDown, mDoc.w, mDoc.h);
+   d.w = mDoc.w;
+   d.h = mDoc.h;
+   d.pending = d.failed = false;
 }
 
 std::function<ImageCable*(uint64_t)> Scene2DNode::ImageInputOf;
@@ -3623,7 +5350,7 @@ void Scene2DNode::TopHashes(const std::vector<const Layer*>& kids, std::vector<u
                h = Mix(h, n->TextureRevision());
                h = Mix(h, (unsigned long long)n->GetOutputWidth() * 65536ull + (unsigned long long)n->GetOutputHeight());
             }
-         if (l.kind == Kind::Paint || l.kind == Kind::Vector || l.kind == Kind::Text || l.HasPixelMask() || l.HasSkin())
+         if (l.kind == Kind::Paint || l.kind == Kind::Vector || l.kind == Kind::Text || l.HasPixelMask() || l.HasFilterMask() || l.HasSkin())
             h = Mix(h, mPaintEdits);
          if (mStroke.Active() && mPaintId == l.id)
             h = Mix(h, (unsigned long long)mStroke.DabCount() + 1ull);
