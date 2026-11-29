@@ -1,19 +1,29 @@
-# Open fronts
+# Open Fronts
 
-Session state for agent handoff. Update at the end of every session; newest first.
+Work queue for the fork. Work top-down. Check off (mark DONE with a date) when closed.
 
-## 2026-11-30 (latest session)
-- Design ratchet (CI run 46308172426): «No narrow file opens» green after commit 9997866.
-  Remaining red: Drift checks → i18n (319 missing × 5 languages — baseline mechanism to
-  implement, decision in FORK_DECISIONS 2026-11-30; translate only fork-added strings).
-- VIEW2DTEST on Linux CI: failing check unknown; driver.sh [FAIL]-grep patch approved and
-  to be committed so the next push names it. Candidates: View2DParityTests.cpp (619 lines,
-  came with the merge) and mask from 45f3cd9e3. Sandbox cannot run it — CI is the only lab.
-- Свой агент redesign: universal OpenAI-compatible connector. Spec complete (see
-  FORK_DECISIONS 2026-11-30), implementation pending: overlapping buttons in the connection
-  row (both presets), silent no-op «Просмотр моделей» blocked by empty Model ID validation
-  (confirmed on OpenRouter), status-only connection row, auto-launch by URL detection,
-  custom start-command field.
-- Windows x64 artifact available for owner's local verification (run 46301460150, commit
-  7e1a660); owner may use it for VIEW2DTEST-cross-check and transport/loop manual tests.
-- Note: docs/DECISIONS.md is the upstream author's ledger — read-only for us.
+- [ ] **Merge arena work to main.** The terminal clipboard fix (003756e0f) and the
+  driver.sh CI patch live only in the arena branches (arena/44103d12-infinite-tu,
+  arena/05c3862c-infinite-tu), not main. Local Windows builds from main do not have them.
+  Preferred: `git fetch origin && git cherry-pick 003756e0f` for the terminal fix; the big
+  2026-11-29 merge (ML code, ~72k lines) rides to main separately.
+
+- [ ] **Terminal BUG: plain right-click opens the dock menu.** Commit 003756e0f promises:
+  plain right-click over a selection copies, on empty space pastes, dock menu only on
+  Shift+right-click. Owner-verified behavior: the dock menu ("Положение закрепления" /
+  "Закрыть терминал") opens on EVERY plain right-click in the field. Fix
+  src/app/panels/TerminalPanel.cpp so field right-click behaves like Windows Terminal.
+  Good first task for a new agent session.
+
+- [ ] **Terminal: move the dock menu to the panel header/tab.** Second step after the bug
+  fix: "Положение закрепления"/"Закрыть терминал" should live on the panel/tab header, and
+  plain right-click in the field must never open it.
+
+- [ ] **Panels: floating (undocked) panels are clipped by the app window.** They cannot
+  cross monitor boundaries. Owner has three monitors. Needs a survey of the platform layer
+  (real OS windows vs in-app overlay) BEFORE code; estimate first.
+
+- [ ] **Terminal/agent panel decoupling.** Terminal cannot open without the agent panel,
+  the agent panel cannot be hidden, and the terminal resize actually resizes the agent
+  panel. Goal: Terminal is a standalone panel (own open/close, own resize). Inventory how
+  the two panels share layout code before touching anything.

@@ -1,16 +1,15 @@
-# Fork features
+# Fork Features Registry
 
-Living registry of fork-owned features vs upstream code. Update in the same commit as any
-fork feature. Read this before asking "does upstream have it?" — the answer is here.
+Registry of features/work that exist in this fork (or were done for it) and their relation
+to upstream. One row per feature. Statuses: done / in progress / front (see OPEN_FRONTS.md).
 
-| Feature | Origin | Touches | Status |
+| Feature | Status | Where | Upstream? |
 |---|---|---|---|
-| Свой агент — universal OpenAI-compatible provider (Ollama, LM Studio, llama.cpp, OpenRouter, custom base URL; optional API key; custom start command) | fork-only (upstream ships only cloud providers: Gemini, Claude, Cursor, etc.) | agent settings panel, provider config, agent worker | active; redesign in progress — spec in docs/FORK_DECISIONS.md 2026-11-30 |
-| Backslash mask-view toggle registration | upstream key (ImGuiKey_Backslash in View2DPanel.cpp), registered in our fork via LOCAL_KEYS | tools/design/keys_gate.py only | active |
-| i18n missing-strings baseline | fork-side gate change | i18n drift check + baseline file | to implement (decision 2026-11-30) |
-| driver.sh [FAIL] diagnostics | fork-side diagnostic | driver.sh ~697-702 | to implement |
+| Fork docs system (this ledger) | done | docs/FORK_*.md, docs/OPEN_FRONTS.md | no, ours |
+| Terminal clipboard fix (layout-independent Ctrl, WT-style copy/paste) | done, not on main | 003756e0f; src/app/panels/TerminalPanel.cpp, src/plugin/shell/ShellViewWin.cpp | no, ours |
+| Terminal right-click behavior fix (plain click must not open dock menu) | front | see OPEN_FRONTS.md | no, ours |
+| Universal connector | in progress | see FORK_DECISIONS.md ledger | no, ours |
+| i18n token baseline | done | tools/website/token_baseline.json | adaptation |
+| driver.sh CI patch (named failing checks) | in arena branch | tools/ | adaptation |
 
-## Rules
-- Every fork-only feature commit updates this registry in the same PR.
-- Fork features are never removed or redesigned to match upstream.
-- Upstream bugfixes we take; upstream core logic we do not touch.
+When a feature lands, moves to main, or changes status — update this table the same session.

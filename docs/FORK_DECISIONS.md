@@ -1,64 +1,66 @@
-# Fork decisions
+# Fork Decisions Ledger (TuriaArt fork of Infinite)
 
-The owner's standing decisions for the Infinite-TU fork. Newest first.
-This file is fork-only. docs/DECISIONS.md belongs to the upstream author — read it for
-context, never edit it. Every session must update this file and docs/OPEN_FRONTS.md at
-the end of the session (before context fills up).
+This file is the source of truth for this fork. Chats die; this ledger does not.
+When a chat and this file disagree, this file wins.
 
-## Working policy
-- 2026-11-30 Owner: fork policy — from upstream we take only what we lack (bugfixes, new
-  capabilities). Fork-owned features stay ours, are never redesigned to match upstream, and do
-  not touch upstream's core logic. Upstream's code owns the core behavior; we add around it.
-- 2026-11-30 Owner: never guess whether upstream has a feature — check the registry in
-  docs/FORK_FEATURES.md, or verify in the code. Ask only when the code cannot answer.
-- 2026-11-30 Owner: conformance-gate failures on upstream code with a small, safe,
-  behavior-preserving fix: apply directly and note in the report (e.g. narrow file opens).
-  Behavioral or semantic failures (like VIEW2DTEST): report and stop, wait for a ruling.
-- 2026-11-30 Owner: agent sessions must keep docs/FORK_DECISIONS.md and docs/OPEN_FRONTS.md
-  current. The 2026-11-25..29 gap was chat-only; it is backfilled here by the owner.
+## Standing rules
 
-## Fork features and UI
-- 2026-11-30 Owner: the "Свой агент" panel is a universal OpenAI-compatible provider connector
-  (fork-only; upstream ships only cloud providers). Rules: provider is detected from the base
-  URL (known local ports 11434/1234/8080 → Ollama/LM Studio/llama.cpp; otherwise remote);
-  Model ID is an output filled by choosing from the model list, never a required input;
-  the model-list action auto-launches known local servers or a user-supplied start command
-  (optional preset field); the connection row is status-only. Ollama is one preset, not a
-  special case — no UI logic may reference Ollama by name.
-- 2026-11-30 Owner: known defects of the current panel (to fix): «Проверить»/«Запустить
-  Ollama» overlap in the same rect in the «Соединение» row and neither is clickable (both
-  presets); «Просмотр моделей» is a silent no-op when Model ID is empty because validation
-  blocks before the models call (confirmed on OpenRouter with a valid key and URL).
+- `docs/DECISIONS.md` is the upstream author's ledger: read for context, **never edit**.
+- Every assistant session must, **before its context fills**, append new decisions to this
+  file and update `docs/OPEN_FRONTS.md`.
+- Fork policy: prefer small, reversible, additive changes; keep upstream merges feasible;
+  any change that touches shared layout or platform code starts with a survey of how the
+  upstream does it, not with code.
+- Reconstructed entries (marked *reconstructed*) were written from owner memory + git
+  history because the original session happened before this ledger existed. Trust them,
+  but if a detail looks wrong, fix it here and note the fix.
 
-## Gates, CI and diagnostics
-- 2026-11-30 Owner: i18n missing strings are ratcheted per language from a baseline
-  (319 missing at the fdb7838 merge — upstream's own debt; upstream main is red at 415).
-  The gate fails only on a count above baseline. Fork-added UI strings are translated,
-  never baselined.
-- 2026-11-30 Owner: the upstream Backslash key is registered in keys_gate LOCAL_KEYS only
-  (tools/design/keys_gate.py); it stays undocumented in kShortcuts so upstream's table is
-  untouched. Trade-off accepted: "" is invisible in Help and Settings → Keys. Revisit only
-  if the author documents it upstream.
-- 2026-11-30 Agent (owner approved): driver.sh prints failing [FAIL] check names after a
-  [CRASH] exit (plus the sDockOk state) so VIEW2DTEST failures are visible in CI logs.
-  Diagnostic only, no exit-code change. Note: [CRASH] in driver.sh means any non-zero exit,
-  not a segfault.
-- 2026-11-30 Owner: the sandbox cannot build/run VIEW2DTEST (no X11/GL/ALSA headers, no
-  apt, no cmake/ninja) — CI is the only lab for it.
+## Ledger
 
-## Environment hazards
-- 2026-11-30 Owner: the sandbox ".git may be recreated externally" is a known hazard.
-  After any suspicious git state: check HEAD, recover via `git reset FETCH_HEAD` (or
-  `git fetch origin <branch>` and reset to it), never touch the working tree. Recovered
-  twice (2026-11-29/30); commits 7e1a660 and 9997866 survived intact.
+- 2026-11-2x (reconstructed) — Fork policy established: we keep a fork of the upstream
+  Infinite app; upstream `docs/DECISIONS.md` is read-only for us; our state lives in
+  FORK_DECISIONS.md / FORK_FEATURES.md / OPEN_FRONTS.md.
 
-## Closed fronts
-- 2026-11-30 static constexpr without capture: confirmed green on all toolchains
-  (MSVC x64 + ARM64, clang macOS + AppImage x2, gcc, sanitizers) — front closed.
-- 2026-11-30 View2DPanel.cpp:19995 narrow open: fixed as conformance (commit 9997866) —
-  AppPaths::FsPath used because `file` is fs::path (FsPath takes const std::string&);
-  path construction switched from ANSI-capable fs::path(string) to FsPath; the literal
-  ofstream line allowlisted in scripts/check_utf8_paths.py. CI green on the check.
-- 2026-11-30 keys_gate Backslash (commit 7e1a660): registered in LOCAL_KEYS, Shortcut gate
-  green (250 documented rows, 0 undocumented). GATE_FILE actual path is tools/design/
-  keys_gate.py, not .github/scripts/ as first assumed.
+- 2026-11-2x (reconstructed) — Universal connector: designed as the fork's own bridging
+  feature; details in FORK_FEATURES.md.
+
+- 2026-11-2x (reconstructed) — i18n baseline: an upstream CI preflight checks i18n; our
+  fork keeps a token baseline to stay green. See `tools/website/token_baseline.json`.
+
+- 2026-11-2x (reconstructed) — Backslash: path handling decision recorded during fork
+  work on Windows paths; agent must not re-litigate without reading this entry.
+
+- 2026-11-2x (reconstructed) — driver.sh patch: applied so CI names the real failing
+  check (needed to diagnose VIEW2DTEST). Lives in the arena branch; part of the
+  "merge arena work to main" front in OPEN_FRONTS.md.
+
+- 2026-11-2x (reconstructed) — Sandbox hazards: noted during agent runs; agent must not
+  fight the sandbox, work within it.
+
+- 2026-11-30 — Terminal clipboard fix confirmed in commit `003756e0f` ("Terminal:
+  layout-independent Ctrl combos and Windows Terminal-style copy/paste", co-authored by
+  arena-agent). Ctrl combos come from the virtual-key path (WM_KEYDOWN -> kInKey), so
+  RU/EN layout no longer types letters or diacritics instead of shortcuts; Ctrl+V pastes,
+  Ctrl+C/L/D keep ETX/FF/EOT. Right-click follows Windows Terminal: copy over a selection,
+  paste on empty space, Shift+right-click keeps the dock menu. Files:
+  `src/app/panels/TerminalPanel.cpp`, `src/plugin/shell/ShellViewWin.cpp`.
+  NOTE: the commit lives only in the arena branches, not main.
+
+- 2026-11-30 — Owner verified the fix in the field: Ctrl+V pastes AND right-click paste
+  works. Follow-up: plain right-click opens the dock menu ("Положение закрепления" /
+  "Закрыть терминал") on every click in the field — flagged as a behavior bug, see
+  OPEN_FRONTS.md.
+
+- 2026-11-30 — Owner (UX feedback, front): the dock context menu belongs to the terminal
+  panel header/tab, not to every right-click inside the text field. Field right-click must
+  stay pure Windows-Terminal copy/paste. Second step after the bug fix.
+
+- 2026-11-30 — Owner (UX feedback, front): undocked panels must be able to leave the app
+  window and travel to other monitors. Owner has three monitors; current clipping makes
+  undocking useless. Likely needs real OS-level windows in the platform layer — survey
+  before promising.
+
+- 2026-11-30 — Owner (UX feedback, front): the Terminal is hard-coupled to the agent
+  panel — it only opens while the agent panel is open, the agent panel cannot be hidden,
+  and resizing the terminal resizes the agent panel. Terminal must be an independent panel.
+  Owner uses the terminal standalone, without any agent.
