@@ -19987,8 +19987,8 @@ namespace
       else
       {
          namespace fs = std::filesystem;
-         fs::path file = p.contains("path") && p["path"].is_string() ? fs::path(p["path"].get<std::string>())
-                                                                      : fs::path(AppPaths::AppSupportDir()) / "Agent" /
+         fs::path file = p.contains("path") && p["path"].is_string() ? AppPaths::FsPath(p["path"].get<std::string>())
+                                                                      : AppPaths::FsPath(AppPaths::AppSupportDir()) / "Agent" /
                                                                            ("look" + (layer != 0 ? "-layer" + std::to_string(layer) : std::string()) + ".png");
          std::error_code ec;
          fs::create_directories(file.parent_path(), ec);

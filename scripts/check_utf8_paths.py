@@ -54,6 +54,8 @@ ALLOW = {
     ("src/core/sketch/SketchCheck.cpp", 'if (FILE* fp = std::fopen(argv[1], "wb"))'),
     # f and files.front() are std::filesystem::path.
     ("src/app/panels/View2DPanel.cpp", "std::ofstream(f, std::ios::binary).write(bytes.data(), (std::streamsize)bytes.size());"),
+    # file is a std::filesystem::path built with AppPaths::FsPath (the agent look PNG export).
+    ("src/app/panels/View2DPanel.cpp", "std::ofstream f(file, std::ios::binary);"),
     ("src/nodes/DrumSequencerNode.cpp", "std::ifstream f(files.front());"),
     # LoadIes takes a std::filesystem::path; both callers build it with AppPaths::FsPath.
     ("src/engine/Ies.h", "std::ifstream f(path, std::ios::binary);"),
