@@ -1,37 +1,21 @@
-# OPEN_FRONTS — work queue (top-down)
+# OPEN_FRONTS.md — Open Work Queue
 
-## Owner-run housekeeping (no agent needed)
-1. Bring 003756e0f (terminal copy/paste) to main: cherry-pick locally — `git fetch origin`,
-   `git cherry-pick 003756e0f`, `git push`, then rebuild and confirm right-click paste in a
-   main build. This front closes automatically once the arena branch merges to main.
+Work top-down. Re-check each item against reality before starting — earlier items may have been finished by the owner or another agent.
 
-## Agent work (fresh chat; merge origin/main into your branch first)
-2. Terminal right-click bug: plain right-click opens the dock menu (Положение закрепления /
-   Закрыть терминал) on every field click; expected Windows-Terminal behavior is copy over a
-   selection / paste on empty space, with the dock menu only on Shift+right-click. Small and
-   field-verified — good first task.
-3. Move the dock menu to the terminal panel header/tab; the field right-click must never open
-   it. Second step of the same redesign, after front 2.
-4. Undocked panels are clipped by the app window and cannot cross monitor boundaries. Survey
-   the platform layer first (real OS windows vs in-app overlay), estimate before code.
-   Acceptance test: the owner's three-monitor setup.
-5. Terminal/agent panel decoupling: the Terminal cannot open without the agent panel, the agent
-   panel cannot be hidden, resizing the terminal resizes the agent panel. Goal: the Terminal is
-   a standalone panel. Survey the shared layout code before touching anything.
+1. **Housekeeping (owner/agent):** cherry-pick 003756e0f (terminal clipboard fix) to main, then `git push`. Check `git log origin/main --oneline -5` first — may already be done. After pushing, verify locally on Windows: Ctrl+V, right-click copy/paste in the Terminal.
 
-## Needs an owner decision (propose options, do not implement unilaterally)
-6. i18n blocks the Design ratchet: 319 missing lines per language, 5 languages (about 1600
-   translations); upstream main carries 415 missing; the base fdb7838 had 0; the check has no
-   baseline. Options: (a) a full translation pass; (b) relax or baseline the gate.
-   PROPOSAL: fix the baseline at the merge commit so new strings are tracked as a delta, then
-   translate incrementally. Owner confirms.
-7. VIEW2DTEST (Linux gcc + clang, 1 failed check, 63 passed, 1 xfail GENSAMPLETEST): identify
-   the failing check by patching driver.sh to print the [FAIL] lines from
-   /tmp/infinite_test_VIEW2DTEST.log into the CI job log. PROPOSAL: do it as one small change;
-   candidates to watch are View2DParityTests.cpp and the mask overlay 45f3cd9e3.
+2. **Push or drop the self-test 2bae719** (F4): it is local-only from the 05c3862c session. Run `git branch --contains 2bae719 -a`; if nowhere, decide: push (preferred — it covers the RPC layer) or consciously drop.
 
-## Small tails (non-blocking)
-- The Backslash shortcut is in LOCAL_KEYS only, so it is invisible in Help and Settings ->
-  Keys; needs a kShortcuts row (HelpWindows.cpp).
-- The agent-saved PNG error text uses file.string(); a Unicode path on Windows may be mangled
-  in the error message (rare case, deliberately skipped on 29.11).
+3. **Terminal right-click BUG (003756e0f as shipped):** plain right-click opens the dock menu ("Положение закрепления"/"Закрыть терминал") on every click in the field, instead of copy-over-selection / paste-on-empty-space per the commit message; Shift+right-click path works. Expected: field right-click behaves like Windows Terminal; dock menu only on Shift+right-click. Small, field-verified — good first coding task.
+
+4. **Dock menu placement (second step after item 3):** move the dock menu to the terminal panel header/tab; the field should never open it.
+
+5. **Floating panels clipped by the app window:** undocked panels cannot cross monitor boundaries (owner has three monitors). Design fix needed in the platform layer — real OS windows vs in-app overlay; survey first, estimate before promising. Acceptance test: a panel can be dragged to another monitor and stays there.
+
+6. **Terminal/agent panel decoupling:** Terminal cannot open without the agent panel, the agent panel cannot be hidden, and resizing the terminal resizes the agent panel. Goal: Terminal is a standalone panel (own open/close, own resize). Inventory how the two panels share layout code before touching anything.
+
+7. **i18n blocks Design ratchet:** 319 missing strings x es/de/zh/ja/ru (~1600 translations); no baseline for the check (fdb7838 had 0 untranslated, upstream main has 415). PROPOSAL (owner decision pending): freeze the baseline at the merge point and translate incrementally; do NOT silently weaken the check.
+
+8. **VIEW2DTEST red on Linux gcc/clang (1 failed, 63 passed):** the [CRASH] label means any nonzero exit, not a segfault; suspects are View2DParityTests.cpp and the mask overlay from 45f3cd9e3. PROPOSAL: patch driver.sh to print [FAIL] lines from /tmp/infinite_test_VIEW2DTEST.log into the job log; then diagnose from the printed check names. Note: the earlier stale-baseline suspect is resolved by the upstream merge (1e5ff8d18).
+
+9. **Minor tails:** Backslash needs a row in kShortcuts (HelpWindows.cpp) so it shows in Help and Settings -> Keys; PNG error text uses file.string() — possible Unicode path garbling on Windows in the error message.
