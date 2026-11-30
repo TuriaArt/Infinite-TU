@@ -94,6 +94,64 @@ namespace app
          return std::string();
       }
 
+      // Lower case, ASCII only (titles are ASCII).
+      std::string LowerAscii(std::string s)
+      {
+         for (char& c : s)
+            c = (char)std::tolower((unsigned char)c);
+         return s;
+      }
+
+      // A node reference as the agent's @-autocomplete writes it: a numeric index, or a name
+      // (`ring`, `@ring`, optionally `#index` when the title is not unique). Numeric index wins
+      // when both are given; a name that resolves to no node or several nodes fails. An object
+      // holding one of {dst, index, node, target} is unwrapped first.
+      GraphNode* ResolveNodeField(const json& field)
+      {
+         json ref = field;
+         if (ref.is_object())
+            for (const char* name : { "dst", "index", "node", "target", "id" })
+               if (ref.contains(name) && !ref[name].is_null())
+               {
+                  ref = ref[name];
+                  break;
+               }
+         const int byNumber = NodeIndexOfField(ref);
+         if (byNumber >= 0)
+            if (GraphNode* gn = FindNodeByIndex(byNumber))
+               return gn;
+         if (!ref.is_string())
+            return nullptr;
+         std::string title = ref.get<std::string>();
+         if (title.rfind("@", 0) == 0)
+            title = title.substr(1);
+         int pinned = -1;
+         const size_t hash = title.find('#');
+         if (hash != std::string::npos)
+         {
+            const std::string tail = title.substr(hash + 1);
+            if (!tail.empty() && tail.find_first_not_of("0123456789") == std::string::npos)
+            {
+               pinned = std::atoi(tail.c_str());
+               title = title.substr(0, hash);
+            }
+         }
+         if (title.empty())
+            return nullptr;
+         std::vector<const GraphNode*> hits;
+         for (const GraphNode& gn : gNodes)
+            if (LowerAscii(NodeTitle(gn)) == LowerAscii(title))
+               hits.push_back(&gn);
+         if (pinned >= 0)
+         {
+            for (const GraphNode* hit : hits)
+               if (hit->index == pinned)
+                  return const_cast<GraphNode*>(hit);
+            return nullptr;
+         }
+         return hits.size() == 1 ? const_cast<GraphNode*>(hits.front()) : nullptr;
+      }
+
       json CodeIssue(const GraphNode& gn, const std::string& message)
       {
          const bool sketch = gn.typeName == "Sketch" || gn.typeName == "Sketch 3D";
@@ -204,10 +262,10 @@ namespace app
       }
       if (method == "set_bypass")
       {
-         GraphNode* gn = FindNodeByIndex(params.value("index", -1));
+         GraphNode* gn = ResolveNodeField(params);
          if (gn == nullptr || !gn->node)
          {
-            outError = "unknown node index";
+            outError = "unknown node index or name";
             return true;
          }
          if (!CanBypass(*gn))
@@ -240,13 +298,11 @@ namespace app
                dstField = params[name];
                break;
             }
-         const int dstIndex = NodeIndexOfField(dstField);
+         GraphNode* gn = ResolveNodeField(dstField);
          const std::string key = ControlKeyFrom(params, dstField);
-         GraphNode* gn = FindNodeByIndex(dstIndex);
          if (gn == nullptr)
          {
-            outError = "unknown node index " + (dstIndex >= 0 ? std::to_string(dstIndex) : std::string("<missing>")) +
-                       ": pass dst (or index) as the integer node index from get_graph";
+            outError = "unknown node index or name: pass dst (or index) as the node index from get_graph, or its @name";
             return true;
          }
          if (key.empty())
@@ -315,8 +371,8 @@ namespace app
                   srcField = params[name];
                   break;
                }
-            const int srcIndex = NodeIndexOfField(srcField);
-            GraphNode* src = FindNodeByIndex(srcIndex);
+            GraphNode* src = ResolveNodeField(srcField);
+            const int srcIndex = src != nullptr ? src->index : -1;
             int output = 0;
             for (const char* name : { "output", "out" })
                if (params.contains(name) && !params[name].is_null())
@@ -368,13 +424,11 @@ namespace app
                dstField = params[name];
                break;
             }
-         const int dstIndex = NodeIndexOfField(dstField);
+         GraphNode* gn = ResolveNodeField(dstField);
          const std::string key = ControlKeyFrom(params, dstField);
-         GraphNode* gn = FindNodeByIndex(dstIndex);
          if (gn == nullptr)
          {
-            outError = "unknown node index " + (dstIndex >= 0 ? std::to_string(dstIndex) : std::string("<missing>")) +
-                       ": pass index as the integer node index from get_graph";
+            outError = "unknown node index or name: pass index as the node index from get_graph, or its @name";
             return true;
          }
          if (key.empty())

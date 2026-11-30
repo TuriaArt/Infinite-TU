@@ -505,6 +505,7 @@ set(COMMON_SOURCES
     src/app/graph/AudioTopology.cpp
     src/app/graph/Core.cpp
     src/app/graph/Disconnect.cpp
+    src/app/graph/NodeSearch.cpp
     src/app/graph/ExportImage.cpp
     src/app/graph/GraphHosts.cpp
     src/app/graph/NodeRegistry.cpp
@@ -566,6 +567,8 @@ set(COMMON_SOURCES
     src/core/chat/FileFinder.cpp
     src/core/chat/ChatThread.cpp
     src/core/chat/OpenAIAgent.cpp
+    src/core/chat/HarnessConfig.cpp
+    src/core/chat/LocalProtocol.cpp
     src/app/panels/TerminalDraw.cpp
     src/app/panels/SampleStudioPanel.cpp
     src/app/panels/TemplatesWindow.cpp

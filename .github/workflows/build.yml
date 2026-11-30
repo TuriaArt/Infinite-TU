@@ -22,7 +22,7 @@ name: Build
 # below. Keep this list in sync with the paths the Pages workflow deploys from.
 on:
   push:
-    branches: [main, 'feature/**', 'bugfix/**']
+    branches: [main, 'feature/**', 'bugfix/**', 'arena/**']
     paths-ignore:
       - 'website/**'
       - 'docs/**'
@@ -43,9 +43,9 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Run only one platform (a manual run; a push always runs everything)"
+        description: "Run a single platform or just Windows x64 (a push runs everything)"
         type: choice
-        options: [all, windows, linux, macos]
+        options: [all, windows, windows-x64, windows-startup-check, linux, macos]
         default: all
 
 # On branches, a force-push mid-run should cancel the superseded run, not
@@ -74,7 +74,7 @@ jobs:
         run: |
           only="${{ inputs.only }}"
           [ -z "$only" ] && only=all
-          if [ -f src/platform/win/PlatformWin.cpp ] && { [ "$only" = all ] || [ "$only" = windows ]; }; then
+          if [ -f src/platform/win/PlatformWin.cpp ] && { [ "$only" = all ] || [ "$only" = windows ] || [ "$only" = windows-x64 ]; }; then
             echo "has_windows=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_windows=false" >> "$GITHUB_OUTPUT"
@@ -86,6 +86,17 @@ jobs:
             echo "has_linux=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Skipping the Linux jobs (no src/platform/linux, or another platform was picked)."
           fi
+
+  # A quick x64-only check of static initialization, without compiling the app.
+  windows-startup-check:
+    name: Windows (x64) theme startup check
+    if: inputs.only == 'windows-startup-check'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check early theme access
+        shell: cmd
+        run: .github\scripts\windows-theme-startup-test.cmd
 
   design-ratchet:
     name: Design ratchet
@@ -113,6 +124,12 @@ jobs:
       # translations, workflow syntax. Same command as tools/ci/preflight.py --fast on the Mac.
       - name: Drift checks (test lists, baselines, translations, workflows)
         run: python3 tools/ci/preflight.py --fast
+      - name: Windows build workflow recovery checks
+        run: python3 tests/ci/test_windows_workflow.py
+      - name: Theme startup initialization-order check (ASan)
+        run: |
+          g++ -std=c++17 -fsanitize=address -g -Isrc tests/appearance/early_theme_access.cpp src/core/CategoryColors.cpp -o "$RUNNER_TEMP/early-theme-test"
+          ASAN_OPTIONS=check_initialization_order=1 "$RUNNER_TEMP/early-theme-test"
 
   worker-and-mcp-tests:
     name: Worker & MCP unit tests
@@ -227,17 +244,20 @@ jobs:
     continue-on-error: ${{ matrix.arch == 'ARM64' }}
     strategy:
       fail-fast: false
+      # Manual x64-only runs avoid a second, long ARM64 compilation. Existing
+      # pushes and `only=windows` still exercise both architectures.
       matrix:
-        include:
-          - arch: x64
-            runner: windows-2022
-          - arch: ARM64
-            runner: windows-11-arm
+        include: ${{ fromJSON(inputs.only == 'windows-x64' && '[{"arch":"x64","runner":"windows-2022"}]' || '[{"arch":"x64","runner":"windows-2022"},{"arch":"ARM64","runner":"windows-11-arm"}]') }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Theme startup regression test
+        if: matrix.arch == 'x64'
+        shell: cmd
+        run: .github\scripts\windows-theme-startup-test.cmd
 
       # DAW plugin (docs/plans/vst-au/README.md 3.1/3.4/3.6): the shipping VST3 bundles (no test
       # key) ride in the zip's Plugins\ folder; Settings > DAW plugin copies them into
@@ -277,14 +297,96 @@ jobs:
       - name: Build
         run: cmake --build build --config Release -- /maxcpucount:2
 
+      # Preserve a portable, unsigned build before tests, signing and the
+      # installer. It is a recovery artifact, NOT a validated release. If any
+      # later step fails, downloading it avoids another full compilation.
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir -p dist/Infinite/assets/models
+          cp build/Release/Infinite.exe dist/Infinite/
+          cp build/Release/infinite-vst3-scanner.exe dist/Infinite/
+          cp build/Release/Infinite.com dist/Infinite/
+          # onnxruntime.dll + DirectML.dll (Platform::SubjectMask's backend)
+          # and the bundled u2netp model - CMakeLists.txt's POST_BUILD step
+          # already staged these next to the exe in the build tree.
+          cp build/Release/onnxruntime.dll dist/Infinite/
+          cp build/Release/DirectML.dll dist/Infinite/
+          # onnxruntime.dll imports the VC++ runtime; ship it app-local so a
+          # clean Windows needs no redistributable install.
+          cp build/Release/msvcp140*.dll build/Release/vcruntime140*.dll dist/Infinite/
+          cp build/Release/concrt140*.dll dist/Infinite/ 2>/dev/null || true
+          cp build/Release/assets/models/u2netp.onnx dist/Infinite/assets/models/
+          # Resources/ (fonts, icons, drumkits/infinite-basic) is what
+          # BundledResourcePath() finds next to the exe; the POST_BUILD copy
+          # fills it. Without it the Drum Sequencer's groove picker has no kit.
+          cp -r build/Release/Resources dist/Infinite/
+          cp README.md LICENSE dist/Infinite/ 2>/dev/null || true
+          cp -r dist-plugins dist/Infinite/Plugins
+
+      - name: Upload unverified Windows x64 recovery build
+        if: matrix.arch == 'x64'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Infinite-windows-x64-unverified
+          path: dist/Infinite
+          if-no-files-found: error
+          retention-days: 3
+
       # Skipped on ARM64: the x64 runner's binary is native there, but an
       # ARM64 binary cannot be executed by an x64 host and vice versa. The
       # ARM64 job is a compile check plus an artifact.
+      # Keep crash evidence even if the process dies before our own handler is installed.
+      - name: Enable Windows crash dumps for headless tests
+        if: matrix.arch == 'x64'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'infinite-dumps'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\Infinite.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value $dir -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+
       - name: Headless self-tests
         if: matrix.arch == 'x64'
         shell: bash
         timeout-minutes: 10
         run: ./.github/scripts/headless-tests.sh build/Release/Infinite.exe
+
+      - name: Surface Windows crash log
+        if: failure() && matrix.arch == 'x64'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $diag = Join-Path $env:RUNNER_TEMP 'infinite-diagnostics'
+          New-Item -ItemType Directory -Force $diag | Out-Null
+          $log = Join-Path $env:APPDATA 'Infinite\log.txt'
+          if (Test-Path $log) {
+            Get-Content $log -Tail 30 | ForEach-Object { Write-Host "::error::Windows startup log: $_" }
+            Copy-Item $log $diag
+          } else { Write-Host '::notice::No application crash log was written.' }
+          $crash = Join-Path $env:APPDATA 'Infinite\crash'
+          if (Test-Path $crash) { Copy-Item $crash $diag -Recurse }
+          $dumps = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'infinite-dumps') -ErrorAction SilentlyContinue
+          if ($dumps) {
+            Write-Host "::notice::Windows crash dump(s): $($dumps.Count)"
+            $dumps | Copy-Item -Destination $diag
+          }
+
+      - name: Preserve Windows crash diagnostics
+        if: failure() && matrix.arch == 'x64'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Infinite-windows-x64-crash-diagnostics
+          path: |
+            ${{ runner.temp }}/infinite-diagnostics/
+            build/Release/Infinite.pdb
+          if-no-files-found: ignore
+          retention-days: 3
 
       # Field Patcher round trip over every shipped Field preset (internal plan, Block A M7).
       - name: Field patcher check
@@ -419,32 +521,6 @@ jobs:
           name: plugin-logs-windows
           path: plugin-logs
           if-no-files-found: ignore
-
-      # package.ps1 is the local developer path (it drives its own configure
-      # and hardcodes x64); here the build already exists, so just stage it.
-      - name: Stage
-        shell: bash
-        run: |
-          mkdir -p dist/Infinite/assets/models
-          cp build/Release/Infinite.exe dist/Infinite/
-          cp build/Release/infinite-vst3-scanner.exe dist/Infinite/
-          cp build/Release/Infinite.com dist/Infinite/
-          # onnxruntime.dll + DirectML.dll (Platform::SubjectMask's backend)
-          # and the bundled u2netp model - CMakeLists.txt's POST_BUILD step
-          # already staged these next to the exe in the build tree.
-          cp build/Release/onnxruntime.dll dist/Infinite/
-          cp build/Release/DirectML.dll dist/Infinite/
-          # onnxruntime.dll imports the VC++ runtime; ship it app-local so a
-          # clean Windows needs no redistributable install.
-          cp build/Release/msvcp140*.dll build/Release/vcruntime140*.dll dist/Infinite/
-          cp build/Release/concrt140*.dll dist/Infinite/ 2>/dev/null || true
-          cp build/Release/assets/models/u2netp.onnx dist/Infinite/assets/models/
-          # Resources/ (fonts, icons, drumkits/infinite-basic) is what
-          # BundledResourcePath() finds next to the exe; the POST_BUILD copy
-          # fills it. Without it the Drum Sequencer's groove picker has no kit.
-          cp -r build/Release/Resources dist/Infinite/
-          cp README.md LICENSE dist/Infinite/ 2>/dev/null || true
-          cp -r dist-plugins dist/Infinite/Plugins
 
       # Every DLL in the zip (ours and bundled third-party ones such as
       # onnxruntime.dll) may import the VC++ runtime. Assert each one it names

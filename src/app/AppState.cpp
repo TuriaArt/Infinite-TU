@@ -12,6 +12,11 @@ namespace app
 
    float gViewportPanelHeight = tok::app_state_viewport_panel_height;
 
+   // The node inspector's width: like the viewport panel, its canvas-facing
+   // edge is a drag handle, so this is a starting size, not a fixed one.
+   // Clamped against the window every frame - see the layout section.
+   float gInspectorWidth = kAudioNodeWidth + tok::space_4 + tok::space_4;
+
 
    // Backdrop for any node preview about to blit a texture: a flat dark rect
    // reads as solid black wherever that texture is actually transparent, so
@@ -1158,12 +1163,14 @@ bool gHeadlessNeedProbe = false;
    std::map<int, int> gPinAlias;
    void NoteHiddenParamAlias(int nodeIndex, int hiddenParam, int shownParam)
    {
+      if (gInspectorDrawing) return;
       const int base = nodeIndex * GraphNode::kStride + GraphNode::kParamBase;
       gPinAlias[base + hiddenParam] = base + shownParam;
    }
    void NoteHiddenParamAnchor(int nodeIndex, int paramIndex, const ImVec2& screenPos)
    {
-      gPinAnchors[nodeIndex * GraphNode::kStride + GraphNode::kParamBase + paramIndex] = screenPos;
+      if (!gInspectorDrawing)
+         gPinAnchors[nodeIndex * GraphNode::kStride + GraphNode::kParamBase + paramIndex] = screenPos;
    }
    void NoteHiddenParamAnchorAtLastItem(int paramIndex)
    {
@@ -1184,6 +1191,8 @@ bool gHeadlessNeedProbe = false;
    // so the widgets must NOT declare them again here: ed::BeginPin twice on
    // one id in a frame is undefined.
    bool gParamRegisterOnly = false;
+   bool gInspectorDrawing = false;
+   bool gInspectorOpen = false;
    int gParamProbeNode = -1;
 
    // Nodes to select next frame; they do not exist in the editor until they

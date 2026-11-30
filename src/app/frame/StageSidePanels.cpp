@@ -12,8 +12,12 @@
 #include "app/ui/design/components/PillGroup.h"
 #include "app/ui/design/components/LibraryParts.h"
 #include "app/ui/design/components/PanelFrame.h"
+#include "app/ui/design/UiInteract.h"
+#include "app/ui/design/components/ChipButton.h"
+#include "app/ui/design/components/Divider.h"
 #include "app/ui/design/UiScope.h"
 #include "app/frame/FrameCtx.h"
+#include "app/frame/InspectorTarget.h"
 #include "app/frame/CanvasLink.h"
 #include "app/panels/CurveEditorPanel.h"
 #include "app/panels/FieldPatcherPanel.h"
@@ -145,6 +149,120 @@ namespace
       PopDropdownStyle();
    }
 }
+// Inspector keeps a UID, never a GraphNode pointer: deleting a node, undoing
+// or opening a different patch must not leave a dangling / recycled target.
+static void DrawNodeInspector(float width, float height)
+{
+   static InspectorTarget target;
+   static uint64_t previousUid = 0;
+   ed::SetCurrentEditor(gEditor);
+   ed::NodeId selected[2];
+   const int count = ed::GetSelectedNodes(selected, 2);
+   GraphNode* selectedNode = count == 1
+      ? FindNodeByIndex((int)selected[0].Get() / GraphNode::kStride) : nullptr;
+   const uint64_t uid = target.Update(gArrangePatchGeneration, selectedNode ? selectedNode->uid : 0,
+                                      target.Pinned() && FindNodeByUid(target.Pinned()) != nullptr);
+   GraphNode* node = FindNodeByUid(uid);
+
+   // The inspector's canvas-facing (left) edge is a resize grip, the same pattern the viewport panel uses: a thin
+   // strip reserved inside the panel's own outer child, so it belongs to the panel's window and reliably takes the
+   // hover (a strip drawn just outside would be over the node canvas, whose window would win the hover instead).
+   const float kGrip = PanelFrame::kGap;
+   ImGui::BeginChild("##nodeinspector_outer", ImVec2(width, height), false);
+   const ImVec2 inner = Ui::Avail();
+   auto grip = [&]()
+   {
+      UiInteract::Hit("##inspectorgrip", ImVec2(kGrip, std::max(1.0f, inner.y)));
+      // The panel's canvas-facing boundary, and the only thing that marks it: one hairline (see DrawPanelSeam).
+      DrawPanelSeam(true, true);
+      if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+      if (ImGui::IsItemActive())
+      {
+         // The canvas is to the panel's left, so dragging the grip left (negative delta) grows the panel.
+         const ImVec2 d = ImGui::GetIO().MouseDelta;
+         gInspectorWidth -= d.x;
+         gInspectorWidth = std::max(kParamWidthBase, gInspectorWidth);
+      }
+   };
+   grip();
+   Ui::SameRow();
+   // The grip and the card sit on one row with ImGui's item spacing between them, so the card has to give up
+   // that spacing as well as the grip itself - otherwise the two together overrun the panel and the panel
+   // grows a scrollbar of its own.
+   const ImVec2 gap = ImGui::GetStyle().ItemSpacing;
+   PanelFrame::Insets in;
+   in.l = 0.0f; // the grip side needs no inset of its own
+   PushDockedPanelStyle(true);
+   PanelFrame::BeginCard("##nodeinspector", ImVec2(std::max(1.0f, inner.x - kGrip - gap.x), inner.y), in, ImGuiWindowFlags_NoScrollbar);
+   PopDockedPanelStyle();
+   const float headerY = ImGui::GetCursorPosY();
+   ImGui::TextUnformatted(node ? NodeTitleWithInstance(*node).c_str() : T("Node inspector"));
+   {
+      const float pinWidth = std::max(tok::control_h, ImGui::CalcTextSize(T("Pin")).x + tok::space_4);
+      Ui::Aside pin(headerY, pinWidth);
+      if (node != nullptr)
+      {
+         if (ChipButton::Draw(L("Pin"), target.Pinned() != 0, tok::control_h, pinWidth))
+            target.TogglePin();
+         if (ImGui::IsItemHovered())
+            Tip::Show("%s", T("Keep this node in the inspector when selection changes"));
+      }
+   }
+   Divider::Rule();
+   PanelFrame::BeginScrollContent("##inspectorBody");
+   if (uid != previousUid)
+   {
+      ImGui::SetScrollX(0.0f);
+      ImGui::SetScrollY(0.0f);
+      previousUid = uid;
+   }
+   if (node == nullptr)
+      ImGui::TextWrapped("%s", T("Select one node to inspect its controls."));
+   else
+   {
+      ImGui::PushID(node->index);
+      BeginNodeParams(node->index);
+      gInspectorDrawing = true;
+      const float savedWidth = gParamWidthLive;
+      gParamWidthLive = (dynamic_cast<Render3DNode*>(node->node.get()) ||
+                         dynamic_cast<MaterialNode*>(node->node.get()))
+         ? std::max(kParamWidthBase, kWideNodeWidth - tok::space_4) : kParamWidthBase;
+      if (IsAudioBodyNode(node->node.get()))
+         DrawAudioNodeBody(*node);
+      else
+      {
+         // Macro controls live in the node body rather than behind its eye.
+         if (auto* n = dynamic_cast<MacroKnobNode*>(node->node.get())) DrawMacroKnobBody(n);
+         else if (auto* n = dynamic_cast<MacroSliderNode*>(node->node.get())) DrawMacroSliderBody(n);
+         else if (auto* n = dynamic_cast<MacroBipolarKnobNode*>(node->node.get())) DrawMacroBipolarKnobBody(n);
+         else if (auto* n = dynamic_cast<MacroXYNode*>(node->node.get())) DrawMacroXYBody(n);
+         else if (auto* n = dynamic_cast<MacroToggleNode*>(node->node.get())) DrawMacroToggleBody(n);
+         else if (auto* n = dynamic_cast<MacroTriggerNode*>(node->node.get())) DrawMacroTriggerBody(n);
+         else if (auto* n = dynamic_cast<MacroNumBoxNode*>(node->node.get())) DrawMacroNumBoxBody(n);
+         else if (auto* n = dynamic_cast<MacroRadioSelectorNode*>(node->node.get())) DrawMacroRadioSelectorBody(n);
+         else if (auto* n = dynamic_cast<MacroStepGateNode*>(node->node.get())) DrawMacroStepGateBody(n);
+         if (!dynamic_cast<CommentNode*>(node->node.get()))
+            DrawNodeParamControls(*node);
+      }
+      gParamWidthLive = savedWidth;
+      gInspectorDrawing = false;
+      EndNodeParams();
+      ImGui::PopID();
+   }
+   PanelFrame::EndScrollContent();
+   PanelFrame::EndCard();
+   // Zeroed only around EndChild, which is where ImGui charges the gap that follows this panel - the panel's own
+   // contents above keep normal spacing. Without this, the ItemSpacing between the panel and whatever is laid out
+   // next shows a strip of the shell window's windowBg, which reads as a bar separating the two panels.
+   // Set directly, not pushed: a push made in the child and popped in the parent unbalances both stacks.
+   const ImVec2 savedSpacing = ImGui::GetStyle().ItemSpacing;
+   ImGui::GetStyle().ItemSpacing = ImVec2(0.0f, 0.0f);
+   EndChildSafe();
+   ImGui::GetStyle().ItemSpacing = savedSpacing;
+   ed::SetCurrentEditor(nullptr);
+}
+
 void DrawSidePanels(FrameCtx& fc)
 {
    ImGuiIO& io = ImGui::GetIO();
@@ -416,6 +534,13 @@ void DrawSidePanels(FrameCtx& fc)
          DrawHistoryDocked("##historypanel_right", ImVec2(gHistoryWidth, graphHeight));
       }
 
+      // The inspector sits beside the Library, just like the other docks.
+      if (gInspectorOpen && fc.inspectorWidth > 0.0f && !fc.viewFill)
+      {
+         Ui::SameRow(Ui::Space::None);
+         DrawNodeInspector(fc.inspectorWidth, graphHeight);
+      }
+
       // ---- node browser / search panel ----
       // Always sticks to the rightmost edge of the window
       if (gNodePanelOpen)
@@ -522,11 +647,21 @@ void DrawSidePanels(FrameCtx& fc)
                      matches.emplace_back(name, category);
                   }
                }
+               // Incremental ranking (NodeSearchRank) floats prefix matches to the
+               // top; with an empty query every rank is 0 and the chosen sort (name
+               // or favourites) decides, so browse behaviour is unchanged.
+               auto rk = [](const std::pair<std::string, std::string>& t, const std::string& query) {
+                  return NodeSearchRank(t.first, t.second, query);
+               };
                if (sortByFav)
                {
                   std::stable_sort(matches.begin(), matches.end(),
-                                    [](const std::pair<std::string, std::string>& a,
+                                    [&](const std::pair<std::string, std::string>& a,
                                        const std::pair<std::string, std::string>& b) {
+                     const int ra = rk(a, q), rb = rk(b, q);
+                     const int sa = ra < 0 ? 2 : ra, sb = rb < 0 ? 2 : rb;
+                     if (sa != sb)
+                        return sa < sb;
                      const bool favA = gBrowserFavorites.IsFavoriteModule(a.first);
                      const bool favB = gBrowserFavorites.IsFavoriteModule(b.first);
                      if (favA != favB)
@@ -540,8 +675,12 @@ void DrawSidePanels(FrameCtx& fc)
                   // name (see ILess) so entries differing only in case don't
                   // shuffle between frames.
                   std::stable_sort(matches.begin(), matches.end(),
-                                    [](const std::pair<std::string, std::string>& a,
+                                    [&](const std::pair<std::string, std::string>& a,
                                        const std::pair<std::string, std::string>& b) {
+                     const int ra = rk(a, q), rb = rk(b, q);
+                     const int sa = ra < 0 ? 2 : ra, sb = rb < 0 ? 2 : rb;
+                     if (sa != sb)
+                        return sa < sb;
                      return ILess(a.first, b.first);
                   });
                }
@@ -605,6 +744,18 @@ void DrawSidePanels(FrameCtx& fc)
                   }
                   if (matches.empty())
                      continue;
+                  // With a query, rank within the category so prefix matches
+                  // float to the top (stable_sort keeps registration order on ties);
+                  // an empty query leaves the registration order untouched.
+                  if (!q.empty())
+                     std::stable_sort(matches.begin(), matches.end(), [&q, &category](const std::string& a, const std::string& b) {
+                        const int ra = NodeSearchRank(a, category, q);
+                        const int rb = NodeSearchRank(b, category, q);
+                        const int sa = ra < 0 ? 2 : ra, sb = rb < 0 ? 2 : rb;
+                        if (sa != sb)
+                           return sa < sb;
+                        return ILess(DisplayName(a), DisplayName(b));
+                     });
                   if (gModulesFilter.descending)
                      std::reverse(matches.begin(), matches.end());
 

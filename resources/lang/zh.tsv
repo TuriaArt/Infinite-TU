@@ -21,6 +21,7 @@ Autosave interval	自动保存间隔
 Autosave is FAILING - save manually	自动保存失败——请手动保存
 Bottom left	左下
 Bottom right	右下
+Browse models	浏览模型
 Buffer size	缓冲区大小
 Bypass selection	旁通所选
 Cable Category Colors	连线分类颜色
@@ -31,6 +32,8 @@ Check for updates...	检查更新...
 Checkerboard	棋盘格
 Clear cards	清除卡片
 Close viewport panel	关闭视口面板
+Copy all	全部复制
+Copy this window's text to the clipboard	将此窗口的文本复制到剪贴板
 Could not write %s.\nCheck permissions and free disk space.	无法写入 %s。\n请检查权限和可用磁盘空间。
 Cut / Copy	剪切 / 复制
 Delete	删除
@@ -60,6 +63,7 @@ Input device	输入设备
 Install AI Skill	安装 AI 技能
 Interface font	界面字体
 Language	语言
+Loading…	加载中…
 Low latency (shared)	低延迟（共享）
 Menu	菜单
 Minimap	小地图
@@ -67,6 +71,7 @@ Modulation cables	调制连线
 Modulation matrix	调制矩阵
 Movement Log	操作记录
 New	新建
+No models listed	未列出任何模型
 Node Card Styling	节点卡片样式
 Node Corner Radius	节点圆角半径
 Node Module Category Colors	节点模块分类颜色
@@ -3949,3 +3954,131 @@ tick(division)	=en
 uv, xy, col, res, aspect, alpha, age	=en
 vectors     vec2(x,y) vec3(x,y,z) vec4(x,y,z,w) or splat vec3(1)	=en
 xvfb-run -a ...	=en
+
+# Inspector and theme palette
+Node inspector	节点检查器
+Pin	固定
+Keep this node in the inspector when selection changes	更改选择时在检查器中保留此节点
+Select one node to inspect its controls.	选择一个节点以查看其控件。
+Interface colors	界面颜色
+Window background	窗口背景
+Panel background	面板背景
+Dim text	暗淡文字
+Border	边框
+Accent	强调色
+Reset theme colors	重置主题颜色
+i	=en
+
+# Previously missing UI strings (machine-drafted; native review pending).
+1-frame delay buffer (for Node Graph feedback loops)	1 帧延迟缓冲区（用于节点图反馈循环）
+Accumulates motion or Zoom/Rotate/Drift echoes	累积运动或缩放、旋转、漂移回声
+Add layer mask (Shift-click: vector mask)	添加图层蒙版（Shift 单击：矢量蒙版）
+Apply Formula	应用公式
+Bayer 4x4	Bayer 4x4
+Bayer 8x8	Bayer 8x8
+Blue / IGN	蓝色 / IGN
+Bulge	膨胀
+Bulge outward	向外膨胀
+Clear Trails	清除轨迹
+Click neutral grey	单击中性灰色
+Clumping	聚集
+Colour screen	彩色屏幕
+Convert Shape to Path	将形状转换为路径
+Convert shape into editable Bezier points (A)	将形状转换为可编辑的贝塞尔点（A）
+Convert to editable Bezier anchors	转换为可编辑的贝塞尔锚点
+Cooling (80)	冷色滤镜 (80)
+Cooling (82)	冷色滤镜 (82)
+Deep Emerald	深翠绿
+Deform	变形
+Deform Shape	形状变形
+Detail	细节
+Direct-select and bend points	直接选择并弯曲点
+Direction	方向
+Disable Vector Mask	禁用矢量蒙版
+Dithered	抖动
+Dot	点
+Double curve points	将曲线点数加倍
+Draw and edit the vector mask	绘制和编辑矢量蒙版
+Duplicate layer	复制图层
+Edge	边缘
+Edit Vector Mask	编辑矢量蒙版
+Edit Vector Points (A)	编辑矢量点（A）
+Edit mask	编辑蒙版
+Edit points (A)	编辑点（A）
+Enable Vector Mask	启用矢量蒙版
+Feather	羽化
+Film Grain	胶片颗粒
+Fine Blue	细蓝
+Formula	公式
+Gaussian	高斯
+Group selected layers	组合选中的图层
+Grows Gray-Scott patterns shaped by layer luma	根据图层亮度生成 Gray-Scott 图案
+Invert Vector Mask	反转矢量蒙版
+Invert vector mask	反转矢量蒙版
+Layer Effects & Styles...	图层效果和样式...
+Legacy linear	旧版线性
+Line	线
+Luma only	仅亮度
+Midtone contrast	中间调对比度
+Multiply	正片叠底
+New pixel layer	新建像素图层
+Outputs 2D motion vectors between frames (needs video)	输出帧间二维运动矢量（需要视频）
+Overlay	叠加
+Paper Weave	纸张编织
+Pen, shape and node tools edit the mask	使用钢笔、形状和节点工具编辑蒙版
+Perlin	Perlin
+Pick neutral grey	选取中性灰色
+Pinch	收缩
+Preserve luminosity	保留明度
+Relative	相对
+Reseed Pattern	重新生成图案
+Reset Fluid	重置流体
+Ridged Marble	棱纹大理石
+Roughen	粗糙化
+Roughen edges	粗糙化边缘
+Salt & Pepper	椒盐噪声
+Scanlines	扫描线
+Screen	滤色
+Select a layer to add a mask	选择图层以添加蒙版
+Sepia	棕褐色
+Simplex	Simplex
+Slit-scan delay across frames (needs moving layer/video)	跨帧狭缝扫描延迟（需要运动图层或视频）
+Soft Light	柔光
+Subdivide	细分
+Subdivide Path	细分路径
+Subdivide Points	细分点
+Subdivide or deform vector shape	细分或变形矢量形状
+Swirls this layer as fluid dye over time	随时间将此图层像流体染料一样旋动
+Sync Light Angle	同步光照角度
+Tint colour	着色颜色
+To Path	转为路径
+Turbulence	湍流
+Twist	扭转
+Twist around centre	围绕中心扭转
+Underwater	水下
+Uniform	均匀
+Vector mask feather radius	矢量蒙版羽化半径
+Vector mask: click to draw or edit, Shift-click to turn it off	矢量蒙版：单击绘制或编辑，Shift 单击关闭
+Voronoi Cells	沃罗诺伊单元
+Warming (81)	暖色滤镜 (81)
+Warming (85)	暖色滤镜 (85)
+Wave	波浪
+Wave deform	波浪变形
+Worley Cracks	Worley 裂纹
+fBm Clouds	fBm 云
+Connecting…	正在连接…
+Connection refused. The server is not running, or is on another host/port.	连接被拒绝。服务器未运行，或在其他主机/端口上。
+Error:	错误：
+Failed to start Ollama	启动 Ollama 失败
+Model list request failed.	模型列表请求失败。
+Model list request timed out.	模型列表请求超时。
+Ollama is already running.	Ollama 已在运行。
+Ollama is not running	Ollama 未运行
+Ollama not found. Install it and restart the app.	未找到 Ollama。请安装并重新启动应用。
+Ollama started.	Ollama 已启动。
+Start Ollama	启动 Ollama
+Starting Ollama…	正在启动 Ollama…
+The request failed.	请求失败。
+The request timed out.	请求超时。
+The server answered with an error status.	服务器返回了错误状态。
+TLS/certificate error while connecting.	连接时发生 TLS/证书错误。

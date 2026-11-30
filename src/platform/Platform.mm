@@ -9496,7 +9496,7 @@ namespace Platform
 
    bool HttpGet(const std::string& url, const std::string& userAgent,
                 std::string& outBody, std::string& outError,
-                int timeoutSeconds)
+                int timeoutSeconds, const std::string& bearerToken)
    {
       outBody.clear();
       outError.clear();
@@ -9518,6 +9518,11 @@ namespace Platform
 
          NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:nsUrl];
          [request setValue:[NSString stringWithUTF8String:userAgent.c_str()] forHTTPHeaderField:@"User-Agent"];
+         // An API-key endpoint needs the Authorization header; a local Ollama needs none,
+         // so it is only sent when a token was configured.
+         if (!bearerToken.empty())
+            [request setValue:[NSString stringWithFormat:@"Bearer %@", [NSString stringWithUTF8String:bearerToken.c_str()]]
+                            forHTTPHeaderField:@"Authorization"];
          [request setTimeoutInterval:(NSTimeInterval)timeoutSeconds];
 
          NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -9830,6 +9835,21 @@ namespace Platform
          }
          return true;
       }
+   }
+
+   // Ollama helpers: macOS is a stub for now (the custom-agent panel reports "not found").
+   // Standard macOS locations (/Applications/Ollama.app/Contents/MacOS/ollama, ~/.ollama) can be
+   // completed here later without any UI changes, mirroring PlatformWin.cpp's search.
+   std::string FindOllamaExecutable()
+   {
+      return std::string();
+   }
+
+   bool StartDetachedProcess(const std::string& exe, const std::vector<std::string>& args)
+   {
+      (void)exe;
+      (void)args;
+      return false;
    }
 
    bool SecretStore(const std::string& account, const std::string& secret)

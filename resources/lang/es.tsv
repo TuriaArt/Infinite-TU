@@ -21,6 +21,7 @@ Autosave interval	Intervalo de autoguardado
 Autosave is FAILING - save manually	El autoguardado FALLA: guarda manualmente
 Bottom left	Abajo a la izquierda
 Bottom right	Abajo a la derecha
+Browse models	Buscar modelos
 Buffer size	Tamaño del búfer
 Bypass selection	Omitir selección (bypass)
 Cable Category Colors	Colores de cables por categoría
@@ -31,6 +32,8 @@ Check for updates...	Buscar actualizaciones...
 Checkerboard	Tablero de ajedrez
 Clear cards	Borrar tarjetas
 Close viewport panel	Cerrar panel de vista
+Copy all	Copiar todo
+Copy this window's text to the clipboard	Copiar el texto de esta ventana al portapapeles
 Could not write %s.\nCheck permissions and free disk space.	No se pudo escribir %s.\nComprueba los permisos y el espacio libre en disco.
 Cut / Copy	Cortar / Copiar
 Delete	Eliminar
@@ -60,6 +63,7 @@ Input device	Dispositivo de entrada
 Install AI Skill	Instalar habilidad de IA
 Interface font	Fuente de la interfaz
 Language	Idioma
+Loading…	Cargando…
 Low latency (shared)	Baja latencia (compartido)
 Menu	Menú
 Minimap	Minimapa
@@ -67,6 +71,7 @@ Modulation cables	Cables de modulación
 Modulation matrix	Matriz de modulación
 Movement Log	Registro de movimientos
 New	Nuevo
+No models listed	No hay modelos listados
 Node Card Styling	Estilo de las tarjetas de nodo
 Node Corner Radius	Radio de esquina del nodo
 Node Module Category Colors	Colores de categoría de módulos de nodo
@@ -3948,3 +3953,131 @@ tick(division)	=en
 uv, xy, col, res, aspect, alpha, age	=en
 vectors     vec2(x,y) vec3(x,y,z) vec4(x,y,z,w) or splat vec3(1)	=en
 xvfb-run -a ...	=en
+
+# Inspector and theme palette
+Node inspector	Inspector de nodo
+Pin	Fijar
+Keep this node in the inspector when selection changes	Mantener este nodo en el inspector al cambiar la selección
+Select one node to inspect its controls.	Selecciona un nodo para ver sus controles.
+Interface colors	Colores de interfaz
+Window background	Fondo de ventana
+Panel background	Fondo de panel
+Dim text	Texto tenue
+Border	Borde
+Accent	Acento
+Reset theme colors	Restablecer colores del tema
+i	=en
+
+# Previously missing UI strings (machine-drafted; native review pending).
+1-frame delay buffer (for Node Graph feedback loops)	Búfer de retardo de 1 fotograma (para bucles de realimentación del grafo de nodos)
+Accumulates motion or Zoom/Rotate/Drift echoes	Acumula movimiento o ecos de zoom, rotación y deriva
+Add layer mask (Shift-click: vector mask)	Añadir máscara de capa (Mayús+clic: máscara vectorial)
+Apply Formula	Aplicar fórmula
+Bayer 4x4	Bayer 4x4
+Bayer 8x8	Bayer 8x8
+Blue / IGN	Azul / IGN
+Bulge	Abombar
+Bulge outward	Abombar hacia fuera
+Clear Trails	Borrar estelas
+Click neutral grey	Hacer clic en un gris neutro
+Clumping	Agrupamiento
+Colour screen	Pantalla de color
+Convert Shape to Path	Convertir forma en trazado
+Convert shape into editable Bezier points (A)	Convertir la forma en puntos Bézier editables (A)
+Convert to editable Bezier anchors	Convertir en puntos de anclaje Bézier editables
+Cooling (80)	Enfriamiento (80)
+Cooling (82)	Enfriamiento (82)
+Deep Emerald	Esmeralda intenso
+Deform	Deformar
+Deform Shape	Deformar forma
+Detail	Detalle
+Direct-select and bend points	Seleccionar y curvar puntos directamente
+Direction	Dirección
+Disable Vector Mask	Desactivar máscara vectorial
+Dithered	Tramado
+Dot	Punto
+Double curve points	Duplicar puntos de curva
+Draw and edit the vector mask	Dibujar y editar la máscara vectorial
+Duplicate layer	Duplicar capa
+Edge	Borde
+Edit Vector Mask	Editar máscara vectorial
+Edit Vector Points (A)	Editar puntos vectoriales (A)
+Edit mask	Editar máscara
+Edit points (A)	Editar puntos (A)
+Enable Vector Mask	Activar máscara vectorial
+Feather	Desvanecimiento
+Film Grain	Grano de película
+Fine Blue	Azul fino
+Formula	Fórmula
+Gaussian	Gaussiano
+Group selected layers	Agrupar capas seleccionadas
+Grows Gray-Scott patterns shaped by layer luma	Genera patrones de Gray-Scott según la luminancia de la capa
+Invert Vector Mask	Invertir máscara vectorial
+Invert vector mask	Invertir máscara vectorial
+Layer Effects & Styles...	Efectos y estilos de capa...
+Legacy linear	Lineal antiguo
+Line	Línea
+Luma only	Solo luminancia
+Midtone contrast	Contraste de tonos medios
+Multiply	Multiplicar
+New pixel layer	Nueva capa de píxeles
+Outputs 2D motion vectors between frames (needs video)	Genera vectores de movimiento 2D entre fotogramas (requiere vídeo)
+Overlay	Superponer
+Paper Weave	Trama de papel
+Pen, shape and node tools edit the mask	Las herramientas de pluma, forma y nodos editan la máscara
+Perlin	Perlin
+Pick neutral grey	Elegir gris neutro
+Pinch	Pellizcar
+Preserve luminosity	Conservar luminosidad
+Relative	Relativo
+Reseed Pattern	Regenerar patrón
+Reset Fluid	Restablecer fluido
+Ridged Marble	Mármol estriado
+Roughen	Rugosidad
+Roughen edges	Hacer rugosos los bordes
+Salt & Pepper	Sal y pimienta
+Scanlines	Líneas de exploración
+Screen	Trama
+Select a layer to add a mask	Seleccione una capa para añadir una máscara
+Sepia	Sepia
+Simplex	Simplex
+Slit-scan delay across frames (needs moving layer/video)	Retardo de barrido de rendija entre fotogramas (requiere capa en movimiento o vídeo)
+Soft Light	Luz suave
+Subdivide	Subdividir
+Subdivide Path	Subdividir trazado
+Subdivide Points	Subdividir puntos
+Subdivide or deform vector shape	Subdividir o deformar forma vectorial
+Swirls this layer as fluid dye over time	Arremolina esta capa como tinte en un fluido con el tiempo
+Sync Light Angle	Sincronizar ángulo de luz
+Tint colour	Color de tinte
+To Path	A trazado
+Turbulence	Turbulencia
+Twist	Girar
+Twist around centre	Girar alrededor del centro
+Underwater	Bajo el agua
+Uniform	Uniforme
+Vector mask feather radius	Radio de desvanecimiento de la máscara vectorial
+Vector mask: click to draw or edit, Shift-click to turn it off	Máscara vectorial: clic para dibujar o editar, Mayús+clic para desactivarla
+Voronoi Cells	Celdas de Voronoi
+Warming (81)	Calentamiento (81)
+Warming (85)	Calentamiento (85)
+Wave	Onda
+Wave deform	Deformación de onda
+Worley Cracks	Grietas de Worley
+fBm Clouds	Nubes fBm
+Connecting…	Conectando…
+Connection refused. The server is not running, or is on another host/port.	Conexión rechazada. El servidor no está en ejecución o está en otro host/puerto.
+Error:	Error:
+Failed to start Ollama	No se pudo iniciar Ollama
+Model list request failed.	La solicitud de la lista de modelos falló.
+Model list request timed out.	Tiempo de espera agotado para la lista de modelos.
+Ollama is already running.	Ollama ya está en ejecución.
+Ollama is not running	Ollama no está en ejecución
+Ollama not found. Install it and restart the app.	Ollama no encontrado. Instálelo y reinicie la aplicación.
+Ollama started.	Ollama iniciado.
+Start Ollama	Iniciar Ollama
+Starting Ollama…	Iniciando Ollama…
+The request failed.	La solicitud falló.
+The request timed out.	Tiempo de espera agotado.
+The server answered with an error status.	El servidor respondió con un estado de error.
+TLS/certificate error while connecting.	Error de TLS/certificado al conectar.

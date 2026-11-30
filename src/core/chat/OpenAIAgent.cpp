@@ -1,5 +1,7 @@
 #include "core/chat/OpenAIAgent.h"
 
+#include "core/chat/LocalProtocol.h"
+#include "core/I18n.h"
 #include "platform/Platform.h"
 
 #include <algorithm>
@@ -18,7 +20,9 @@ namespace chat
 
       bool ContainsAscii(const std::string& hay, const char* needle)
       {
-         return LowerAscii(hay).find(needle) != std::string::npos;
+         // Case-insensitive on both sides: callers pass either raw platform strings (mixed case)
+         // or lowercase fragments, and both must match.
+         return LowerAscii(hay).find(LowerAscii(needle)) != std::string::npos;
       }
    }
 
@@ -334,11 +338,11 @@ namespace chat
             raw += chunk;
             return true;
          },
-         status, errBody, netErr, 20);
+         status, errBody, netErr, kOpenAIRequestTimeoutSec);
       if (!ok)
       {
          if (!netErr.empty())
-            outMessage = netErr;
+            outMessage = DescribeHttpError(ClassifyHttpError(netErr), netErr);
          else if (!errBody.empty())
             outMessage = "HTTP " + std::to_string(status) + ": " + errBody.substr(0, 180);
          else
@@ -347,6 +351,106 @@ namespace chat
       }
       outMessage = "Connected (HTTP " + std::to_string(status) + ").";
       return true;
+   }
+
+   std::vector<std::string> ParseOpenAIModels(const std::string& text)
+   {
+      std::vector<std::string> out;
+      const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+      if (!j.is_object() || !j.contains("data") || !j["data"].is_array())
+         return out;
+      for (const nlohmann::json& m : j["data"])
+      {
+         if (!m.is_object())
+            continue;
+         const std::string id = m.value("id", std::string());
+         if (!id.empty())
+            out.push_back(id);
+      }
+      return out;
+   }
+
+   HttpErrorKind ClassifyHttpError(const std::string& rawError)
+   {
+      if (rawError.empty())
+         return HttpErrorKind::kNone;
+      // Patterns cover both the WinHTTP paths (PlatformWin.cpp) and the curl paths
+      // (PlatformLinux.cpp / Platform.mm): "WinHttpConnect failed", "WinHTTP error 12029",
+      // "Connection refused", "curl error 7", and so on.
+      if (ContainsAscii(rawError, "WinHttpConnect failed") || ContainsAscii(rawError, "WinHTTP error 12029") ||
+          ContainsAscii(rawError, "connection refused") || ContainsAscii(rawError, "curl error 7") ||
+          ContainsAscii(rawError, "failed to connect"))
+         return HttpErrorKind::kConnectionRefused;
+      if (ContainsAscii(rawError, "WinHTTP error 12005") || ContainsAscii(rawError, "timed out") ||
+          ContainsAscii(rawError, "timeout") || ContainsAscii(rawError, "curl error 28"))
+         return HttpErrorKind::kTimeout;
+      if (ContainsAscii(rawError, "WinHTTP error 12027") || ContainsAscii(rawError, "security channel") ||
+          ContainsAscii(rawError, "tls") || ContainsAscii(rawError, "ssl") || ContainsAscii(rawError, "certificate"))
+         return HttpErrorKind::kTLS;
+      if (ContainsAscii(rawError, "http status"))
+         return HttpErrorKind::kHTTPStatus;
+      return HttpErrorKind::kOther;
+   }
+
+   std::string DescribeHttpError(HttpErrorKind kind, const std::string& rawError)
+   {
+      std::string msg;
+      switch (kind)
+      {
+      case HttpErrorKind::kConnectionRefused:
+         msg = I18n::T("Connection refused. The server is not running, or is on another host/port.");
+         break;
+      case HttpErrorKind::kTimeout:
+         msg = I18n::T("The request timed out.");
+         break;
+      case HttpErrorKind::kTLS:
+         msg = I18n::T("TLS/certificate error while connecting.");
+         break;
+      case HttpErrorKind::kHTTPStatus:
+         msg = I18n::T("The server answered with an error status.");
+         break;
+      default:
+         msg = I18n::T("The request failed.");
+         break;
+      }
+      // Keep the platform's original string visible so the diagnosis stays debuggable.
+      if (!rawError.empty())
+         msg += " (" + rawError + ")";
+      return msg;
+   }
+
+   bool ListOpenAIModels(const std::string& baseUrl, const std::string& apiKey,
+                         std::vector<std::string>& outModels, std::string& outMessage)
+   {
+      outModels.clear();
+      const std::string base = NormalizeOpenAIBaseUrl(baseUrl);
+      if (base.empty())
+      {
+         outMessage = "Base URL is empty.";
+         return false;
+      }
+      std::string body, httpErr;
+      if (!Platform::HttpGet(base + "/models", "Infinite", body, httpErr, kOpenAIRequestTimeoutSec, apiKey))
+      {
+         outMessage = httpErr.empty() ? I18n::T("Model list request failed.")
+                                      : DescribeHttpError(ClassifyHttpError(httpErr), httpErr);
+         return false;
+      }
+      outModels = ParseOpenAIModels(body);
+      if (outModels.empty())
+      {
+         outMessage = "The endpoint lists no models.";
+         return false;
+      }
+      outMessage = "Found " + std::to_string(outModels.size()) + " model(s).";
+      return true;
+   }
+
+   HttpPostStreamHook gHttpHook;
+
+   void SetHttpPostStreamHook(HttpPostStreamHook hook)
+   {
+      gHttpHook = std::move(hook);
    }
 
    std::shared_ptr<OpenAIAgentRun> OpenAIAgentRun::Start(const Options& options)
@@ -458,16 +562,21 @@ namespace chat
       }
 
       nlohmann::json messages = nlohmann::json::array();
-      if (!mOptions.systemPrompt.empty())
-         messages.push_back({ { "role", "system" }, { "content", mOptions.systemPrompt } });
+      // The pack's prompt wins; the plain chat briefing is the fallback when none is set.
+      const std::string systemPrompt = !mOptions.harness.systemPrompt.empty() ? mOptions.harness.systemPrompt : mOptions.systemPrompt;
+      if (!systemPrompt.empty())
+         messages.push_back({ { "role", "system" }, { "content", systemPrompt } });
       for (const auto& [role, content] : mOptions.history)
          messages.push_back({ { "role", role }, { "content", content } });
       messages.push_back({ { "role", "user" }, { "content", mOptions.userPrompt } });
 
-      bool useTools = true;
+      const HarnessConfig& cfg = mOptions.harness;
+      const bool protocolMode = cfg.mode == HarnessMode::Protocol;
+      bool useTools = !protocolMode;
       TurnUsage totalUsage;
       std::string finalError;
       bool hadError = false;
+      int parseErrors = 0;
       const int maxSteps = std::max(1, mOptions.maxSteps);
 
       for (int step = 0; step < maxSteps && !mStop.load(); ++step)
@@ -478,20 +587,34 @@ namespace chat
             { "stream", true }
          };
          if (useTools)
-            req["tools"] = OpenAIAgentTools();
+         {
+            // The pack's tool subset (a weak model picks the right tool more often with fewer).
+            nlohmann::json tools = OpenAIAgentTools();
+            if (!cfg.tools.empty())
+            {
+               nlohmann::json subset = nlohmann::json::array();
+               for (const nlohmann::json& t : tools)
+                  if (t.is_object() && t.contains("function") && t["function"].is_object() &&
+                      t["function"].contains("name") &&
+                      std::find(cfg.tools.begin(), cfg.tools.end(), t["function"]["name"].get<std::string>()) != cfg.tools.end())
+                    subset.push_back(t);
+               tools = std::move(subset);
+            }
+            req["tools"] = std::move(tools);
+         }
 
          OpenAIStreamParser parser;
          int status = 0;
          std::string errBody, netErr;
-         const bool ok = Platform::HttpPostStream(
-            base + "/chat/completions", req.dump(), mOptions.apiKey,
-            [&](const std::string& chunk) {
-               if (mStop.load())
-                  return false;
-               parser.Feed(chunk);
-               return true;
-            },
-            status, errBody, netErr, 120);
+         auto feed = [&](const std::string& chunk) {
+            if (mStop.load())
+               return false;
+            parser.Feed(chunk);
+            return true;
+         };
+         const bool ok = gHttpHook
+            ? gHttpHook(base + "/chat/completions", req.dump(), mOptions.apiKey, feed, status, errBody, netErr, 120)
+            : Platform::HttpPostStream(base + "/chat/completions", req.dump(), mOptions.apiKey, feed, status, errBody, netErr, 120);
          parser.Finish();
 
          if (!ok)
@@ -515,6 +638,126 @@ namespace chat
          totalUsage.input += parser.Usage().input;
          totalUsage.cached += parser.Usage().cached;
          totalUsage.output += parser.Usage().output;
+
+         if (protocolMode)
+         {
+            // Protocol mode: the model answers in plain text with tag lines. The parser is
+            // deterministic; every action goes through the same propose gate as native tools.
+            // Results come back as user messages so any OpenAI-compatible endpoint accepts them.
+            const ProtocolReply pr = ParseProtocol(parser.Text());
+            if (!pr.text.empty())
+            {
+               AgentEvent tev;
+               tev.kind = AgentEvent::Kind::Text;
+               tev.text = pr.text;
+               PushEvent(std::move(tev));
+            }
+            for (const std::string& tag : pr.unknownTags)
+            {
+               AgentEvent tr;
+               tr.kind = AgentEvent::Kind::ToolResult;
+               tr.text = "ignored unknown tag: " + tag;
+               PushEvent(std::move(tr));
+            }
+            if (!pr.hasAction)
+               break; // a text-only reply: the turn is done
+
+            const ProtocolBlock& a = pr.action;
+            std::string method;
+            if (a.kind == ProtocolKind::Propose)
+               method = "propose";
+            else if (a.kind == ProtocolKind::Check)
+               method = "check";
+            else
+               method = a.json.value("name", std::string());
+            AgentEvent te;
+            te.kind = AgentEvent::Kind::Tool;
+            te.text = method.empty() ? a.tag : method;
+            PushEvent(std::move(te));
+
+            if (!a.validJson || method.empty())
+            {
+               const std::string err = method.empty() ? "the name of the tool to call is missing"
+                                                       : (a.err.empty() ? "the action block is not a JSON object" : a.err);
+               ++parseErrors;
+               AgentEvent tr;
+               tr.kind = AgentEvent::Kind::ToolResult;
+               tr.error = true;
+               tr.text = a.tag + ": " + err;
+               PushEvent(std::move(tr));
+               messages.push_back({
+                  { "role", "user" },
+                  { "content", "Your " + a.tag + " block could not be used: " + err + ". Reply with one corrected " + a.tag + " block." }
+               });
+               if (parseErrors > cfg.maxParseErrors)
+               {
+                  hadError = true;
+                  finalError = "The model kept sending unusable command blocks.";
+                  break;
+               }
+               continue;
+            }
+            parseErrors = 0;
+
+            // The TOOL: block is read-only by design; an edit method in it is unusable, the same
+            // way as a broken JSON block - the model gets one correction attempt.
+            if (a.kind == ProtocolKind::Tool && !IsReadOnlyToolName(method))
+            {
+               const std::string err = "the TOOL: block can only call a read-only tool (get_graph, get_params, "
+                                       "list_node_types, describe, code_errors, status, attention, selection); "
+                                       "edit methods go in a PROPOSE";
+               ++parseErrors;
+               AgentEvent tr;
+               tr.kind = AgentEvent::Kind::ToolResult;
+               tr.error = true;
+               tr.text = a.tag + ": " + err;
+               PushEvent(std::move(tr));
+               messages.push_back({
+                  { "role", "user" },
+                  { "content", "Your " + a.tag + " block could not be used: " + err + ". Reply with one corrected " + a.tag + " block." }
+               });
+               if (parseErrors > cfg.maxParseErrors)
+               {
+                  hadError = true;
+                  finalError = "The model kept sending unusable command blocks.";
+                  break;
+               }
+               continue;
+            }
+
+            const nlohmann::json result = ExecuteToolOnMain(method, a.raw);
+            if (method == "propose" && result.is_object() && result.value("ok", false) == false)
+            {
+               // A rejected propose (e.g. a $N reference with no earlier call, or a failed call):
+               // tell the model what went wrong so it can answer with one corrected PROPOSE -
+               // bounded by the same budget as unparseable blocks (max 2 correction attempts).
+               const std::string err = result.value("error", std::string());
+               ++parseErrors;
+               AgentEvent tr;
+               tr.kind = AgentEvent::Kind::ToolResult;
+               tr.error = true;
+               tr.text = "propose rejected: " + err;
+               PushEvent(std::move(tr));
+               messages.push_back({
+                  { "role", "user" },
+                  { "content", "Your propose was rejected: " + err + ". Reply with one corrected PROPOSE block." }
+               });
+               if (parseErrors > cfg.maxParseErrors)
+               {
+                  hadError = true;
+                  finalError = "The model kept sending unusable command blocks.";
+                  break;
+               }
+               continue;
+            }
+            messages.push_back({
+               { "role", "user" },
+               { "content", "Result of your " + method + " call: " + result.dump() }
+            });
+            if (pr.multipleActions)
+               messages.push_back({ { "role", "user" }, { "content", "Only one action block per turn: the extra block was ignored." } });
+            continue;
+         }
 
          if (!parser.Text().empty())
          {

@@ -1,5 +1,6 @@
 // RPC command handler (moved verbatim from main.cpp).
 #include "core/CookProbe.h"
+#include "core/chat/LocalProtocol.h"
 #include "app/ui/design/Tokens.gen.h"
 #include "core/PatchReach.h"
 #include <chrono>
@@ -10,6 +11,68 @@
 namespace app
 {
    static int sLastSpawnIndex = -1;  // the last node create_node placed on its own, for the next one to sit beside
+
+   // Resolve the node a call names: a numeric `index`, or a `node` name as the chat's @-autocomplete
+   // writes it (`ring`, `@ring`, optionally with `#index` when the title is not unique). The agent's
+   // prompt teaches name addressing; the numeric index stays the fallback when a name is absent.
+   static std::string ToLowerAscii(std::string s)
+   {
+      for (char& c : s)
+         c = (char)std::tolower((unsigned char)c);
+      return s;
+   }
+
+   static GraphNode* ResolveNode(const nlohmann::json& params, std::string& outError)
+   {
+      if (params.contains("index") && !params["index"].is_null())
+      {
+         GraphNode* byIndex = FindNodeByIndex(params.value("index", -1));
+         if (byIndex != nullptr)
+            return byIndex;
+      }
+      const std::string name = params.value("node", std::string());
+      if (name.empty())
+      {
+         outError = "unknown node index";
+         return nullptr;
+      }
+      std::string title = name;
+      if (title.rfind("@", 0) == 0)
+         title = title.substr(1);
+      int pinned = -1;
+      const size_t hash = title.find('#');
+      if (hash != std::string::npos)
+      {
+         const std::string tail = title.substr(hash + 1);
+         if (!tail.empty() && tail.find_first_not_of("0123456789") == std::string::npos)
+         {
+            pinned = std::atoi(tail.c_str());
+            title = title.substr(0, hash);
+         }
+      }
+      if (title.empty())
+      {
+         outError = "node name is empty";
+         return nullptr;
+      }
+      // A pinned `#index` must resolve; without it the title must name exactly one node.
+      std::vector<const GraphNode*> hits;
+      for (const GraphNode& gn : gNodes)
+         if (ToLowerAscii(NodeTitle(gn)) == ToLowerAscii(title))
+            hits.push_back(&gn);
+      if (pinned >= 0)
+      {
+         for (const GraphNode* hit : hits)
+            if (hit->index == pinned)
+               return const_cast<GraphNode*>(hit);
+         outError = "unknown node '" + name + "'";
+         return nullptr;
+      }
+      if (hits.size() == 1)
+         return const_cast<GraphNode*>(hits.front());
+      outError = hits.empty() ? ("unknown node '" + name + "'") : ("node name '" + name + "' is not unique");
+      return nullptr;
+   }
 
    // Dispatches one RemoteControl JSON-RPC request. Runs on the main thread,
    // once per frame per pending command (see RemoteControl::DrainPending's
@@ -122,7 +185,10 @@ namespace app
       }
       else if (method == "delete_node")
       {
-         const int index = params.value("index", -1);
+         GraphNode* gn = ResolveNode(params, outError);
+         if (gn == nullptr)
+            return false;
+         const int index = gn->index;
          if (FindNodeByIndex(index) == nullptr)
          {
             outError = "unknown node index";
@@ -203,13 +269,9 @@ namespace app
       }
       else if (method == "get_params")
       {
-         const int index = params.value("index", -1);
-         GraphNode* gn = FindNodeByIndex(index);
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
-         {
-            outError = "unknown node index";
             return false;
-         }
          std::vector<std::pair<std::string, std::string>> raw;
          Patch::SaveParams(gn->node.get(), raw);
          json out = json::object();
@@ -514,14 +576,11 @@ namespace app
       }
       else if (method == "set_param")
       {
-         const int index = params.value("index", -1);
          const std::string name = params.value("name", std::string());
-         GraphNode* gn = FindNodeByIndex(index);
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
-         {
-            outError = "unknown node index";
             return false;
-         }
+         const int index = gn->index;
          // Params are keyed "<type letter> <name>" (Patch.h's f/i/b/c/s
          // convention) - find the existing key for `name` so we replay it
          // with the right type letter rather than guessing one.
@@ -582,13 +641,9 @@ namespace app
       }
       else if (method == "set_node_position" || method == "get_node_position")
       {
-         const int index = params.value("index", -1);
-         GraphNode* gn = FindNodeByIndex(index);
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
-         {
-            outError = "unknown node index";
             return false;
-         }
          ed::EditorContext* prevEditor = ed::GetCurrentEditor();
          ed::SetCurrentEditor(gEditor);
          if (method == "set_node_position")
@@ -628,14 +683,11 @@ namespace app
             return false;
          }
          ImVec2 at;
-         if (params.contains("index"))
+         if (params.contains("index") || params.contains("node"))
          {
-            GraphNode* gn = FindNodeByIndex(params.value("index", -1));
+            GraphNode* gn = ResolveNode(params, outError);
             if (gn == nullptr)
-            {
-               outError = "unknown node index";
                return false;
-            }
             ed::EditorContext* prevEditor = ed::GetCurrentEditor();
             ed::SetCurrentEditor(gEditor);
             at = ed::GetNodePosition(gn->NodeId()) + ImVec2(24.0f, 48.0f);  // ui-audit-ok: rpc (RPC parsing and canvas spawn spots, patch data)
@@ -672,7 +724,10 @@ namespace app
       }
       else if (method == "fit_view_node")
       {
-         const int index = params.value("index", -1);
+         GraphNode* gn = ResolveNode(params, outError);
+         if (gn == nullptr)
+            return false;
+         const int index = gn->index;
          if (FindNodeByIndex(index) == nullptr)
          {
             outError = "unknown node index";
@@ -686,12 +741,9 @@ namespace app
       else if (method == "focus")
       {
          // The chat's node and param links: select the node and frame it, never zooming in.
-         GraphNode* gn = FindNodeByIndex(params.value("index", -1));
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
-         {
-            outError = "unknown node index";
             return false;
-         }
          ed::EditorContext* previous = ed::GetCurrentEditor();
          ed::SetCurrentEditor(gEditor);
          ed::ClearSelection();
@@ -722,9 +774,11 @@ namespace app
       }
       else if (method == "expand_node")
       {
-         const int index = params.value("index", -1);
-         GraphNode* gn = FindNodeByIndex(index);
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
+            return false;
+         const int index = gn->index;
+         if (FindNodeByIndex(index) == nullptr)
          {
             outError = "unknown node index";
             return false;
@@ -754,13 +808,10 @@ namespace app
          // deliberately doesn't cover Render3DNode's camera/light/environment
          // slots or SetColorNode's palette slot, both multi-kind special
          // cases not worth the complexity here.
-         const int index = params.value("index", -1);
-         GraphNode* gn = FindNodeByIndex(index);
+         GraphNode* gn = ResolveNode(params, outError);
          if (gn == nullptr)
-         {
-            outError = "unknown node index";
             return false;
-         }
+         const int index = gn->index;
 
          std::map<std::string, int> feederIndexByType;
          // SpawnNode() push_backs onto gNodes, which can reallocate and
@@ -996,6 +1047,14 @@ namespace app
          if (!params.contains("calls") || !params["calls"].is_array())
          {
             outError = "propose needs a 'calls' array of {method, params}";
+            return false;
+         }
+         // Reference gate: every $N must point at an earlier call in the same propose. Reject
+         // before any state is touched, with an error the model can act on in its next turn.
+         const std::string refErr = chat::ValidateProposeRefs(params);
+         if (!refErr.empty())
+         {
+            outError = refErr;
             return false;
          }
          const std::string label = params.value("label", std::string());
