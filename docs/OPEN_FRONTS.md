@@ -4,7 +4,7 @@ Work top-down. Re-check each item against reality before starting — earlier it
 
 1. **Housekeeping (owner/agent):** cherry-pick 003756e0f (terminal clipboard fix) to main, then `git push`. Check `git log origin/main --oneline -5` first — may already be done. After pushing, verify locally on Windows: Ctrl+V, right-click copy/paste in the Terminal.
 
-2. **Push or drop the self-test 2bae719** (F4): it is local-only from the 05c3862c session. Run `git branch --contains 2bae719 -a`; if nowhere, decide: push (preferred — it covers the RPC layer) or consciously drop.
+2. **Recreate the RPC self-test (F4) — LOW PRIORITY:** commit 2bae719 (name-addressed get_params end-to-end test from arena/05c3862c) is lost — that sandbox died without a push and the object is absent from this clone (`git branch --contains 2bae719 -a` → nowhere). No functionality was affected (F3 RPC pipeline intact). Recreate the test in RunRpcBatchTest when convenient; do NOT block other fronts on it.
 
 3. **Terminal right-click BUG — FIXED 2026-11-30 (commit 9f62145, branch arena/3e317d7b, pushed):** plain right-click is now pure Windows Terminal copy/paste; the dock menu opens only on Shift+right-click (chat panel keeps plain right-click). Awaiting owner field verification before closing.
 
