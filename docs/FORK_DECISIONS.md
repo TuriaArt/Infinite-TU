@@ -109,6 +109,15 @@ Owner verification (2026-11-30): Ctrl+V and right-click paste both work in the o
 - CI confirmation: run #33 (39074035c) shows the **Linux BUILD is green** — `Linux sanitizers (ASan+UBSan)`, `Linux AppImage (x86_64)`, `Linux AppImage (aarch64)` and `Linux distro smoke` all succeeded. The only reds are the known ones: `Design ratchet` (= i18n, OPEN_FRONTS item 8) and `Linux (gcc)`/`Linux (clang)` (= VIEW2DTEST, item 9). This closes OPEN_FRONTS item 4 (was run #32's all-Linux break) as a branch desync, not a regression.
 - Run #34 (59911a747) was still queued behind #33 at write time (CI heavily backlogged; #33's Windows jobs ran >50 min). Its Linux result is already determined by #33 (identical build fixes) plus a Windows-only right-click change, so it cannot regress Linux; formal per-job result to be appended when #34 lands.
 
+### 2026-11-30 — Dock-menu placement recon (OPEN_FRONTS item 5, standing rule 5)
+- Survey of upstream approach before touching the terminal dock menu. Confirmed convention: panels open the dock menu only when the right-click lies inside the **header/tab rect**, via `MenuParts::RightPressed() && ImGui::IsMouseHoveringRect(mn, mx) && !ImGui::IsAnyItemHovered()`:
+  - `CurveEditorPanel.cpp:2592` (menu `##curveDockMenu`)
+  - `DrumPanel.cpp:384` — `DrawDockMenu(ImVec2 mn, ImVec2 mx)`, called at :642 with the header strip `ImVec2(origin.x+width, origin.y + tok::control_h)`
+  - `FieldPatcherPanel.cpp:744` (menu `##fpDockMenu`)
+- Current fork state: `TerminalPanel::DrawDockMenu` (TerminalPanel.cpp:696) gates on `window hover + menuKey(chat||Shift) + reported + overItem`, with NO header rect. The terminal-field caller (:1094) therefore still opens the dock menu over the field (now only on Shift, per item 3). `sTabHovered` exists, so a tab strip is drawable to target.
+- Plan (recorded, not yet coded): pass the terminal panel's header/tab rect into `DrawDockMenu` and require the right-click to lie within it for the terminal path; the chat path keeps plain right-click. This is the step AFTER item 3 and replaces the Shift-as-workaround from item 3 with the upstream header-rect convention.
+- Deferred: the sandbox cannot compile or run the GUI (blob.core.windows.net blocked, no Linux build here), so the change cannot be self-verified; implementation + owner field verification (rule 6) belong to a dedicated turn.
+
 ## Decisions log (owner calls)
 - Merge policy: upstream merges are explicit owner decisions; the 2026-11-23 scouting was deferred on the owner's request, the merge happened 2026-11-29 in arena/44103d12.
 - i18n: owner decision pending (full translation pass vs incremental with a frozen baseline). PROPOSAL: freeze baseline at the merge point, translate incrementally.
