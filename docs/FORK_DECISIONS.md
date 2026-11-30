@@ -101,6 +101,14 @@ Owner verification (2026-11-30): Ctrl+V and right-click paste both work in the o
 - Logs NOT retrievable from the agent sandbox: `gh api .../jobs/<id>/logs` returns a 302 to blob.core.windows.net and fails with EOF; `curl` to the SAS URL fails with SSL_ERROR_SYSCALL — the sandbox cannot reach blob storage. Owner to supply the failed-job logs.
 - Recorded as OPEN_FRONTS item 4 (Linux build broken), priority above panels; panels (item 5) and terminal/agent decoupling (item 7) are blocked until this is diagnosed and the build is green. Classification (compile error vs missing dependency vs test) is deferred pending logs; the all-config scope points away from a single-test failure.
 
+### 2026-11-30 — First full arena→main merge by owner; main is now the unified base
+- The owner merged both arena branches into `main`:
+  - `arena/44103d12` → main via **39074035c** (pushed). Landed: the full build-fix series (31d6dcb, 851f891, b7dd0f1, ceeed98, ede8c5e, …), F3 RPC work (ResolveNode, LocalProtocol, name addressing), the local harness (LocalProtocol.cpp/h, HarnessConfig.cpp/h, ChatTests.cpp), and new i18n work (lang/*.tsv, Noto fonts).
+  - `arena/3e317d7b` → main via **59911a747** (pushed). Landed cleanly (incl. the 9f62145 right-click fix); the only conflicts were in the three registry docs (FORK_DECISIONS.md, FORK_FEATURES.md, OPEN_FRONTS.md) and were resolved in favour of my versions as the current ones.
+- **main is now the single unified base.** New fork branches must be forked from `main` (not from an older arena branch) — the #32 Linux break was caused by my branch being forked from fdb7838 before the arena/44103d12 build fixes existed.
+- CI confirmation: run #33 (39074035c) shows the **Linux BUILD is green** — `Linux sanitizers (ASan+UBSan)`, `Linux AppImage (x86_64)`, `Linux AppImage (aarch64)` and `Linux distro smoke` all succeeded. The only reds are the known ones: `Design ratchet` (= i18n, OPEN_FRONTS item 8) and `Linux (gcc)`/`Linux (clang)` (= VIEW2DTEST, item 9). This closes OPEN_FRONTS item 4 (was run #32's all-Linux break) as a branch desync, not a regression.
+- Run #34 (59911a747) was still queued behind #33 at write time (CI heavily backlogged; #33's Windows jobs ran >50 min). Its Linux result is already determined by #33 (identical build fixes) plus a Windows-only right-click change, so it cannot regress Linux; formal per-job result to be appended when #34 lands.
+
 ## Decisions log (owner calls)
 - Merge policy: upstream merges are explicit owner decisions; the 2026-11-23 scouting was deferred on the owner's request, the merge happened 2026-11-29 in arena/44103d12.
 - i18n: owner decision pending (full translation pass vs incremental with a frozen baseline). PROPOSAL: freeze baseline at the merge point, translate incrementally.
