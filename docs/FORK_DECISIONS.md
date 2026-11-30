@@ -25,7 +25,7 @@ Completed:
 
 Resolution status at folding time (2026-11-30):
 - Stale baseline: resolved by the upstream merge on 2026-11-29 (1e5ff8d18 regenerated the baseline upstream, 72a0409c5 added named source outputs) — our manual regeneration is unnecessary.
-- CI run #21 (on fdb7838) was aborted by the owner; job failures were never diagnosed — dead, superseded by later green runs.
+- CI run #21 (on fdb7838) was aborted by the owner; job failures were never diagnosed. PREVIOUSLY marked "dead, superseded by later green runs" — that was WRONG: the identical Linux job-failure set recurred in run #32 (2026-11-30, commit 9f62145). Run #21 is a long-standing Linux build problem, not resolved. Superseded by OPEN_FRONTS item 4 (Linux build broken).
 - Still alive: 2bae719 is not pushed (see OPEN_FRONTS.md); end-to-end Ollama verification ("what fill value does @ring have") was never run in the GUI — owner-side task.
 
 Agent's technical notes / dead ends (kept so the next agent does not rediscover them):
@@ -88,6 +88,18 @@ Owner verification (2026-11-30): Ctrl+V and right-click paste both work in the o
   2. Undocked panels cannot leave the app window or travel to other monitors (owner has three); they clip at the app border, which makes undocking pointless on multi-monitor setups. Likely needs real OS-level windows in the platform layer — survey before promising.
   3. The Terminal is hard-coupled to the agent panel: it only opens while the agent panel is open, the agent panel cannot be hidden, and resizing the terminal resizes the agent panel. Terminal must be an independent panel (own open/close, own resize); the owner uses the terminal without any agent.
 - Note: reconstructed entries from the consolidation of 2026-11-30 have been superseded by the real agent summaries above (real hashes and dates in place).
+
+### 2026-11-30 — Session arena/3e317d7b: terminal right-click bug fixed (OPEN_FRONTS item 3)
+- Root cause: MenuParts::RightPressed() is a plain IsMouseClicked check — it does not consume the click. The copy/paste block (TerminalPanel.cpp) and DrawDockMenu both fired on every plain right-click in the field, so the dock menu opened on top of the Windows Terminal-style copy/paste. Shift+right-click also triggered copy/paste (the block never checked Shift).
+- Fix (commit 9f62145, pushed to arena/3e317d7b): DrawDockMenu requires Shift for the terminal path (chat=true keeps plain right-click); the copy/paste block now excludes Shift. Field right-click is pure copy/paste; dock menu only on Shift+right-click. Upstream convention checked first: CurveEditorPanel/DrumPanel/FieldPatcherPanel gate their dock menus on the header rect — moving the menu to the tab header is OPEN_FRONTS item 5, not done here.
+- Item 1 status: NOT done — origin/main (9ceb1e7) still lacks 003756e0f (verified: no Ctrl+V/paste-probe code in origin/main's TerminalPanel.cpp). Cherry-pick to main remains an owner action.
+- Item 2 status: 2bae719 is absent from this shallow clone (was local-only in the 05c3862c sandbox) — cannot push or drop from here; owner-side check still needed.
+- Sandbox note: this clone is shallow (1 commit each side); `git merge origin/main` fails with "unrelated histories" and `git fetch --unshallow` times out. Fork docs were read via `git show origin/main:docs/...` and checked out into the arena branch for updating.
+### 2026-11-30 — Run #32 Linux build break (CI run 46489035750, commit 9f62145)
+- Symptom: all five Linux jobs failed (Linux gcc, Linux clang, Linux sanitizers ASan+UBSan, Linux AppImage x86_64, Linux AppImage aarch64). macOS (arm64) cancelled; Windows x64 / ARM64 still in_progress at check time.
+- Fingerprint matches CI run #21 (2026-11-29, aborted) exactly → long-standing Linux problem resurfacing, NOT a regression from the right-click fix (9f62145 is small, Windows-only logic, no new deps, no OS-specific compile paths). Run #21's old "dead/superseded" note is corrected above.
+- Logs NOT retrievable from the agent sandbox: `gh api .../jobs/<id>/logs` returns a 302 to blob.core.windows.net and fails with EOF; `curl` to the SAS URL fails with SSL_ERROR_SYSCALL — the sandbox cannot reach blob storage. Owner to supply the failed-job logs.
+- Recorded as OPEN_FRONTS item 4 (Linux build broken), priority above panels; panels (item 5) and terminal/agent decoupling (item 7) are blocked until this is diagnosed and the build is green. Classification (compile error vs missing dependency vs test) is deferred pending logs; the all-config scope points away from a single-test failure.
 
 ## Decisions log (owner calls)
 - Merge policy: upstream merges are explicit owner decisions; the 2026-11-23 scouting was deferred on the owner's request, the merge happened 2026-11-29 in arena/44103d12.

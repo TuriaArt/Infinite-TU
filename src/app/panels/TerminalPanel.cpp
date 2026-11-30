@@ -697,7 +697,10 @@ namespace
    {
       const bool reported = overCells && snap != nullptr && snap->mouseMode != 0 && !ImGui::GetIO().KeyShift;
       const bool overItem = chat ? ImGui::IsAnyItemHovered() : sTabHovered;
-      if (MenuParts::RightPressed() && !reported && !overItem &&
+      // In the terminal field a plain right-click is copy/paste (Windows Terminal); the dock menu
+      // opens there only on Shift+right-click. The chat panel keeps the plain right-click menu.
+      const bool menuKey = chat || ImGui::GetIO().KeyShift;
+      if (menuKey && MenuParts::RightPressed() && !reported && !overItem &&
           !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
           ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
          ImGui::OpenPopup("##terminalDockMenu");
@@ -1079,7 +1082,7 @@ namespace
       // menu), on empty space it pastes from the clipboard. Shift+right-click still opens the dock
       // menu - its fallback path - and a program that captures the mouse keeps the click for itself.
       const bool reportedCells = ImGui::IsItemHovered() && snap != nullptr && snap->mouseMode != 0 && !ImGui::GetIO().KeyShift;
-      if (MenuParts::RightPressed() && !reportedCells && !sTabHovered &&
+      if (MenuParts::RightPressed() && !ImGui::GetIO().KeyShift && !reportedCells && !sTabHovered &&
           !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
           ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
       {
