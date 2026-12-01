@@ -21007,6 +21007,7 @@ int View2DPanelParityTests(Scene2DNode* doc, const char* only)
    const auto want = [&](const char* tag) { return only[0] == '\0' || std::strncmp(tag, only, std::strlen(only)) == 0; };
    auto expect = [&](const char* what, bool pass) {
       printf("  [%s] panel: %s\n", pass ? "pass" : "FAIL", what);
+      fflush(stdout);   // per-check flush: a crash must not lose the failing line to stdout buffering
       fails += pass ? 0 : 1;
    };
    const size_t keep = sUserPresets.size();
@@ -21139,6 +21140,7 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
    int fails = 0;
    auto expect = [&](const char* what, bool pass) {
       printf("  [%s] panel: %s\n", pass ? "pass" : "FAIL", what);
+      fflush(stdout);   // per-check flush: a crash must not lose the failing line to stdout buffering
       fails += pass ? 0 : 1;
    };
    if (doc == nullptr || doc->Layers().empty())

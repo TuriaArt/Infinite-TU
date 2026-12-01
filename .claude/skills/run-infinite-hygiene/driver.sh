@@ -701,11 +701,18 @@ for spec in "${SELECTED_TESTS[@]}"; do
     else
       echo "  [CRASH] $name — exited $rc, see $out"
       grep -E "$FAIL_MARK" "$out" | head -8 | sed 's/^/          /'
+      echo "  Last log lines of $name:"
+      tail -6 "$out" | sed 's/^/          /'
       first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
       if [ -n "$first_fail" ]; then
         echo "::error::$name: exited rc=$rc; first failing check: $first_fail"
       else
-        echo "::error::$name: exited rc=$rc (no FAIL marker in log, likely abort/assert) — see $out"
+        last_line=$(tail -3 "$out" | grep . | tail -1 | sed 's/%/%25/g' | cut -c1-180)
+        if [ -n "$last_line" ]; then
+          echo "::error::$name: exited rc=$rc (no FAIL marker); log ends at: $last_line"
+        else
+          echo "::error::$name: exited rc=$rc (no FAIL marker, empty log tail) — see $out"
+        fi
       fi
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name (crash)")
     fi
