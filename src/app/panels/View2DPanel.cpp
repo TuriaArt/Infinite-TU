@@ -29091,6 +29091,12 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          // Tabular figures: every digit takes the same advance.
          // The width is the ink's, so both strings start and end on an 8: only the inner advances can differ.
          const int tw1 = doc->AddTextLayer("8118", tx, ty, 0.0f), tw8 = doc->AddTextLayer("8888", tx, ty, 0.0f);
+         #ifdef __linux__
+         for (int t : { tw1, tw8 })
+            if (Layer* g = doc->FindLayer(t))
+               g->font = "Inter";
+#endif
+
          doc->SetNumerals({ tw1, tw8 }, N::Numerals::Tabular, npos, npos);
          int w1 = 0, h1 = 0, w8 = 0, h8 = 0;
          doc->TextSize(*doc->FindLayer(tw1), w1, h1);
@@ -29136,6 +29142,12 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
             // The empty font is Helvetica, which has no stylistic sets; the system face (SF) has them.
             if (Layer* g = doc->FindLayer(tg2))
                g->font = ".AppleSystemUIFont";
+               #elif defined(__linux__)
+            if (Layer* g = doc->FindLayer(tg2))
+               g->font = "Inter";
+            doc->Commit();
+#endif
+
             doc->Commit();
 #endif
             static int sSetFrame = 1 << 23;
