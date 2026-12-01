@@ -700,6 +700,7 @@ for spec in "${SELECTED_TESTS[@]}"; do
       XFAIL_NAMES+=("$name")
     else
       echo "  [CRASH] $name — exited $rc, see $out"
+      echo "::error::$name: exited rc=$rc (crash, assert or non-zero exit) — see $out"
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name (crash)")
     fi
     continue
@@ -760,6 +761,8 @@ for spec in "${SELECTED_TESTS[@]}"; do
     else
       echo "  [FAIL]  $name — see $out"
       grep -E "$FAIL_MARK" "$out" | sed 's/^/          /'
+      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
+      [ -n "$first_fail" ] && echo "::error::$name: $first_fail"
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name")
     fi
   elif ! grep -qE "$PASS_MARK" "$out"; then
@@ -770,6 +773,7 @@ for spec in "${SELECTED_TESTS[@]}"; do
       XFAIL_NAMES+=("$name")
     else
       echo "  [FAIL]  $name — no verdict printed, see $out"
+      echo "::error::$name: no verdict printed (fixture never reached its assertion) — see $out"
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name (no verdict)")
     fi
   else
