@@ -26,6 +26,7 @@ namespace
       void Check(const std::string& label, bool pass)
       {
          printf("  [%s] %s\n", pass ? "pass" : "FAIL", label.c_str());
+         fflush(stdout);   // per-check flush: a crash must not lose the failing line to stdout buffering
          fails += pass ? 0 : 1;
       }
    };

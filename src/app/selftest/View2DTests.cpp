@@ -299,6 +299,7 @@ void RunView2DTest()
    auto Check = [&](const char* label, bool pass)
    {
       printf("  [%s] %s\n", pass ? "pass" : "FAIL", label);
+      fflush(stdout);   // per-check flush: a crash must not lose the failing line to stdout buffering
       if (!pass)
          ok = false;
    };
