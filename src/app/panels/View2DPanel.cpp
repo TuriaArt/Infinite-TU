@@ -29148,8 +29148,6 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
             doc->Commit();
 #endif
 
-            doc->Commit();
-#endif
             static int sSetFrame = 1 << 23;
             std::vector<uint8_t> p0, p1;
             const bool r0 = doc->RenderSet({ tg2 }, ++sSetFrame, p0);
