@@ -700,7 +700,13 @@ for spec in "${SELECTED_TESTS[@]}"; do
       XFAIL_NAMES+=("$name")
     else
       echo "  [CRASH] $name — exited $rc, see $out"
-      echo "::error::$name: exited rc=$rc (crash, assert or non-zero exit) — see $out"
+      grep -E "$FAIL_MARK" "$out" | head -8 | sed 's/^/          /'
+      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
+      if [ -n "$first_fail" ]; then
+        echo "::error::$name: exited rc=$rc; first failing check: $first_fail"
+      else
+        echo "::error::$name: exited rc=$rc (no FAIL marker in log, likely abort/assert) — see $out"
+      fi
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name (crash)")
     fi
     continue
