@@ -335,8 +335,18 @@ done
 "$BIN" --frame "$N/numeric.inf" 0 "$OUT/fn.png" >/dev/null 2>&1; "$BIN" --frame "$N/named.inf" 0 "$OUT/fa.png" >/dev/null 2>&1
 cmp -s "$OUT/fn.png" "$OUT/fa.png"; check "names: identical --frame PNGs" $?
 # a GUI-written file is untouched by the new reader/writer
-"$BIN" --canonicalize "$ROOT/assets/examples/patch_1.inf" "$OUT/p1.inf" >/dev/null 2>&1
-cmp -s "$OUT/p1.inf" "$N/patch_1.canonical.inf"; check "names: patch_1 load-write byte-identical to baseline" $?
+"$BIN" --canonicalize "$ROOT/assets/examples/patch_1.inf" "$OUT/p1.inf" >/dev/null 2>&1; crc=$?
+if cmp -s "$OUT/p1.inf" "$N/patch_1.canonical.inf"; then
+  check "names: patch_1 load-write byte-identical to baseline" 0
+else
+  # CI logs are unreachable here: surface the divergence itself as an annotation.
+  if [ ! -s "$OUT/p1.inf" ]; then
+    echo "::error::names: patch_1 canonicalize rc=$crc wrote no output"
+  else
+    echo "::error::names: patch_1 diff vs baseline (rc=$crc): $(diff "$N/patch_1.canonical.inf" "$OUT/p1.inf" 2>/dev/null | head -c 700 | tr '\n' '~')"
+  fi
+  check "names: patch_1 load-write byte-identical to baseline" 1
+fi
 # errors: unknown id, duplicate id, bad id
 printf 'infinite-patch 1\nnode 1 Source Shape\n  id a\nend\nnode 2 Utility Output\n  id a\nend\n' > "$OUT/dup.inf"
 r=$("$BIN" --validate "$OUT/dup.inf" 2>/dev/null); [ "$(echo "$r" | json "d['errors'][0]['code']")" = "E_DUPLICATE_ID" ]; check "names: duplicate id reported" $?
@@ -588,6 +598,7 @@ echo "$r" | grep -q '^  mod Shape "shape" (1) sizeX <- LFO "lfo" (2) out 0, abso
 echo "$r" | grep -q '^  expr Shape "shape" (1) rotation = sin(t) \* 90$'; check "explain: expr shows key and text" $?
 echo "$r" | grep -q '^    sizeX .*(live value, driven by mod)$'; check "explain: a driven param is marked, not shown as authored" $?
 r=$("$BIN" --explain "$F/modulation.inf" --json 2>/dev/null)
+echo "$r" | python3 -c "import sys,json; json.loads(sys.stdin.readline())" >/dev/null 2>&1 || echo "::error::explain --json stdout head: $(printf '%s' "$r" | head -c 700 | tr '\n' '~')"
 [ "$(echo "$r" | python3 -c "
 import sys,json
 g=json.loads(sys.stdin.readline()); st=json.loads(sys.stdin.readline())
