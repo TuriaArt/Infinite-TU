@@ -774,10 +774,13 @@ for spec in "${SELECTED_TESTS[@]}"; do
     else
       echo "  [FAIL]  $name — see $out"
       grep -E "$FAIL_MARK" "$out" | sed 's/^/          /'
-      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
-      [ -n "$first_fail" ] && echo "::error::$name: $first_fail"
-      last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180)
-      [ -n "$last_probe" ] && echo "::error::$name probe: $last_probe"
+      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      [ -n "$first_fail" ] && echo "::error::$name: $first_fail" || true
+      last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      [ -n "$last_probe" ] && echo "::error::$name probe: $last_probe" || true
+      [ -n "$last_probe" ] || echo "::error::$name: no PROBE lines in $out"
+      mkdir -p "${ARTIFACTS_DIR:-artifacts-linux}"
+      cp "$out" "${ARTIFACTS_DIR:-artifacts-linux}/last-fail-$name.log" 2>/dev/null || true
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name")
     fi
   elif ! grep -qE "$PASS_MARK" "$out"; then
