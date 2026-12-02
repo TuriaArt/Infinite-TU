@@ -29300,7 +29300,12 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
             const bool near = !Platform::FontFaceInstalled(std::string(face) + "Zq31") && !N::FontWarning(std::string(face) + "Zq31").empty();
             const int rep2 = doc->ReplaceMissingFonts({}, "Courier");
             const bool keptFace = doc->MissingFonts().empty() && runAt(tp, 0).font == face && runAt(tp, 6).font == camel;
-            fprintf(stderr, "PROBE postscript faces: exact %d near %d replaced %d kept %d\n", (int)exact, (int)near, rep2, (int)keptFace);
+            std::string missList;
+            for (const std::string& m2 : doc->MissingFonts())
+               missList += m2 + "|";
+            fprintf(stderr, "PROBE postscript faces: exact %d near %d replaced %d kept %d miss %zu runs '%s'/'%s' missList '%s'\n",
+                    (int)exact, (int)near, rep2, (int)keptFace, doc->MissingFonts().size(), runAt(tp, 0).font.c_str(),
+                    runAt(tp, 6).font.c_str(), missList.c_str());
             expect("parity: installed postscript face is not missing or replaced", exact && keptFace && rep2 == 0);
             expect("parity: exact postscript face outside the guessed family is not missing", exact && near);
             expect("parity: camel case and underscore postscript names resolve to their installed faces", exact);
