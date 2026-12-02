@@ -29273,15 +29273,28 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
          expect("parity: lorem ipsum makes a box when no layer is given", loremNew);
 
          // Missing fonts: listed, warned, replaced; a run whose font resolves keeps it.
+         // The replacement fallback must be a font the platform actually has: macOS
+         // ships Courier, but Linux's font set has none of the legacy PostScript
+         // names, so take the first installed family there (the checks need a font
+         // that resolves, not a specific one).
+         const std::string replaceFallback = []() {
+#ifdef __linux__
+            for (const std::string& f : Platform::AvailableFontFamilies())
+               if (!f.empty())
+                  return f;
+#endif
+            return std::string("Courier");
+         }();
          const int tm = doc->AddTextLayer("gone here", tx, ty, 0.0f);
          doc->StyleTextRange(tm, 0, 4, { { "font", "No Such Font Zq" } });
          doc->StyleTextRange(tm, 5, 9, { { "font", "Helvetica" } });
          const std::vector<std::string> miss = doc->MissingFonts();
          const bool warn = !N::FontWarning("No Such Font Zq").empty() && N::FontWarning("Helvetica").empty();
-         const int rep = doc->ReplaceMissingFonts({}, "Courier");
-         const bool kept = miss.size() == 1 && miss[0] == "No Such Font Zq" && rep >= 1 && runAt(tm, 0).font == "Courier" &&
+         const int rep = doc->ReplaceMissingFonts({}, replaceFallback);
+         const bool kept = miss.size() == 1 && miss[0] == "No Such Font Zq" && rep >= 1 && runAt(tm, 0).font == replaceFallback &&
                            runAt(tm, 6).font == "Helvetica" && doc->MissingFonts().empty();
-         fprintf(stderr, "PROBE missing fonts: %zu replaced %d warn %d kept %d\n", miss.size(), rep, (int)warn, (int)kept);
+         fprintf(stderr, "PROBE missing fonts: %zu replaced %d warn %d kept %d fallback '%s'\n", miss.size(), rep, (int)warn, (int)kept,
+                 replaceFallback.c_str());
          // PostScript faces (PhotoCraft type_extra_cmds tests): a run naming an installed face exactly is not missing and
          // Replace All Missing Fonts leaves it, even when no family has that name; a near name still is missing.
          {
@@ -29298,7 +29311,7 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
             const bool exact = Platform::FontFaceInstalled(face) && Platform::FontFaceInstalled(camel) && N::FontWarning(face).empty() &&
                                N::FontWarning(camel).empty();
             const bool near = !Platform::FontFaceInstalled(std::string(face) + "Zq31") && !N::FontWarning(std::string(face) + "Zq31").empty();
-            const int rep2 = doc->ReplaceMissingFonts({}, "Courier");
+            const int rep2 = doc->ReplaceMissingFonts({}, replaceFallback);
             const bool keptFace = doc->MissingFonts().empty() && runAt(tp, 0).font == face && runAt(tp, 6).font == camel;
             std::string missList;
             for (const std::string& m2 : doc->MissingFonts())
