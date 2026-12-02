@@ -705,8 +705,10 @@ for spec in "${SELECTED_TESTS[@]}"; do
       tail -6 "$out" | sed 's/^/          /'
       first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
       first_fail_line=$(grep -nE "$FAIL_MARK" "$out" | head -1 | cut -d: -f1 || true)
-      last_probe=$([ -n "$first_fail_line" ] && tail -n "+$first_fail_line" "$out" | grep "PROBE" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
-      [ -n "$last_probe" ] || last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      before_probe=$([ -n "$first_fail_line" ] && head -n "$first_fail_line" "$out" | grep "PROBE" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      after_probe=$([ -n "$first_fail_line" ] && tail -n "+$first_fail_line" "$out" | grep "PROBE" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      last_probe=${before_probe:-$after_probe}
+      last_probe=${last_probe:-$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)}
       last_line=$(tail -3 "$out" | grep . | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
       if [ -n "$first_fail" ]; then
         echo "::error::$name: exited rc=$rc; first failing check: $first_fail"
@@ -782,8 +784,10 @@ for spec in "${SELECTED_TESTS[@]}"; do
       first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
       [ -n "$first_fail" ] && echo "::error::$name: $first_fail" || true
       first_fail_line=$(grep -nE "$FAIL_MARK" "$out" | head -1 | cut -d: -f1 || true)
-      last_probe=$([ -n "$first_fail_line" ] && tail -n "+$first_fail_line" "$out" | grep "PROBE" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
-      [ -n "$last_probe" ] || last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      before_probe=$([ -n "$first_fail_line" ] && head -n "$first_fail_line" "$out" | grep "PROBE" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      after_probe=$([ -n "$first_fail_line" ] && tail -n "+$first_fail_line" "$out" | grep "PROBE" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      last_probe=${before_probe:-$after_probe}
+      last_probe=${last_probe:-$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)}
       [ -n "$last_probe" ] && echo "::error::$name probe: $last_probe" || true
       [ -n "$last_probe" ] || echo "::error::$name: no PROBE lines in $out"
       mkdir -p "${ARTIFACTS_DIR:-artifacts-linux}"
