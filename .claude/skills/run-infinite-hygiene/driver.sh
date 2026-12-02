@@ -776,6 +776,8 @@ for spec in "${SELECTED_TESTS[@]}"; do
       grep -E "$FAIL_MARK" "$out" | sed 's/^/          /'
       first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
       [ -n "$first_fail" ] && echo "::error::$name: $first_fail"
+      last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180)
+      [ -n "$last_probe" ] && echo "::error::$name probe: $last_probe"
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name")
     fi
   elif ! grep -qE "$PASS_MARK" "$out"; then
