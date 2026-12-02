@@ -134,10 +134,28 @@ def main():
             env = dict(os.environ, INFINITE_NO_UPDATE_CHECK="1", INFINITE_SCREENSHOT_FRAME="20",
                        IMAGERESYNTH_SCREENSHOT=out, HOME=home)
             env.update(envf(mode))
-            subprocess.run([exe], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                           timeout=180)
-            if not os.path.exists(out):
-                print(f"{name}: render failed"); bad += 1; continue
+            err = out + ".stderr.log"
+            timed_out = False
+            try:
+                with open(err, "wb") as errf:
+                    subprocess.run([exe], env=env, stdout=subprocess.DEVNULL, stderr=errf, check=False,
+                                   timeout=180)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            if timed_out or not os.path.exists(out):
+                # One page failing must not abort the remaining renders (the artifact is reviewed
+                # page by page before any golden is adopted), and CI logs are read as annotations:
+                # surface page, reason and the app's stderr tail as a single ::error:: line.
+                why = "timed out after 180s" if timed_out else "no screenshot written"
+                try:
+                    tail = open(err, encoding="utf-8", errors="replace").read().strip()[-500:]
+                except OSError:
+                    tail = ""
+                tail = " | ".join(tail.splitlines())[-500:]
+                print(f"{name}: render failed ({why}); app stderr tail: {tail or 'none'}")
+                print(f"::error::{name}: render failed ({why}); stderr tail: {tail or 'none'}")
+                bad += 1
+                continue
             if args.update:
                 Image.open(out).convert("RGB").save(gold, optimize=True)
                 print(f"{name}: golden written ({gold})")

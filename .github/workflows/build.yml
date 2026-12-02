@@ -756,8 +756,14 @@ jobs:
         continue-on-error: true
         run: xvfb-run -a python3 tools/render-check.py --binary build-linux/Infinite
 
+      # Informational while no linux goldens are committed (docs/ci/HOSTED_TESTS.md §7): nothing is
+      # compared yet, so one page failing to render must not block the job - same treatment as the
+      # macOS and Windows gallery steps. Once a golden is adopted, hashFiles turns the expression
+      # false and the comparison gates again. Render failures still surface as ::error:: annotations
+      # from golden.py (page, reason, stderr tail).
       - name: UI gallery goldens (Xvfb)
         if: matrix.compiler == 'clang'
+        continue-on-error: ${{ hashFiles('tests/ui-golden/linux/*.png') == '' }}
         run: xvfb-run -a python3 tools/design/golden.py --binary build-linux/Infinite --render-out artifacts-linux/ui-golden
 
       - name: Upload Linux UI golden artifacts
