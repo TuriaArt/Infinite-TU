@@ -305,15 +305,55 @@ namespace Platform
       if (postscriptName.empty())
          return false;
       std::lock_guard<std::mutex> lock(gFtMutex);
+      // 1. FcFontList filtered on the cached POSTSCRIPT_NAME object.
       FcPattern* pat = FcPatternCreate();
       FcPatternAddString(pat, FC_POSTSCRIPT_NAME, (const FcChar8*)postscriptName.c_str());
       FcObjectSet* os = FcObjectSetBuild(FC_POSTSCRIPT_NAME, nullptr);
       FcFontSet* set = FcFontList(nullptr, pat, os);
-      const bool found = set != nullptr && set->nfont > 0;
+      bool found = set != nullptr && set->nfont > 0;
       if (set != nullptr)
          FcFontSetDestroy(set);
       FcObjectSetDestroy(os);
       FcPatternDestroy(pat);
+      if (found)
+         return true;
+      // 2. Match on the name and require it back exactly - the macOS
+      // CoreText semantics (match, then compare). Some runner fontconfig
+      // caches do not answer a FcFontList filter on POSTSCRIPT_NAME, but
+      // the matcher still scores the font that carries the name best.
+      pat = FcPatternCreate();
+      FcPatternAddString(pat, FC_POSTSCRIPT_NAME, (const FcChar8*)postscriptName.c_str());
+      FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+      FcDefaultSubstitute(pat);
+      FcResult res = FcResultNoMatch;
+      FcPattern* m = FcFontMatch(nullptr, pat, &res);
+      if (m != nullptr)
+      {
+         FcChar8* ps = nullptr;
+         if (FcPatternGetString(m, FC_POSTSCRIPT_NAME, 0, &ps) == FcResultMatch && ps != nullptr &&
+             strcmp((const char*)ps, postscriptName.c_str()) == 0)
+            found = true;
+         FcPatternDestroy(m);
+      }
+      FcPatternDestroy(pat);
+      if (found)
+         return true;
+      // 3. Walk every installed font's POSTSCRIPT_NAME and compare - the
+      // cache answered neither query form above.
+      os = FcObjectSetBuild(FC_POSTSCRIPT_NAME, nullptr);
+      FcPattern* any = FcPatternCreate();
+      set = FcFontList(nullptr, any, os);
+      for (int i = 0; set != nullptr && !found && i < set->nfont; i++)
+      {
+         FcChar8* ps = nullptr;
+         if (FcPatternGetString(set->fonts[i], FC_POSTSCRIPT_NAME, 0, &ps) == FcResultMatch && ps != nullptr &&
+             strcmp((const char*)ps, postscriptName.c_str()) == 0)
+            found = true;
+      }
+      if (set != nullptr)
+         FcFontSetDestroy(set);
+      FcPatternDestroy(any);
+      FcObjectSetDestroy(os);
       return found;
    }
 
