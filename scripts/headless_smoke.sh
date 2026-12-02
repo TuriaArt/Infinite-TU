@@ -8,7 +8,12 @@ BIN="${1:-$ROOT/build/Infinite.app/Contents/MacOS/Infinite}"
 PATCH="$ROOT/tests/headless/patch_video.inf"
 OUT="${SMOKE_OUT:-$(mktemp -d)}"
 fail=0
-check() { if [ "$2" = "0" ]; then echo "[pass] $1"; else echo "[FAIL] $1"; fail=1; fi; }
+FAILED=""
+check() { if [ "$2" = "0" ]; then echo "[pass] $1"; else echo "[FAIL] $1"; FAILED="$FAILED | $1"; fail=1; fi; }
+# CI logs here are only readable as check annotations (no log download on the
+# hosted repo): one ::error:: per failing check plus a joined summary so a
+# systemic failure is named even past the per-job annotation cap.
+fail_annotate() { [ -n "$1" ] && echo "::error::headless smoke: $1"; }
 json_file() { python3 -c "import json; d=json.load(open('$1')); print($2)"; }
 json() { python3 -c "import sys,json; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print($1)"; }
 
@@ -666,5 +671,11 @@ for _ in $(seq 1 100); do kill -0 $SPID 2>/dev/null || break; sleep 0.1; done
 wait $SPID; check "serve: exit 0 after quit" $?
 "$BIN" --frame "$PATCH" 0 "$OUT/s9/" --serve >/dev/null 2>&1; [ $? = 2 ]; check "serve without --batch is a usage error" $?
 
+if [ "$fail" != "0" ]; then
+  # First ten names keep their own annotations; the summary line (capped to
+  # ~950 chars so GitHub keeps it) lists everything that failed.
+  echo "$FAILED" | tr '|' '\n' | sed '/^ *$/d;s/^ //' | head -10 | while IFS= read -r n; do fail_annotate "$n"; done
+  fail_annotate "FAILED (${FAILED# |})"
+fi
 rm -rf "$OUT"
 exit $fail
