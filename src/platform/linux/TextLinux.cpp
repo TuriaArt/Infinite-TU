@@ -311,12 +311,16 @@ namespace Platform
       FcObjectSet* os = FcObjectSetBuild(FC_POSTSCRIPT_NAME, nullptr);
       FcFontSet* set = FcFontList(nullptr, pat, os);
       bool found = set != nullptr && set->nfont > 0;
+      const int listedFilter = set != nullptr ? set->nfont : -1;
       if (set != nullptr)
          FcFontSetDestroy(set);
       FcObjectSetDestroy(os);
       FcPatternDestroy(pat);
       if (found)
+      {
+         std::fprintf(stderr, "PROBE FontFaceInstalled '%s': path1\n", postscriptName.c_str());
          return true;
+      }
       // 2. Match on the name and require it back exactly - the macOS
       // CoreText semantics (match, then compare). Some runner fontconfig
       // caches do not answer a FcFontList filter on POSTSCRIPT_NAME, but
@@ -337,7 +341,10 @@ namespace Platform
       }
       FcPatternDestroy(pat);
       if (found)
+      {
+         std::fprintf(stderr, "PROBE FontFaceInstalled '%s': path2\n", postscriptName.c_str());
          return true;
+      }
       // 3. Walk every installed font and compare its PostScript name - the
       // cache answered neither query form above, and some fontconfig caches
       // do not carry POSTSCRIPT_NAME at all, so ask FreeType for each font's
@@ -369,10 +376,13 @@ namespace Platform
             }
          }
       }
+      const int listedAll = set != nullptr ? set->nfont : -1;
       if (set != nullptr)
          FcFontSetDestroy(set);
       FcPatternDestroy(any);
       FcObjectSetDestroy(os);
+      std::fprintf(stderr, "PROBE FontFaceInstalled '%s': all paths failed (filter listed %d, walk listed %d)\n",
+                   postscriptName.c_str(), listedFilter, listedAll);
       return found;
    }
 
