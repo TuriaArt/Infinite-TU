@@ -338,17 +338,36 @@ namespace Platform
       FcPatternDestroy(pat);
       if (found)
          return true;
-      // 3. Walk every installed font's POSTSCRIPT_NAME and compare - the
-      // cache answered neither query form above.
-      os = FcObjectSetBuild(FC_POSTSCRIPT_NAME, nullptr);
+      // 3. Walk every installed font and compare its PostScript name - the
+      // cache answered neither query form above, and some fontconfig caches
+      // do not carry POSTSCRIPT_NAME at all, so ask FreeType for each font's
+      // real name off its file.
+      os = FcObjectSetBuild(FC_FILE, FC_POSTSCRIPT_NAME, nullptr);
       FcPattern* any = FcPatternCreate();
       set = FcFontList(nullptr, any, os);
-      for (int i = 0; set != nullptr && !found && i < set->nfont; i++)
+      if (!found && EnsureFreeType())
       {
-         FcChar8* ps = nullptr;
-         if (FcPatternGetString(set->fonts[i], FC_POSTSCRIPT_NAME, 0, &ps) == FcResultMatch && ps != nullptr &&
-             strcmp((const char*)ps, postscriptName.c_str()) == 0)
-            found = true;
+         for (int i = 0; set != nullptr && !found && i < set->nfont; i++)
+         {
+            FcChar8* ps = nullptr;
+            if (FcPatternGetString(set->fonts[i], FC_POSTSCRIPT_NAME, 0, &ps) == FcResultMatch && ps != nullptr &&
+                strcmp((const char*)ps, postscriptName.c_str()) == 0)
+            {
+               found = true;
+               break;
+            }
+            FcChar8* file = nullptr;
+            if (FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch || file == nullptr)
+               continue;
+            FT_Face face = nullptr;
+            if (FT_New_Face(gFtLib, (const char*)file, 0, &face) == 0 && face != nullptr)
+            {
+               const char* psName = FT_Get_Postscript_Name(face);
+               if (psName != nullptr && strcmp(psName, postscriptName.c_str()) == 0)
+                  found = true;
+               FT_Done_Face(face);
+            }
+         }
       }
       if (set != nullptr)
          FcFontSetDestroy(set);
