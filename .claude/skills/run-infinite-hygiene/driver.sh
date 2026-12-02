@@ -703,17 +703,20 @@ for spec in "${SELECTED_TESTS[@]}"; do
       grep -E "$FAIL_MARK" "$out" | head -8 | sed 's/^/          /'
       echo "  Last log lines of $name:"
       tail -6 "$out" | sed 's/^/          /'
-      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180)
+      first_fail=$(grep -E "$FAIL_MARK" "$out" | head -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      last_probe=$(grep "PROBE" "$out" | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
+      last_line=$(tail -3 "$out" | grep . | tail -1 | sed 's/%/%25/g' | cut -c1-180 || true)
       if [ -n "$first_fail" ]; then
         echo "::error::$name: exited rc=$rc; first failing check: $first_fail"
+      elif [ -n "$last_line" ]; then
+        echo "::error::$name: exited rc=$rc (no FAIL marker); log ends at: $last_line"
       else
-        last_line=$(tail -3 "$out" | grep . | tail -1 | sed 's/%/%25/g' | cut -c1-180)
-        if [ -n "$last_line" ]; then
-          echo "::error::$name: exited rc=$rc (no FAIL marker); log ends at: $last_line"
-        else
-          echo "::error::$name: exited rc=$rc (no FAIL marker, empty log tail) — see $out"
-        fi
+        echo "::error::$name: exited rc=$rc (no FAIL marker, empty log tail) — see $out"
       fi
+      [ -n "$last_probe" ] && echo "::error::$name probe: $last_probe" || true
+      [ -n "$last_line" ] && echo "::error::$name log tail: $last_line" || true
+      mkdir -p "${ARTIFACTS_DIR:-artifacts-linux}"
+      cp "$out" "${ARTIFACTS_DIR:-artifacts-linux}/last-fail-$name.log" 2>/dev/null || true
       FAIL=$((FAIL+1)); FAILED_NAMES+=("$name (crash)")
     fi
     continue
