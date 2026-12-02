@@ -29285,16 +29285,27 @@ int View2DPanelSelfCheck(Scene2DNode* doc)
 #endif
             return std::string("Courier");
          }();
+         // The kept font must resolve too but differ from the fallback: macOS
+         // ships Helvetica, Linux's font set does not, so take the next
+         // installed family there.
+         const std::string keepFont = [&replaceFallback]() {
+#ifdef __linux__
+            for (const std::string& f : Platform::AvailableFontFamilies())
+               if (!f.empty() && f != replaceFallback)
+                  return f;
+#endif
+            return std::string("Helvetica");
+         }();
          const int tm = doc->AddTextLayer("gone here", tx, ty, 0.0f);
          doc->StyleTextRange(tm, 0, 4, { { "font", "No Such Font Zq" } });
-         doc->StyleTextRange(tm, 5, 9, { { "font", "Helvetica" } });
+         doc->StyleTextRange(tm, 5, 9, { { "font", keepFont } });
          const std::vector<std::string> miss = doc->MissingFonts();
-         const bool warn = !N::FontWarning("No Such Font Zq").empty() && N::FontWarning("Helvetica").empty();
+         const bool warn = !N::FontWarning("No Such Font Zq").empty() && N::FontWarning(keepFont).empty();
          const int rep = doc->ReplaceMissingFonts({}, replaceFallback);
          const bool kept = miss.size() == 1 && miss[0] == "No Such Font Zq" && rep >= 1 && runAt(tm, 0).font == replaceFallback &&
-                           runAt(tm, 6).font == "Helvetica" && doc->MissingFonts().empty();
-         fprintf(stderr, "PROBE missing fonts: %zu replaced %d warn %d kept %d fallback '%s'\n", miss.size(), rep, (int)warn, (int)kept,
-                 replaceFallback.c_str());
+                           runAt(tm, 6).font == keepFont && doc->MissingFonts().empty();
+         fprintf(stderr, "PROBE missing fonts: %zu replaced %d warn %d kept %d fallback '%s' keep '%s'\n", miss.size(), rep, (int)warn,
+                 (int)kept, replaceFallback.c_str(), keepFont.c_str());
          // PostScript faces (PhotoCraft type_extra_cmds tests): a run naming an installed face exactly is not missing and
          // Replace All Missing Fonts leaves it, even when no family has that name; a near name still is missing.
          {
