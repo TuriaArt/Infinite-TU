@@ -607,10 +607,12 @@ try:
     kinds=sorted(x['kind'] for x in g['relations'])
     ok=st['ok'] and st['mode']=='explain' and len(g['nodes'])==3 and kinds==['cable','expr','mod'] and p['f sizeX'].get('driven')=='mod' and p['f rotation'].get('driven')=='expr' and p['f posX']['default'] and g['unconnected']==[]
     if not ok:
-        print('::error::explain --json: ok=%r mode=%r nodes=%d kinds=%r sizeXdriven=%r rotationdriven=%r posXdefault=%r unconnected=%r' % (st.get('ok'), st.get('mode'), len(g['nodes']), kinds, p['f sizeX'].get('driven'), p['f rotation'].get('driven'), p['f posX'].get('default'), g['unconnected']))
+        # stderr, not stdout: this python runs inside $( ) command substitution,
+        # which would swallow stdout and the annotation with it.
+        print('::error::explain --json: ok=%r mode=%r nodes=%d kinds=%r sizeXdriven=%r rotationdriven=%r posXdefault=%r unconnected=%r' % (st.get('ok'), st.get('mode'), len(g['nodes']), kinds, p['f sizeX'].get('driven'), p['f rotation'].get('driven'), p['f posX'].get('default'), g['unconnected']), file=sys.stderr)
 except Exception as exc:
     ok=False
-    print('::error::explain --json parse failed: %r' % (exc,))
+    print('::error::explain --json parse failed: %r' % (exc,), file=sys.stderr)
 print(ok)")" = "True" ]; check "explain --json: graph line then status line" $?
 # R473: depth beyond the file - effective bypass, mod-loop lag, geometry stats, material, clips
 r=$("$BIN" --explain "$ROOT/tests/headless/explain/depth.inf" --lenient 2>/dev/null)
