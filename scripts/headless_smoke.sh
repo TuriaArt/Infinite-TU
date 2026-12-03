@@ -601,10 +601,17 @@ r=$("$BIN" --explain "$F/modulation.inf" --json 2>/dev/null)
 echo "$r" | python3 -c "import sys,json; json.loads(sys.stdin.readline())" >/dev/null 2>&1 || echo "::error::explain --json stdout head: $(printf '%s' "$r" | head -c 700 | tr '\n' '~')"
 [ "$(echo "$r" | python3 -c "
 import sys,json
-g=json.loads(sys.stdin.readline()); st=json.loads(sys.stdin.readline())
-sh=[n for n in g['nodes'] if n['id']=='shape'][0]; p={q['key']:q for q in sh['params']}
-print(st['ok'] and st['mode']=='explain' and len(g['nodes'])==3 and sorted(x['kind'] for x in g['relations'])==['cable','expr','mod']
-      and p['f sizeX'].get('driven')=='mod' and p['f rotation'].get('driven')=='expr' and p['f posX']['default'] and g['unconnected']==[])")" = "True" ]; check "explain --json: graph line then status line" $?
+try:
+    g=json.loads(sys.stdin.readline()); st=json.loads(sys.stdin.readline())
+    sh=[n for n in g['nodes'] if n['id']=='shape'][0]; p={q['key']:q for q in sh['params']}
+    kinds=sorted(x['kind'] for x in g['relations'])
+    ok=st['ok'] and st['mode']=='explain' and len(g['nodes'])==3 and kinds==['cable','expr','mod'] and p['f sizeX'].get('driven')=='mod' and p['f rotation'].get('driven')=='expr' and p['f posX']['default'] and g['unconnected']==[]
+    if not ok:
+        print('::error::explain --json: ok=%r mode=%r nodes=%d kinds=%r sizeXdriven=%r rotationdriven=%r posXdefault=%r unconnected=%r' % (st.get('ok'), st.get('mode'), len(g['nodes']), kinds, p['f sizeX'].get('driven'), p['f rotation'].get('driven'), p['f posX'].get('default'), g['unconnected']))
+except Exception as exc:
+    ok=False
+    print('::error::explain --json parse failed: %r' % (exc,))
+print(ok)")" = "True" ]; check "explain --json: graph line then status line" $?
 # R473: depth beyond the file - effective bypass, mod-loop lag, geometry stats, material, clips
 r=$("$BIN" --explain "$ROOT/tests/headless/explain/depth.inf" --lenient 2>/dev/null)
 echo "$r" | grep -q '^    > bypassed: silent (nothing passes through)$'; check "explain depth: bypassed source says silent" $?
