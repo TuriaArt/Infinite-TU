@@ -119,6 +119,8 @@ namespace chat
             { "liquid", { "fluid" } }, { "loudness", { "analyze" } }, { "interface", { "audio", "in" } },
             { "listener", { "spatial" } }, { "kernel", { "convolve" } }, { "building", { "projection" } },
             // Shape and object words the node names say another way.
+            { "bass", { "synth" } },
+            { "environment", { "hdri", "sky", "env" } },
             { "oval", { "ellipse" } }, { "lamp", { "light" } }, { "donut", { "torus", "ring" } }, { "doughnut", { "torus", "ring" } },
             { "ball", { "sphere" } }, { "coil", { "helix" } }, { "spring", { "helix" } }, { "cog", { "gear" } },
             { "box", { "rectangle", "cube" } }, { "floor", { "plane" } }, { "ground", { "plane" } }, { "lettering", { "text" } },
