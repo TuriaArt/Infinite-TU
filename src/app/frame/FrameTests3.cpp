@@ -3835,7 +3835,8 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
       {
          ImVec2 at(-1.0f, -1.0f);
          int want = -1;
-         const bool found = osc != nullptr && CanvasLink::ParamScreenPosForTest(osc->index, at, want);
+         if (osc != nullptr)
+            CanvasLink::ParamScreenPosForTest(osc->index, at, want);
          printf("PROBE cl knob: pins=%d at=(%.0f,%.0f) m=(%.0f,%.0f) pick=(%d,%d) w=%d %s\n",
                 (int)gParamPinScreenList.size(), at.x, at.y, ImGui::GetIO().MousePos.x,
                 ImGui::GetIO().MousePos.y, sPickedNode, sPickedParam, want, sAimTrace.c_str());
