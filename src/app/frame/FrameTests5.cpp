@@ -1957,26 +1957,37 @@ void FrameTest_UISCALETEST(int frameId, GLFWwindow* window)
                       ImGui_ImplGlfw_GetPointScale(), sPointPerSlider * scale);
                sFailures++;
             }
+            size_t refIdx = 0;
             for (size_t i = 0; i < gNodes.size(); i++)
             {
+               // The 2D View panel spawns its panel-only document hidden on the
+               // first frame; it is not one of the patch's nodes and its box
+               // says nothing about the UI scale, so keep it out of the count.
+               if (gNodes[i].hiddenFromCanvas)
+                  continue;
                const ImVec2 sz = ed::GetNodeSize(gNodes[i].NodeId());
                if (phase == 0)
                {
                   sRef.push_back(sz);
+                  refIdx++;
                   continue;
                }
-               if (i >= sRef.size())
+               if (refIdx >= sRef.size())
+               {
+                  refIdx++;
                   continue;
+               }
                // A body that clips or overflows at this scale changes its box. Glyph
                // advances bake at a different pixel size, so allow 1% (min 2 points).
-               const float tolX = std::max(2.0f, sRef[i].x * 0.01f);
-               const float tolY = std::max(2.0f, sRef[i].y * 0.01f);
-               if (std::fabs(sz.x - sRef[i].x) > tolX || std::fabs(sz.y - sRef[i].y) > tolY)
+               const float tolX = std::max(2.0f, sRef[refIdx].x * 0.01f);
+               const float tolY = std::max(2.0f, sRef[refIdx].y * 0.01f);
+               if (std::fabs(sz.x - sRef[refIdx].x) > tolX || std::fabs(sz.y - sRef[refIdx].y) > tolY)
                {
                   printf("UISCALETEST FAIL: %s is %.1fx%.1f at scale %.1f, %.1fx%.1f at 1.0\n",
-                         gNodes[i].typeName.c_str(), sz.x, sz.y, scale, sRef[i].x, sRef[i].y);
+                         gNodes[i].typeName.c_str(), sz.x, sz.y, scale, sRef[refIdx].x, sRef[refIdx].y);
                   sFailures++;
                }
+               refIdx++;
             }
             if (phase + 1 < kPhases)
                CategoryColors::SetUiScale(kScales[phase + 1], false);
