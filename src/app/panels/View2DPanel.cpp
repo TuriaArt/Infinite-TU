@@ -19311,8 +19311,11 @@ namespace
       SaveBrushesIfChanged();
       FollowCanvasSelection();
       Scene2DNode* doc = FindDoc();
-      if (doc == nullptr)
+      if (doc == nullptr && !HeadlessJobActive())
          doc = MakeDoc(0.0f, 0.0f, "");   // the first document is there from the start
+      // ...but not under a CLI job (--explain/--render/...): the hidden window
+      // still draws its ImGui pass, and a phantom panelOnly document spawned
+      // here leaked into explain's node list as an extra unconnected node.
       if (doc == nullptr)
       {
          gView2DClaimedKeys = false;
