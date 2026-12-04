@@ -626,6 +626,10 @@ void DrawFramePump(FrameCtx& fc)
          }
          if (frameId >= 3)
             tio.AddMousePosEvent(gTestMouse.x, gTestMouse.y);
+         if (frameId == 3 || frameId == 6 || frameId == 9)
+            printf("PROBE dragtest f=%d mouse=(%.0f,%.0f) down0=%d focusLost=%d capture=%d scale=%.2f\n",
+                   frameId, tio.MousePos.x, tio.MousePos.y, (int)tio.MouseDown[0],
+                   (int)tio.AppFocusLost, (int)tio.WantCaptureMouse, ImGui_ImplGlfw_GetPointScale());
       }
 
       FrameTest_SAMPLERDRAGTEST(frameId, window);

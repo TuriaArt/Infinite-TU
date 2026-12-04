@@ -3811,7 +3811,13 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
          io.AddFocusEvent(true);
          io.AddMousePosEvent(at.x, at.y);
          glfwSetCursorPos(window, (double)(at.x * ImGui_ImplGlfw_GetPointScale()), (double)(at.y * ImGui_ImplGlfw_GetPointScale()));
+         if (frameId == 64 || frameId == 68 || frameId == 72)
+            printf("PROBE canvaslink aim f=%d at=(%.0f,%.0f) mouse=(%.0f,%.0f) focusLost=%d capture=%d want=%d\n",
+                   frameId, at.x, at.y, io.MousePos.x, io.MousePos.y, (int)io.AppFocusLost,
+                   (int)io.WantCaptureMouse, sWantParam);
       }
+      else if (frameId == 64 || frameId == 68 || frameId == 72)
+         printf("PROBE canvaslink aim f=%d no pin stored\n", frameId);
    }
    if (frameId == 70)
       io.AddMouseButtonEvent(0, true);
