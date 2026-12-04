@@ -603,9 +603,11 @@ void DrawFramePump(FrameCtx& fc)
          // requested (display-clamped), which put the drag start and later
          // points off-screen entirely - ImGui never saw the canvas as
          // hovered, the window lost focus, and NavigateAction never armed.
-         // Anchor to the real display size instead.
-         const ImVec2 dispSize = tio.DisplaySize;
-         const ImVec2 dragBase(dispSize.x * 0.75f, dispSize.y * 0.70f);
+         // Anchor to the canvas rect itself (as the panel-drop test does): a
+         // fraction of the display can sit over the right-hand docked panels,
+         // where a drag never reaches the graph.
+         const ImVec2 dragBase(gGraphScreenSize.x > 0.0f ? gGraphScreenTL.x + gGraphScreenSize.x * 0.5f : tio.DisplaySize.x * 0.25f,
+                               gGraphScreenSize.y > 0.0f ? gGraphScreenTL.y + gGraphScreenSize.y * 0.55f : tio.DisplaySize.y * 0.30f);
          switch (frameId)
          {
             // --- phase 1: drag empty canvas (should pan, not move nodes) ---

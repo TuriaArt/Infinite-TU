@@ -3802,6 +3802,7 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
    if (frameId == 62)
       check("Sync arms a knob pick from the panel's flag", CanvasLink::Armed("test.knob.1"));
    GraphNode* osc = FindNodeByUid(sOsc);
+   static std::string sAimTrace;
    if (frameId >= 64 && frameId < 74 && osc != nullptr)
    {
       ImVec2 at;
@@ -3811,13 +3812,18 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
          io.AddFocusEvent(true);
          io.AddMousePosEvent(at.x, at.y);
          glfwSetCursorPos(window, (double)(at.x * ImGui_ImplGlfw_GetPointScale()), (double)(at.y * ImGui_ImplGlfw_GetPointScale()));
-         if (frameId == 64 || frameId == 68 || frameId == 72)
-            printf("PROBE canvaslink aim f=%d at=(%.0f,%.0f) mouse=(%.0f,%.0f) focusLost=%d capture=%d want=%d\n",
-                   frameId, at.x, at.y, io.MousePos.x, io.MousePos.y, (int)io.AppFocusLost,
-                   (int)io.WantCaptureMouse, sWantParam);
+         // io.MousePos here is what the PREVIOUS frame's events produced, so
+         // the trace shows whether injected events ever land. Keep it in one
+         // string: the CI annotation carries a single PROBE line.
+         if (frameId % 2 == 0)
+         {
+            char row[48];
+            std::snprintf(row, sizeof row, "|%d:%.0f,%.0f>%0.f,%0.f", frameId, at.x, at.y, io.MousePos.x, io.MousePos.y);
+            sAimTrace += row;
+         }
       }
-      else if (frameId == 64 || frameId == 68 || frameId == 72)
-         printf("PROBE canvaslink aim f=%d no pin stored\n", frameId);
+      else if (frameId % 2 == 0)
+         sAimTrace += "|" + std::to_string(frameId) + ":nopin";
    }
    if (frameId == 70)
       io.AddMouseButtonEvent(0, true);
@@ -3830,9 +3836,9 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
          ImVec2 at(-1.0f, -1.0f);
          int want = -1;
          const bool found = osc != nullptr && CanvasLink::ParamScreenPosForTest(osc->index, at, want);
-         printf("PROBE canvaslink knob: pins=%d oscPin=%d at=(%.0f,%.0f) mouse=(%.0f,%.0f) picked=(%d,%d) want=%d\n",
-                (int)gParamPinScreenList.size(), found, at.x, at.y, ImGui::GetIO().MousePos.x,
-                ImGui::GetIO().MousePos.y, sPickedNode, sPickedParam, want);
+         printf("PROBE cl knob: pins=%d at=(%.0f,%.0f) m=(%.0f,%.0f) pick=(%d,%d) w=%d %s\n",
+                (int)gParamPinScreenList.size(), at.x, at.y, ImGui::GetIO().MousePos.x,
+                ImGui::GetIO().MousePos.y, sPickedNode, sPickedParam, want, sAimTrace.c_str());
       }
       check("a click on a knob picks that control", osc != nullptr && sPickedNode == osc->index && sPickedParam == sWantParam && sWantParam >= 0);
       check("the knob pick disarms and stays off", !CanvasLink::Armed() && !sWant);
