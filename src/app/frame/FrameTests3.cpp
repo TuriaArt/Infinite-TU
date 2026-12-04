@@ -3819,6 +3819,15 @@ void FrameTest_CANVASLINKTEST(int frameId, GLFWwindow* window)
       io.AddMouseButtonEvent(0, false);
    if (frameId == 76)
    {
+      if (!(osc != nullptr && sPickedNode == osc->index && sPickedParam == sWantParam && sWantParam >= 0))
+      {
+         ImVec2 at(-1.0f, -1.0f);
+         int want = -1;
+         const bool found = osc != nullptr && CanvasLink::ParamScreenPosForTest(osc->index, at, want);
+         printf("PROBE canvaslink knob: pins=%d oscPin=%d at=(%.0f,%.0f) mouse=(%.0f,%.0f) picked=(%d,%d) want=%d\n",
+                (int)gParamPinScreenList.size(), found, at.x, at.y, ImGui::GetIO().MousePos.x,
+                ImGui::GetIO().MousePos.y, sPickedNode, sPickedParam, want);
+      }
       check("a click on a knob picks that control", osc != nullptr && sPickedNode == osc->index && sPickedParam == sWantParam && sWantParam >= 0);
       check("the knob pick disarms and stays off", !CanvasLink::Armed() && !sWant);
       sWant = true;

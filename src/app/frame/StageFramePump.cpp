@@ -593,6 +593,10 @@ void DrawFramePump(FrameCtx& fc)
          // ImGui normally spreads queued input across frames to preserve click
          // positions; that splits a synthetic gesture apart, so disable it here.
          tio.ConfigInputTrickleEventQueue = false;
+         // Under Xvfb no window manager ever delivers FocusIn, so ImGui believes
+         // the app is unfocused and drops the injected gesture. CanvasLink's
+         // self-test already had to AddFocusEvent(true) for the same reason.
+         tio.AddFocusEvent(true);
          auto btn = [&tio](bool down) { tio.AddMouseButtonEvent(0, down); };
          // Hardcoded absolute pixels (e.g. 1400,800) assumed the requested
          // 1600x1000 window; the actual window can come up smaller than

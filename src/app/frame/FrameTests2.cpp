@@ -1887,12 +1887,18 @@ void FrameTest_DROPSOUNDTEST(int frameId, GLFWwindow* window)
    auto wired = [&](const char* type) {
       GraphNode* src = nullptr;
       GraphNode* out = nullptr;
+      int canvasNodes = 0;
       for (GraphNode& gn : gNodes)
       {
+         // The 2D View panel spawns its panel-only document hidden; it is not
+         // part of the patch the drop created, so it must not break the count.
+         if (gn.hiddenFromCanvas)
+            continue;
+         canvasNodes++;
          if (gn.typeName == type) src = &gn;
          if (gn.typeName == "Audio Out") out = &gn;
       }
-      if (gNodes.size() != 2 || src == nullptr || out == nullptr)
+      if (canvasNodes != 2 || src == nullptr || out == nullptr)
          return false;
       AudioCable* c = out->node->AudioInputSlot(0);
       return c != nullptr && c->GetSource() == src->node.get();
